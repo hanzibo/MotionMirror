@@ -121,3 +121,7 @@ conda run --no-capture-output -n OptUSBProj python -m unittest discover -s OptUS
 ```
 
 离线测试覆盖姿态链、设备绑定、CSV 回放和 CoppeliaSim 连通探针的清理逻辑。GUI/OpenGL 已在虚拟显示器下通过启动与渲染测试；当前热点上的 `WT5500011381`、`WT5500011408`、`WT5500011624` 各接收约 50 包/秒。三台设备的实际佩戴轴向和人体动作映射仍需现场验证，不能仅凭数据到达认定动作方向正确。
+
+## SAM 骨架航偏纠正实验
+
+在融合工作台“视觉观测”页点击“ SAM 启动配置／应用并预热… ”可选择 Fast384、Fast512、Standard512、Embedl INT8 384/512 或自定义方案。通过 Studio 独立进程提供骨段观测，使用原标定和融合接口；也支持纯 SAM → 固定尺寸 STL → CoppeliaSim / X1 RViz 仿真，纯 SAM 真机输出仍保持关闭。操作与验证边界见 [SAM 接入说明](docs/SAM3D_HEADING.md)，量化方案与诊断见 [INT8 接入说明](docs/SAM_EMBEDL_INT8.md)。
