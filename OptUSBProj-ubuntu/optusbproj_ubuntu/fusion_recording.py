@@ -90,8 +90,10 @@ class FusionSessionRecorder:
         self.calibration_references_at_start = {}
         self.camera_epoch=None
         self.vision_config=None;self.vision_epoch=None
+        self.sam_runtime_runs = {}
         self.person_target_at_start=None
         self.heading_max_offset_deg=30.
+        self.heading_dynamics={"tau_s":3.,"max_rate_deg_s":3.}
         self.fusion_at_start={}
         self._closed = False
         self._queue: Queue[tuple[int, CameraObservation] | tuple[str, dict] | None] = Queue(
@@ -116,11 +118,11 @@ class FusionSessionRecorder:
             raise OSError(self.error)
         if observation.captured_mono_ns < self.started_mono_ns:
             return False
-        if observation.rgbd is not None:
-            if self.camera_calibration is not None and self.camera_calibration != observation.rgbd.calibration:
+        if observation.calibration is not None:
+            if self.camera_calibration is not None and self.camera_calibration != observation.calibration:
                 raise ValueError("录制中相机标定/profile 改变，请结束并重新录制")
-            self.camera_calibration = observation.rgbd.calibration
-            self.camera_last_timing = dict(observation.rgbd.timing)
+            self.camera_calibration = observation.calibration
+            self.camera_last_timing = dict(observation.timing)
         self._camera_pending.append(observation)
         self._flush_ready(time.monotonic_ns() - self.tail_trim_ns)
         return True
@@ -169,6 +171,8 @@ class FusionSessionRecorder:
             raise OSError(self.error)
         if estimate.captured_mono_ns < self.started_mono_ns:
             return
+        from .sam3d_runtime_info import record_runtime
+        record_runtime(self.sam_runtime_runs, estimate.diagnostics.get('sam_runtime'))
         self._vision_pending.append(estimate.to_record())
         self._flush_ready(time.monotonic_ns()-self.tail_trim_ns)
 
@@ -204,6 +208,9 @@ class FusionSessionRecorder:
                         "keypoints_xy": _json_points(observation.keypoints_xy),
                         "confidence": _json_points(observation.confidence),
                     }
+                    if observation.calibration is not None:
+                        row["camera"] = {"calibration": "camera_calibration.json",
+                                         "timing": observation.timing}
                     if observation.rgbd is not None:
                         (self.path / "depth").mkdir(exist_ok=True)
                         raw_path = f"depth/{number:08d}_raw.npy"
@@ -213,7 +220,7 @@ class FusionSessionRecorder:
                         row["rgbd"] = {
                             "raw_depth": raw_path, "aligned_depth_mm": metric_path,
                             "calibration": "camera_calibration.json",
-                            "timing": observation.rgbd.timing,
+                            "timing": observation.timing,
                         }
                         self.rgbd_count += 1
                     output.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -229,7 +236,10 @@ class FusionSessionRecorder:
         self._closed = True
         stopped_mono_ns = time.monotonic_ns()
         retained_until_ns = stopped_mono_ns - self.tail_trim_ns
-        self._flush_ready(retained_until_ns)
+        try:
+            self._flush_ready(retained_until_ns)
+        except (OSError, ValueError) as exc:
+            self.error = self.error or f'结束录制时写入失败：{exc}'
         self.trimmed_imu_packets = len(self._imu_pending)
         self.trimmed_camera_frames = len(self._camera_pending)
         self.trimmed_vision = len(self._vision_pending)
@@ -244,8 +254,9 @@ class FusionSessionRecorder:
             except Full:
                 continue  # Writer failures must not leave close blocked on a full queue.
         self._worker.join()
-        self.imu_file.close()
-        self.runtime_file.close()
+        for stream in (self.imu_file, self.runtime_file):
+            try:stream.close()
+            except OSError as exc:self.error = self.error or f'关闭录制文件失败：{exc}'
         manifest = {
             "format": "wt901-fusion-session-v2" if self.camera_calibration else "wt901-fusion-session-v1",
             "started_wall_ns": self.started_wall_ns,
@@ -269,8 +280,10 @@ class FusionSessionRecorder:
             "runtime_pose_records":self.runtime_count,
             "camera_epoch":self.camera_epoch,
             "vision_config":self.vision_config,"vision_epoch":self.vision_epoch,
+            "sam_runtime_runs":self.sam_runtime_runs,
             "person_target_at_start":self.person_target_at_start,
             "heading_max_offset_deg":self.heading_max_offset_deg,
+            "heading_dynamics":self.heading_dynamics,
             "fusion_at_start":self.fusion_at_start,
             "rgbd_frames": self.rgbd_count,
             "camera_bridge_skipped": self.camera_bridge_skipped,

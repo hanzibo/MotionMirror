@@ -33,7 +33,7 @@ class CombinedCalibrationDialog(CameraCalibrationDialog):
         self.validation.setValue(10)
         from .calibration_options import add_prior_control
         add_prior_control(self, owner)
-        layout=self.layout()
+        layout=self.content_layout
         layout.itemAt(0).widget().setText('一套动作、一次录制，两路分别拟合和验收。原IMU穿戴保留正前举/侧举；相机改用斜前举/侧举，避开正面遮挡。可选旧视觉穿戴算法仍要求正前举可见。重复动作只验收，不参与拟合；不自动应用或启动机器人。')
         row=QtWidgets.QHBoxLayout();row.addWidget(QtWidgets.QLabel('穿戴算法'))
         self.method=QtWidgets.QComboBox()

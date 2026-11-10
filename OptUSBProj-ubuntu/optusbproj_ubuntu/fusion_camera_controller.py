@@ -12,14 +12,29 @@ class FusionCameraController:
         self.camera_factory = camera_factory
         self.orbbec_type = orbbec_type
         self.pose_factory = pose_factory
+        self.releasing_pose = False
+        self._release_controls = []
+
+    def _sync_pose_sink(self, enabled):
+        window = self.window
+        camera = window.camera_worker
+        if camera is not None and hasattr(camera, 'set_pose_sink'):
+            pose = window.pose_worker
+            camera.set_pose_sink(pose.submit if enabled and pose is not None else None)
 
     def start_camera(self) -> None:
         window = self.window
         if window.camera_worker is not None or window.replay_mode:
             return
         if window.camera_source == "orbbec":
+            capture_mode = getattr(window, 'camera_capture_mode', None)
+            options = {"mode": capture_mode.currentData()} if capture_mode is not None else {}
+            if (options.get("mode") == "rgb" and window.rgbd_pose_enabled.isChecked()
+                    and not window.sam_source.isChecked()):
+                window.pose_status.setText("仅 RGB 需要先加载 SAM；二维＋深度请选择 RGB-D。")
+                return
             worker = self.orbbec_type(window.orbbec_python, fps=window.rgbd_rate.value(),
-                                  warmup=window.rgbd_warmup, parent=window)
+                                  warmup=window.rgbd_warmup, parent=window, **options)
             window.last_rgbd_observation = None
             window.rgbd_timer.start()
         else:
@@ -31,8 +46,11 @@ class FusionCameraController:
         worker.error.connect(window._on_camera_error)
         worker.finished.connect(window._on_camera_finished)
         window.camera_worker = worker
+        self._sync_pose_sink(window.rgbd_pose_enabled.isChecked())
         window.camera_source_combo.setEnabled(False)
         window.rgbd_rate.setEnabled(False)
+        if hasattr(window, "camera_capture_mode"):
+            window.camera_capture_mode.setEnabled(False)
         window._camera_failed = False
         window.start_camera_button.setEnabled(False)
         window.stop_camera_button.setEnabled(True)
@@ -55,12 +73,22 @@ class FusionCameraController:
 
     def _set_rgbd_pose(self, enabled):
         window = self.window
+        if self.releasing_pose:
+            if enabled:
+                window.rgbd_pose_enabled.blockSignals(True)
+                window.rgbd_pose_enabled.setChecked(False)
+                window.rgbd_pose_enabled.blockSignals(False)
+            return
         if window.replay_mode:
             return
         if not enabled:
-            if window.pose_worker is not None:
+            self._sync_pose_sink(False)
+            keep_sam = window.sam_source.isChecked() and window.pose_worker is not None
+            if window.pose_worker is not None and not keep_sam:
                 window.pose_worker.stop()
-            window.pose_status.setText("视觉观测已关闭；原始 RGB-D 继续采集")
+            window.pose_status.setText(
+                "三维观测已暂停；SAM 模型保留，重新勾选即可继续；相机继续采集"
+                if keep_sam else "视觉观测已关闭；相机继续采集")
             window.last_pose_estimate = None
             if window.pose_dialog is not None:
                 window.pose_dialog.canvas.estimate = None
@@ -70,17 +98,60 @@ class FusionCameraController:
         if window.camera_source != "orbbec":
             window.pose_status.setText("三维观测需要 Gemini RGB-D 数据")
             return
+        capture_mode = getattr(window, 'camera_capture_mode', None)
+        if capture_mode is not None and capture_mode.currentData() == 'rgb' and not window.sam_source.isChecked():
+            window.rgbd_pose_enabled.blockSignals(True)
+            window.rgbd_pose_enabled.setChecked(False)
+            window.rgbd_pose_enabled.blockSignals(False)
+            window.pose_status.setText("仅 RGB 不提供深度测量；请加载 SAM 或停止相机并切换 RGB-D。")
+            return
         if window.pose_worker is None:
             worker = self.pose_factory(window,config=window.vision_config,vision_epoch=window.vision_epoch,target=window.person_target)
             worker.error.connect(lambda message: window._on_pose_error(message) if worker is window.pose_worker else None)
-            worker.status.connect(lambda message: window.pose_status.setText(message) if worker is window.pose_worker else None)
+            worker.status.connect(lambda message: window.pose_status.setText(message) if worker is window.pose_worker and not self.releasing_pose else None)
             worker.finished.connect(window._on_pose_finished)
             window.pose_worker = worker
+            if hasattr(worker, 'result_ready') and hasattr(window, '_pose_ready'):
+                worker.result_ready.connect(window._pose_ready)
             worker.start()
+        self._sync_pose_sink(True)
+
+    def release_pose_model(self):
+        window = self.window
+        if self.releasing_pose:
+            return
+        self.releasing_pose = True
+        self._sync_pose_sink(False)
+        self._release_controls = []
+        for name in ('sam_config_button', 'sam_legacy_button',
+                     'sam_release_button', 'rgbd_pose_enabled'):
+            control = getattr(window, name, None)
+            if control is not None:
+                self._release_controls.append((control, control.isEnabled()))
+                control.setEnabled(False)
+        if hasattr(window, 'sam_mesh_enabled'):
+            window.sam_mesh_enabled.setChecked(False)
+        window.rgbd_pose_enabled.setChecked(False)
+        window.last_pose_estimate = None
+        if window.pose_worker is not None:
+            window.pose_status.setText("正在释放视觉模型…完成后可重新加载并预热")
+            window.pose_worker.stop()
+        else:
+            self._finish_pose_release()
+
+    def _finish_pose_release(self):
+        self.releasing_pose = False
+        for control, enabled in self._release_controls:
+            control.setEnabled(enabled)
+        self._release_controls = []
+        self.window.pose_status.setText(
+            "视觉模型已释放；可点击“SAM 启动配置／应用并预热”重新加载。原始相机采集不受影响。")
 
 
     def _on_pose_error(self, message):
         window = self.window
+        self._sync_pose_sink(False)
+        if hasattr(window,'sam_mesh_enabled'):window.sam_mesh_enabled.setChecked(False)
         window.rgbd_pose_enabled.blockSignals(True)
         window.rgbd_pose_enabled.setChecked(False)
         window.rgbd_pose_enabled.blockSignals(False)
@@ -90,9 +161,13 @@ class FusionCameraController:
 
     def _on_pose_finished(self):
         window = self.window
+        self._sync_pose_sink(False)
         worker, window.pose_worker = window.pose_worker, None
         if worker is not None:
             worker.deleteLater()
+        if self.releasing_pose:
+            self._finish_pose_release()
+            return
         # A quick off/on waits for the old thread to release its GPU sessions.
         if window.rgbd_pose_enabled.isChecked() and window.camera_worker is not None:
             window._set_rgbd_pose(True)
@@ -134,6 +209,8 @@ class FusionCameraController:
         window.stop_camera_button.setEnabled(False)
         window.camera_source_combo.setEnabled(not window.replay_mode and window.session is None)
         window.rgbd_rate.setEnabled(not window.replay_mode and window.session is None)
+        if hasattr(window, "camera_capture_mode"):
+            window.camera_capture_mode.setEnabled(not window.replay_mode and window.session is None)
         if not window._camera_failed:
             window.camera_status.setText("相机已停止")
 

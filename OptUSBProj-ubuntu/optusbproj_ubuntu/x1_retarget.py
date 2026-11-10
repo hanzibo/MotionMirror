@@ -190,7 +190,8 @@ def fit_arm(kinematics: ArmKinematics, target_elbow: np.ndarray,
             *, human_bend_deg: float = 180.0,
             max_step_rad: float = np.deg2rad(9),
             target_wrist_rotation: np.ndarray | None = None,
-            diagnostics: dict | None = None
+            diagnostics: dict | None = None,
+            straight_prior_enabled: bool = True
             ) -> tuple[np.ndarray, float, float, bool]:
     """Position IK with an optional soft, forearm-relative wrist target."""
     started = time.perf_counter()
@@ -205,7 +206,8 @@ def fit_arm(kinematics: ArmKinematics, target_elbow: np.ndarray,
     previous_q = np.clip(previous_q, bounds[0], bounds[1])
     lower = np.maximum(bounds[0], previous_q - max_step_rad)
     upper = np.minimum(bounds[1], previous_q + max_step_rad)
-    straight_weight = 0.65 * np.clip((45.0 - human_bend_deg) / 35.0, 0.0, 1.0)
+    straight_weight = (0.65 * np.clip((45.0 - human_bend_deg) / 35.0, 0.0, 1.0)
+                       if straight_prior_enabled else 0.0)
     if target_wrist_rotation is not None:
         target_wrist_rotation = np.asarray(target_wrist_rotation, dtype=float)
         if (target_wrist_rotation.shape != (3, 3) or

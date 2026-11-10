@@ -53,6 +53,31 @@ class RGBDTests(unittest.TestCase):
             finally:
                 replay.close()
 
+    def test_rgb_only_round_trip_retains_intrinsics_and_timing_without_depth(self):
+        calibration = {"capture_mode": "rgb", "color_intrinsic": {"fx": 120.},
+                       "color_distortion": {}}
+        timing = {"color_device_us": 123, "host_received_mono_ns": 456}
+        with tempfile.TemporaryDirectory() as folder:
+            recorder = FusionSessionRecorder(Path(folder), tail_trim_seconds=0)
+            o = CameraObservation(time.monotonic_ns(), "orbbec",
+                                  np.zeros((6, 8, 3), np.uint8), None, None,
+                                  camera_calibration=calibration, camera_timing=timing)
+            recorder.write_camera(o)
+            recorder.write_imu(o.captured_mono_ns, packet())
+            recorder.close()
+            self.assertEqual(recorder.rgbd_count, 0)
+            self.assertFalse((recorder.path / "depth").exists())
+            replay = FusionSessionReplay(recorder.path)
+            try:
+                replay.poll_timed(now=replay._started_at + 1)
+                result = replay.take_camera()[0]
+                self.assertIsNone(result.rgbd)
+                self.assertEqual(result.calibration, calibration)
+                self.assertEqual(result.timing, timing)
+                self.assertEqual(result.captured_mono_ns, o.captured_mono_ns)
+            finally:
+                replay.close()
+
     def test_tail_trim_removes_depth_and_metadata_consistently(self):
         with tempfile.TemporaryDirectory() as folder:
             recorder = FusionSessionRecorder(Path(folder))

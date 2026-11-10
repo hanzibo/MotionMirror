@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import uuid
 import time
 
 import numpy as np
@@ -29,6 +30,7 @@ from .fusion_camera_controller import FusionCameraController
 from .fusion_vision_controller import FusionVisionController
 from .fusion_calibration_controller import FusionCalibrationController
 from .fusion_recording_controller import FusionRecordingController
+from .calibration_trace import trace_stage
 
 
 class FusionWindow(BodyWindow):
@@ -55,6 +57,7 @@ class FusionWindow(BodyWindow):
         self.orbbec_python = Path(orbbec_python)
         self.rgbd_fps, self.rgbd_warmup = rgbd_fps, rgbd_warmup
         self.last_rgbd_observation = None
+        self.sam_settings = None
         self.pose_worker = None
         self.person_target=PersonTarget()
         self._person_candidates=[]
@@ -65,11 +68,14 @@ class FusionWindow(BodyWindow):
         self.vision_metadata=self.vision_config.metadata()
         self.vision_epoch=uuid.uuid4().hex
         self._vision_changed=False
-        if isinstance(source,FusionSessionReplay) and source.manifest.get('vision_config'):
+        if isinstance(source,FusionSessionReplay) and source.manifest.get('vision_config') and source.manifest['vision_config'].get('backend')!='sam3d':
             saved=source.manifest['vision_config']
             model=Path(saved['weights'][0]['path']) if saved['backend']=='yolo26' else Path(yolo_model)
             self.vision_config=Pose2DConfig(saved['backend'],model,saved.get('imgsz') or 640)
             self.vision_metadata=saved;self.vision_epoch=source.manifest.get('vision_epoch')
+        if isinstance(source,FusionSessionReplay) and (source.manifest.get('vision_config') or {}).get('backend')=='sam3d':
+            self.vision_metadata=source.manifest['vision_config']
+            self.vision_epoch=source.manifest.get('vision_epoch')
         self.pose_dialog = None
         self.camera_calibration_dialog = None
         self._heading_calibration_dialog = None
@@ -81,6 +87,8 @@ class FusionWindow(BodyWindow):
         self._live_camera_epoch = None
         self._person_restore_vision_signature = None
         self.last_pose_estimate = None
+        self._last_pose_observation_ns = None
+        self.mesh_client = None
         self.palm_visual_dialog = None
         self._bridge_skipped_start = 0
         self.rgbd_timer = QtCore.QTimer(self)
@@ -160,7 +168,7 @@ class FusionWindow(BodyWindow):
         self._camera_controller = FusionCameraController(
             self, camera_factory=lambda *a, **k: CameraWorker(*a, **k),
             orbbec_type=OrbbecWorker,
-            pose_factory=lambda *a, **k: RGBDPoseWorker(*a, **k))
+            pose_factory=self._make_pose_worker)
         self._vision_controller = FusionVisionController(self)
         self._calibration_controller = FusionCalibrationController(self)
         self._recording_controller = FusionRecordingController(
@@ -179,6 +187,7 @@ class FusionWindow(BodyWindow):
         group = QtWidgets.QGroupBox("相机 + IMU（RGB-D可选低频航向纠偏）")
         group_layout = QtWidgets.QVBoxLayout(group)
         group_layout.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+        sections = [(0, "视觉观测")]
         camera_row = QtWidgets.QHBoxLayout()
         self.camera_source_combo = QtWidgets.QComboBox()
         self.camera_source_combo.addItem("普通摄像头 + 姿态检测", "webcam")
@@ -193,10 +202,19 @@ class FusionWindow(BodyWindow):
         self.rgbd_rate.setToolTip("RGB-D 输出/录制帧率上限；源采流使用默认 profile，实际输出可能略低。停止相机后更改。")
         camera_row.addWidget(self.rgbd_rate)
         group_layout.addLayout(camera_row)
+        capture_row = QtWidgets.QHBoxLayout()
+        capture_row.addWidget(QtWidgets.QLabel("Gemini 采集模式"))
+        self.camera_capture_mode = QtWidgets.QComboBox()
+        self.camera_capture_mode.addItem("RGB-D（二维关键点＋深度 / SAM）", "rgbd")
+        self.camera_capture_mode.addItem("仅 RGB（SAM；不启动深度流）", "rgb")
+        self.camera_capture_mode.setToolTip("停止相机后切换；SAM 模型可保留。仅 RGB 保留彩色内参与时间戳。")
+        capture_row.addWidget(self.camera_capture_mode, 1)
+        group_layout.addLayout(capture_row)
         self.depth_preview = QtWidgets.QCheckBox("预览配准深度（伪彩色仅用于显示）")
         group_layout.addWidget(self.depth_preview)
-        pose_row = QtWidgets.QHBoxLayout()
-        self.rgbd_pose_enabled = QtWidgets.QCheckBox("三维观测：二维关键点＋真实深度")
+        self.camera_capture_mode.currentIndexChanged.connect(self._change_capture_mode)
+        pose_row = QtWidgets.QVBoxLayout()
+        self.rgbd_pose_enabled = QtWidgets.QCheckBox("三维观测（二维＋深度 / SAM 骨架）")
         self.rgbd_pose_enabled.setEnabled(camera_source == "orbbec" and not self.replay_mode)
         self.rgbd_pose_enabled.toggled.connect(self._set_rgbd_pose)
         pose_row.addWidget(self.rgbd_pose_enabled)
@@ -204,7 +222,7 @@ class FusionWindow(BodyWindow):
         self.pose_details.clicked.connect(self._show_pose_details)
         pose_row.addWidget(self.pose_details)
         group_layout.addLayout(pose_row)
-        model_row=QtWidgets.QHBoxLayout()
+        model_row=QtWidgets.QVBoxLayout()
         model_row.addWidget(QtWidgets.QLabel('二维模型'))
         self.pose_backend_combo=QtWidgets.QComboBox()
         self.pose_backend_combo.addItem('RTMW（现有）','rtmw');self.pose_backend_combo.addItem('YOLO26 Pose','yolo26')
@@ -217,6 +235,42 @@ class FusionWindow(BodyWindow):
         self.pose_model_button=QtWidgets.QPushButton('YOLO权重…')
         self.pose_model_button.setToolTip(str(yolo_model));model_row.addWidget(self.pose_model_button)
         group_layout.addLayout(model_row)
+        self._pose_model_widgets = [model_row.itemAt(i).widget() for i in range(model_row.count())]
+        self.sam_source=QtWidgets.QCheckBox('SAM 骨架直接参考实验（仅纠航偏）')
+        self.sam_config_button=QtWidgets.QPushButton('SAM 启动配置／应用并预热…')
+        self.sam_config_button.clicked.connect(self._configure_sam)
+        group_layout.addWidget(self.sam_source)
+        group_layout.addWidget(self.sam_config_button)
+        sam_row=QtWidgets.QHBoxLayout()
+        group_layout.addLayout(sam_row)
+        self.sam_source.setEnabled(False)
+        self.sam_legacy_button=QtWidgets.QPushButton('切回二维＋深度')
+        self.sam_legacy_button.clicked.connect(self._disable_sam)
+        sam_row.addWidget(self.sam_legacy_button)
+        sam_release=self.sam_release_button=QtWidgets.QPushButton('释放视觉模型')
+        sam_release.clicked.connect(self._camera_controller.release_pose_model)
+        sam_row.addWidget(sam_release)
+
+        mesh_row = QtWidgets.QVBoxLayout()
+        self.sam_mesh_enabled = QtWidgets.QCheckBox('显示 SAM 人体网格（独立演示窗口）')
+        self.sam_mesh_enabled.setEnabled(False)
+        self.sam_mesh_enabled.setToolTip('默认关闭；显示配对的去畸变 RGB 与预测网格，不改变纠偏或标定。')
+        self.sam_mesh_enabled.toggled.connect(self._toggle_sam_mesh)
+        mesh_row.addWidget(self.sam_mesh_enabled)
+        self.sam_mesh_fps = QtWidgets.QSpinBox()
+        self.sam_mesh_fps.setRange(1,15);self.sam_mesh_fps.setValue(10)
+        self.sam_mesh_fps.setSuffix(' FPS 上限')
+        mesh_row.addWidget(self.sam_mesh_fps)
+        self.sam_mesh_opacity = QtWidgets.QDoubleSpinBox()
+        self.sam_mesh_opacity.setRange(.1,1.);self.sam_mesh_opacity.setSingleStep(.05)
+        self.sam_mesh_opacity.setValue(.65);self.sam_mesh_opacity.setPrefix('不透明度 ')
+        mesh_row.addWidget(self.sam_mesh_opacity)
+        group_layout.addLayout(mesh_row)
+        self.sam_mesh_status = QtWidgets.QLabel('网格显示关闭；SAM 模型不受影响')
+        self.sam_mesh_status.setWordWrap(True)
+        group_layout.addWidget(self.sam_mesh_status)
+
+        sections.append((group_layout.count(), "标定管理"))
         self.palm_visual_button=QtWidgets.QPushButton('左手视觉 C0…（与手动估计对比）')
         self.palm_visual_button.setEnabled(camera_source=='orbbec' and not self.replay_mode)
         self.palm_visual_button.clicked.connect(self._show_palm_visual)
@@ -224,6 +278,7 @@ class FusionWindow(BodyWindow):
         self.pose_backend_combo.currentIndexChanged.connect(self._change_pose_config)
         self.pose_imgsz_combo.currentIndexChanged.connect(self._change_pose_config)
         self.pose_model_button.clicked.connect(self._choose_pose_model)
+        sections.append((group_layout.count(), "视觉观测"))
         self.pose_status = QtWidgets.QLabel("视觉观测关闭；原人体模型仍由 IMU 驱动")
         self.pose_status.setWordWrap(True)
         self.pose_status.setMinimumHeight(52)
@@ -255,14 +310,15 @@ class FusionWindow(BodyWindow):
         self.person_status.setWordWrap(True)
         group_layout.addWidget(self.person_status)
         self._sync_pose_controls()
+        sections.append((group_layout.count(), "动捕预览"))
         limit_row=QtWidgets.QHBoxLayout()
         limit_row.addWidget(QtWidgets.QLabel('累计纠偏范围 ±'))
         self.heading_limit=QtWidgets.QSpinBox();self.heading_limit.setRange(5,90)
         self.heading_limit.setSingleStep(5);self.heading_limit.setValue(30);self.heading_limit.setSuffix(' °')
-        self.heading_limit.setToolTip('四个臂段共用累计范围；默认±30°，可试±60°。创新门限30°和纠偏速率3°/s不变；更大范围可能追随错误视觉。仅本次运行有效。')
+        self.heading_limit.setToolTip('四个臂段共用累计范围；默认±30°，可试±60°。二维＋深度的创新门限保留；补偿速度由下方参数控制；更大范围可能追随错误视觉。仅本次运行有效。')
         limit_row.addWidget(self.heading_limit)
         self.heading_unlimited=QtWidgets.QCheckBox('不限累计角度（实验）')
-        self.heading_unlimited.setToolTip('只取消累计上限；创新门限30°、限速3°/s及观测质量检查保留。可能累计错误视觉修正。默认关闭，重启恢复±30°。')
+        self.heading_unlimited.setToolTip('只取消累计上限；补偿限速与观测质量检查保留。可能累计错误视觉修正。默认关闭，重启恢复±30°。')
         self.heading_unlimited.toggled.connect(lambda checked:self.heading_limit.setEnabled(not checked and self._pose_change_error() is None))
         limit_row.addWidget(self.heading_unlimited)
         self.heading_limit_apply=QtWidgets.QPushButton('应用范围')
@@ -273,7 +329,10 @@ class FusionWindow(BodyWindow):
             self.heading_unlimited.setChecked(recorded_limit is None)
             if recorded_limit is not None:self.heading_limit.setValue(round(recorded_limit))
             self.live_fusion.set_max_offset(recorded_limit)
+        from .sam_visual_preview import add_visual_controls
+        add_visual_controls(self, group_layout)
         self._sync_pose_controls()
+        sections.append((group_layout.count(), "视觉观测"))
         self.camera_preview = CameraPreview()
         self.camera_preview.image_clicked.connect(self._click_person)
         self.camera_preview.setMinimumWidth(240)
@@ -292,6 +351,7 @@ class FusionWindow(BodyWindow):
         self.detach_camera_button.setToolTip("仅移动显示画面，不重新打开相机；支持彩色、深度和回放画面。")
         self.detach_camera_button.clicked.connect(self._toggle_camera_preview_window)
         group_layout.addWidget(self.detach_camera_button)
+        sections.append((group_layout.count(), "标定管理"))
         self.camera_calibration_button = QtWidgets.QPushButton("相机标定 · 引导录制")
         self.camera_calibration_button.setEnabled(not self.replay_mode)
         self.camera_calibration_button.clicked.connect(self._show_camera_calibration)
@@ -308,6 +368,7 @@ class FusionWindow(BodyWindow):
         self.reuse_calibration_button.setEnabled(not self.replay_mode and camera_source == 'orbbec')
         self.reuse_calibration_button.clicked.connect(self._show_calibration_reuse)
         group_layout.addWidget(self.reuse_calibration_button)
+        sections.append((group_layout.count(), "动捕预览"))
         self.freeze_fusion=QtWidgets.QCheckBox('冻结视觉纠偏（保留修正，继续IMU传播）')
         group_layout.addWidget(self.freeze_fusion)
         self.live_compare_checkbox = QtWidgets.QCheckBox('双人体实时对比：陀螺＋加计 vs 陀螺＋加计＋RGB-D')
@@ -318,9 +379,11 @@ class FusionWindow(BodyWindow):
         group_layout.addWidget(self.live_compare_checkbox)
         self.live_fusion_status=QtWidgets.QLabel('实时纠偏未标定；不影响当前算法')
         self.live_fusion_status.setWordWrap(True);group_layout.addWidget(self.live_fusion_status)
+        sections.append((group_layout.count(), "标定管理"))
         invalidate=QtWidgets.QPushButton('相机/穿戴变化：停用本次相机标定')
         invalidate.clicked.connect(lambda:self.live_fusion.invalidate('相机/穿戴改变，需重标定'))
         group_layout.addWidget(invalidate)
+        sections.append((group_layout.count(), "视觉观测"))
         self.camera_status = QtWidgets.QLabel(f"识别后端：{backend}；等待启动")
         self.camera_status.setWordWrap(True)
         group_layout.addWidget(self.camera_status)
@@ -337,6 +400,7 @@ class FusionWindow(BodyWindow):
         self.session_button.setEnabled(not self.replay_mode)
         controls.addWidget(self.session_button)
         group_layout.addLayout(controls)
+        sections.append((group_layout.count(), "录制诊断"))
         timed_controls = QtWidgets.QHBoxLayout()
         timed_controls.addWidget(QtWidgets.QLabel("延迟"))
         self.record_delay = QtWidgets.QSpinBox()
@@ -362,36 +426,10 @@ class FusionWindow(BodyWindow):
         self.record_schedule_status = QtWidgets.QLabel(
             "定时录制未启动；手动或定时结束时均剔除末尾 3 秒")
         group_layout.addWidget(self.record_schedule_status)
-        note = QtWidgets.QLabel(
-            "录制包含未绘线的相机帧、原始 2D 关键点及置信度、WT901 数据和主机采集时间。"
-            "当前仅用于数据检查；视觉校正将在后续阶段加入。")
-        note.setWordWrap(True)
-        group.setToolTip(note.text())
-        main_layout = self.centralWidget().layout()
-        panel = main_layout.itemAt(1).widget()
-        # This window has camera and recording controls in addition to the
-        # original device panel; give them room without changing run.py.
-        panel.setMinimumWidth(520)
-        panel.setMaximumWidth(740)
-        main_layout.setStretch(0, 3)
-        main_layout.setStretch(1, 2)
-        panel.layout().insertWidget(2, group)
-        # The whole control panel must scroll on shorter screens: forcing the
-        # camera's minimum height alone would overlap downstream controls.
-        panel.layout().setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
-        main_layout.removeWidget(panel)
-        panel.setMinimumWidth(0)
-        panel.setMaximumWidth(16777215)
-        control_scroll = QtWidgets.QScrollArea()
-        control_scroll.setWidgetResizable(True)
-        control_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        control_scroll.setMinimumWidth(520)
-        control_scroll.setMaximumWidth(740)
-        control_scroll.setWidget(panel)
-        main_layout.addWidget(control_scroll, 2)
-        self.control_scroll = control_scroll
         if not self.replay_mode:
             self._install_live_comparison_header()
+        from .fusion_workspace import build_workspace
+        build_workspace(self, group_layout, sections)
         if isinstance(source, FusionSessionReplay):
             import json
             manifest=json.loads((source.path/'manifest.json').read_text())
@@ -402,6 +440,7 @@ class FusionWindow(BodyWindow):
                 self.pose_status.setText("此录制没有三维视觉结果；可离线分析原始 RGB-D")
             self.camera_source_combo.setEnabled(False)
             self.rgbd_rate.setEnabled(False)
+            self.camera_capture_mode.setEnabled(False)
             self.start_camera_button.setEnabled(False)
             self.camera_status.setText(
                 (f"左：你的手动轴映射（{manual_mapping_source}）；右：我的候选标定。"
@@ -540,6 +579,14 @@ class FusionWindow(BodyWindow):
         self.live_compare_labels[1].setText('右 · 陀螺＋加计＋RGB-D（非GT）\n'+'；'.join(fused))
 
     def _render_pose(self) -> None:
+        if getattr(self, 'motion_source', 'imu') == 'sam':
+            runtime = self.sam_pose_runtime
+            if runtime.matrices is not None:
+                for actor, axis, matrix in zip(self.actors, self.axis_actors, runtime.matrices):
+                    actor.user_matrix=matrix; axis.user_matrix=matrix
+                self.plotter.render()
+            self._render_dirty=False; self._last_render=time.monotonic()
+            return
         if getattr(self, '_live_compare_enabled', False):
             for actors, axes, mode, y in (
                     (self.actors, self.axis_actors, GYRO_TILT, -1.),
@@ -656,11 +703,15 @@ class FusionWindow(BodyWindow):
 
     def _sync_pose_controls(self):
         if not hasattr(self,'pose_backend_combo'):return
+        if hasattr(self,'sam_mesh_enabled'):
+            sam = self.sam_source.isChecked() and not self.replay_mode
+            self.sam_mesh_enabled.setEnabled(sam)
+            if not sam and self.sam_mesh_enabled.isChecked():self.sam_mesh_enabled.setChecked(False)
         self.pose_backend_combo.blockSignals(True);self.pose_imgsz_combo.blockSignals(True)
         self.pose_backend_combo.setCurrentIndex(self.pose_backend_combo.findData(self.vision_config.backend))
         self.pose_imgsz_combo.setCurrentIndex(self.pose_imgsz_combo.findData(self.vision_config.imgsz))
         self.pose_backend_combo.blockSignals(False);self.pose_imgsz_combo.blockSignals(False)
-        permitted=self._pose_change_error() is None
+        permitted=self._pose_change_error() is None and not (getattr(self,'sam_settings',None) is not None and self.sam_source.isChecked())
         self.pose_backend_combo.setEnabled(permitted)
         self.pose_imgsz_combo.setEnabled(permitted and self.vision_config.backend=='yolo26')
         self.pose_model_button.setEnabled(permitted and self.vision_config.backend=='yolo26')
@@ -750,6 +801,8 @@ class FusionWindow(BodyWindow):
             '。编号不是永久身份；须选择佩戴当前 IMU 的人。')
 
     def _change_pose_config(self,_index=None,*,model=None):
+        if self.sam_settings is not None and self.sam_source.isChecked():
+            self._sync_pose_controls();return
         return self._vision_controller._change_pose_config(_index, model=model)
 
     def _on_pose_error(self, message):
@@ -772,6 +825,89 @@ class FusionWindow(BodyWindow):
         self.pose_dialog.show()
         self.pose_dialog.raise_()
 
+    def _change_capture_mode(self):
+        rgb_only = self.camera_capture_mode.currentData() == "rgb"
+        if rgb_only:
+            self.depth_preview.setChecked(False)
+        self.depth_preview.setEnabled(not rgb_only)
+
+    def _disable_sam(self):
+        if self.camera_capture_mode.currentData() == "rgb" and self.camera_worker is not None:
+            QtWidgets.QMessageBox.information(self, '切换来源', '二维＋深度需要 RGB-D；请先停止相机并切换采集模式。')
+            return
+        if self.pose_worker is not None or self._pose_change_error():
+            QtWidgets.QMessageBox.information(self,'切换来源' ,'请先点击“释放视觉模型”并等待释放完成。')
+            return
+        self.sam_source.setChecked(False)
+        self.vision_metadata=self.vision_config.metadata()
+        self.vision_epoch=uuid.uuid4().hex
+        self.live_fusion.invalidate('视觉来源已切换；需重新视觉标定')
+        self._vision_changed=True
+
+    def _make_pose_worker(self, *args, **kwargs):
+        if self.sam_settings is not None and self.sam_source.isChecked():
+            from .sam3d_worker import SAM3DWorker
+            worker = SAM3DWorker(*args,settings=self.sam_settings,**kwargs)
+            worker.mesh_sink = self.mesh_client.submit if self.mesh_client is not None else None
+            worker.diagnostic_sink = self._sam_diagnostic
+            return worker
+        return RGBDPoseWorker(*args,**kwargs)
+
+    def _sam_diagnostic(self, event):
+        trace = getattr(self, '_calibration_trace', None)
+        if trace is not None:trace.append(event)
+
+    def _toggle_sam_mesh(self, enabled):
+        if not enabled:
+            if self.pose_worker is not None and hasattr(self.pose_worker, 'mesh_sink'):
+                self.pose_worker.mesh_sink = None
+            if self.mesh_client is not None:self.mesh_client.stop()
+            self.sam_mesh_status.setText('网格显示关闭；SAM 模型不受影响')
+            return
+        if self.mesh_client is not None:return  # Previous process is exiting.
+        from .sam3d_mesh_preview import MeshPreviewClient
+        client = self.mesh_client = MeshPreviewClient(self)
+        client.status.connect(self.sam_mesh_status.setText)
+        client.failed.connect(self._sam_mesh_failed)
+        client.finished.connect(lambda:self._sam_mesh_finished(client))
+        if self.pose_worker is not None and hasattr(self.pose_worker, 'mesh_sink'):
+            self.pose_worker.mesh_sink = client.submit
+        self.sam_mesh_status.setText('网格窗口已请求；等待 SAM 新预测')
+        client.start()
+
+    def _sam_mesh_failed(self, message):
+        self.sam_mesh_enabled.setChecked(False)
+        self.sam_mesh_status.setText('仅关闭网格显示：'+message)
+
+    def _sam_mesh_finished(self, client):
+        if self.mesh_client is client:self.mesh_client = None
+        client.deleteLater()
+        if self.sam_mesh_enabled.isChecked():self._toggle_sam_mesh(True)
+
+    def _configure_sam(self):
+        if self.replay_mode or self.pose_worker is not None:
+            QtWidgets.QMessageBox.information(self,'SAM 配置','请先点击“释放视觉模型”并等待释放完成，再切换配置。')
+            return
+        if self.session is not None or self._pose_change_error():
+            QtWidgets.QMessageBox.information(self,'SAM 配置','请先结束录制、标定或跟随任务后切换来源。')
+            return
+        from .sam3d_dialog import SAM3DDialog
+        dialog=SAM3DDialog(self,self.sam_settings)
+        if not dialog.exec():return
+        self.sam_settings=dialog.settings
+        self.sam_source.setChecked(True)
+        self.vision_metadata=self.sam_settings
+        self.vision_epoch=uuid.uuid4().hex
+        self.live_fusion.invalidate('视觉来源已切换为 SAM；需重新视觉标定')
+        self._vision_changed=True
+        self.rgbd_pose_enabled.setChecked(True)
+
+    @QtCore.Slot()
+    def _pose_ready(self):
+        # Ignore notifications queued by an old/replaced inference worker.
+        if self.sender() is self.pose_worker:
+            self._poll_pose()
+
     def _poll_pose(self):
         self._sync_pose_controls()
         if self.pose_worker is None:
@@ -781,6 +917,7 @@ class FusionWindow(BodyWindow):
         if estimate is not None and self.rgbd_pose_enabled.isChecked():
             self._on_pose_estimate(estimate)
         elif self.last_pose_estimate is not None and time.monotonic_ns()-self.last_pose_estimate.captured_mono_ns > 1_000_000_000:
+            # Display cache and acquisition watchdog are separate lifecycles.
             self.last_pose_estimate = None
             self.pose_status.setText("视觉观测已过期，不作当前有效数据；原始采集继续")
             if self.pose_dialog is not None:
@@ -790,7 +927,21 @@ class FusionWindow(BodyWindow):
 
     def _on_pose_estimate(self, estimate):
         if not self.replay_mode and 'vision_epoch' in estimate.diagnostics and estimate.diagnostics['vision_epoch']!=self.vision_epoch:return
+        timing=estimate.diagnostics.get('sam_transport')
+        if timing is not None:
+            timing['gui_consumed_mono_ns']=time.monotonic_ns()
         self.last_pose_estimate = estimate
+        preview=getattr(self,'sam_stl_window',None)
+        if estimate.diagnostics.get('vision_epoch') == self.vision_epoch:
+            self.sam_pose_runtime.update(estimate)
+        if preview is not None and preview.isVisible():preview.consume(estimate)
+        if self.motion_source == 'sam': self._render_dirty=True
+        self._last_pose_observation_ns = estimate.captured_mono_ns
+        trace = getattr(self, '_calibration_trace', None)
+        if trace is not None:
+            trace.event('vision_consumed', captured_mono_ns=estimate.captured_mono_ns,
+                        completed_mono_ns=getattr(estimate,'completed_mono_ns',None),
+                        age_ms=(time.monotonic_ns()-estimate.captured_mono_ns)/1e6)
         self._update_person_candidates(estimate)
         if self.palm_visual_dialog is not None:self.palm_visual_dialog.on_body(estimate)
         if self.visual_wearing_candidates:
@@ -812,11 +963,12 @@ class FusionWindow(BodyWindow):
         self.pose_status.setText(
             f"视觉 {int(estimate.valid.sum())}/8 点有效 · 推理 {estimate.inference_ms:.0f} ms"
             + (" · 回放保存结果" if self.replay_mode else f" · 观测龄期 {age_ms:.0f} ms · 输入跳过 {skipped}")
-            + " · " + estimate.diagnostics.get("reject_reason", "真实深度；纠偏仅作用于已启用融合部位"))
+            + " · " + estimate.diagnostics.get("reject_reason", "视觉纠偏仅作用于已启用融合部位"))
         if not fresh:
             self.pose_status.setText("推理结果过期，未显示为当前观测；原始采集继续")
         elif not self.depth_preview.isChecked() and estimate.frame_rgb is not None:
-            rgb = draw_pose_rgb(estimate)
+            with trace_stage(self, 'skeleton_overlay'):
+                rgb = draw_pose_rgb(estimate)
             palm=self.palm_visual_dialog
             if palm is not None and palm.active and palm.latest is not None and abs(palm.latest['captured_mono_ns']-estimate.captured_mono_ns)<=150_000_000:
                 from .palm_worker import draw_palm_diagnostics
@@ -838,6 +990,17 @@ class FusionWindow(BodyWindow):
                 self.statusBar().showMessage(f"视觉结果写入失败：{exc}")
 
     def _poll_rgbd(self):
+        with trace_stage(self, 'rgbd_callback'):
+            self._poll_rgbd_impl()
+
+    def _poll_rgbd_impl(self):
+        client = self.mesh_client
+        if client is not None:
+            client.fps = self.sam_mesh_fps.value()
+            client.opacity = self.sam_mesh_opacity.value()
+            trace = getattr(self, '_calibration_trace', None)
+            if trace is not None and client.last_timing:
+                trace.event('mesh_display', **client.last_timing)
         self._update_live_fusion_status()
         self._poll_pose()
         worker = self.camera_worker
@@ -847,22 +1010,26 @@ class FusionWindow(BodyWindow):
         if observation is None:
             return
         self.last_rgbd_observation = observation
+        if (self.rgbd_pose_enabled.isChecked() and self.pose_worker is not None
+                and not worker.has_pose_sink()):
+            self.pose_worker.submit(observation)
         if self.palm_visual_dialog is not None:self.palm_visual_dialog.submit(observation)
         self._on_observation(observation)
-        if self.rgbd_pose_enabled.isChecked() and self.pose_worker is not None:
-            self.pose_worker.submit(observation)
-        timing = observation.rgbd.timing
-        delta_ms = abs(timing["color_device_us"] - timing["depth_device_us"]) / 1000
+        timing = observation.timing
+        depth_status = " · 仅 RGB；未启动深度流"
+        if observation.rgbd is not None:
+            delta_ms = abs(timing["color_device_us"] - timing["depth_device_us"]) / 1000
+            depth_status = f" · 深度有效 {timing['valid_depth_fraction']:.0%} · RGB-D Δt {delta_ms:.3f} ms"
         self.camera_status.setText(
-            f"Gemini RGB-D · 输出上限 {worker.fps:g} FPS · 已收 {self.camera_count} 帧"
-            f" · 深度有效 {timing['valid_depth_fraction']:.0%} · RGB-D Δt {delta_ms:.3f} ms"
-            f" · GUI跳过 {worker.consumer_skipped}" + (" · RGB-D融合状态见下方" if GYRO_RGBD in self.engine.algorithm_modes.values() else " · 只采集，不做视觉纠偏"))
+            f"Gemini · 输出上限 {worker.fps:g} FPS · 已收 {self.camera_count} 帧"
+            + depth_status
+            + f" · GUI跳过 {worker.consumer_skipped}" + (" · RGB-D融合状态见下方" if GYRO_RGBD in self.engine.algorithm_modes.values() else " · 只采集，不做视觉纠偏"))
         if self.depth_preview.isChecked() or not self.rgbd_pose_enabled.isChecked() or self.last_pose_estimate is None:
             self._display_rgbd(observation)
 
     def _display_rgbd(self, observation):
         image = observation.frame_rgb
-        if self.depth_preview.isChecked():
+        if self.depth_preview.isChecked() and observation.rgbd is not None:
             import cv2
             d = observation.rgbd.aligned_depth_mm
             gray = np.uint8(np.clip(d / 6000 * 255, 0, 255))
@@ -1031,7 +1198,8 @@ class FusionWindow(BodyWindow):
                     self.candidate_engine.restore_runtime(replay_row)
             if self.session is not None:
                 try:
-                    self.session.write_imu(received_ns, packet,self.engine.runtime_snapshot(packet.device_id,received_ns))
+                    with trace_stage(self, 'imu_record'):
+                        self.session.write_imu(received_ns, packet,self.engine.runtime_snapshot(packet.device_id,received_ns))
                 except (OSError, RuntimeError) as exc:
                     self._stop_session()
                     self.statusBar().showMessage(f"联合录制中断：{exc}")
@@ -1065,7 +1233,8 @@ class FusionWindow(BodyWindow):
                     self._on_pose_estimate(estimate)
         now = time.monotonic()
         if self._render_dirty and now - self._last_render >= 1 / 30:
-            self._render_pose()
+            with trace_stage(self, 'body_render'):
+                self._render_pose()
 
         if hasattr(self.source,'diagnostic_event'):
             self.source.diagnostic_event('gui_poll_end',duration_ms=(time.monotonic()-poll_started)*1000,
@@ -1159,6 +1328,11 @@ class FusionWindow(BodyWindow):
         for dialog in dialogs:
             dialog.shutdown()
         self._cancel_record_schedule()
+        if getattr(self,'sam_stl_window',None) is not None:self.sam_stl_window.close()
+        self.sam_mesh_enabled.setChecked(False)
+        if self.mesh_client is not None and not self.mesh_client.wait(2000):
+            self.statusBar().showMessage('网格显示正在退出，请稍后关闭')
+            event.ignore();return
         self._stop_session()  # Fix the recording cutoff before SDK shutdown latency.
         self.rgbd_pose_enabled.blockSignals(True)
         self.rgbd_pose_enabled.setChecked(False)

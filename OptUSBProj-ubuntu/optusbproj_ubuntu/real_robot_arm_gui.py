@@ -201,6 +201,8 @@ class RealRobotModesDialog(RealRobotDialog):
         return self._limits().sides if self._bilateral_mode() else ('left',)
 
     def _read_arm_sample(self):
+        if getattr(self.viewer, "motion_source", "imu") == "sam":
+            raise ValueError("纯 SAM 真机接管尚未开放；请先完成仿真验证")
         sides = self._selected_sides()
         if not sides:
             raise ValueError('至少勾选一个关节输出')

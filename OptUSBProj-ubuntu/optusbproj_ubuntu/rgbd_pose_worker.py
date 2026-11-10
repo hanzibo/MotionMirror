@@ -39,6 +39,7 @@ class RGBDPoseWorker(QtCore.QThread):
         super().__init__(parent)
         self._condition = Condition()
         self._input = self._result = None
+        self._input_submitted_ns = None
         self._running = True
         self.input_skipped = self.result_skipped = 0
         self.config=config or Pose2DConfig();self.vision_epoch=vision_epoch
@@ -58,6 +59,7 @@ class RGBDPoseWorker(QtCore.QThread):
                 return
             if self._input is not None:
                 self.input_skipped += 1
+            self._input_submitted_ns = time.monotonic_ns()
             self._input = observation
             self._condition.notify()
 

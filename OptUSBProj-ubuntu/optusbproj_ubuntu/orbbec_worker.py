@@ -20,8 +20,11 @@ DEFAULT_PYTHON = Path.home() / "miniconda3/envs/orbbec336l/bin/python"
 class OrbbecWorker(QtCore.QThread):
     error = QtCore.Signal(str)
 
-    def __init__(self, python: Path = DEFAULT_PYTHON, *, fps=10., warmup=2., parent=None):
+    def __init__(self, python: Path = DEFAULT_PYTHON, *, fps=10., warmup=2., mode="rgbd", parent=None):
         super().__init__(parent)
+        if mode not in ("rgb", "rgbd"):
+            raise ValueError("未知采集模式")
+        self.mode = mode
         self.capture_epoch=uuid.uuid4().hex
         self.python = Path(python)
         self.fps, self.warmup = float(fps), float(warmup)
@@ -33,6 +36,16 @@ class OrbbecWorker(QtCore.QThread):
         self._stop_requested = False
         self.process = None
         self._killer = None
+        self._pose_sink = None
+
+    def set_pose_sink(self, sink):
+        """Thread-safe inference submission only; sink must never touch Qt widgets."""
+        with self._lock:
+            self._pose_sink = sink
+
+    def has_pose_sink(self):
+        with self._lock:
+            return self._pose_sink is not None
 
     def take_latest(self):
         with self._lock:
@@ -76,7 +89,7 @@ class OrbbecWorker(QtCore.QThread):
                     script = Path(__file__).with_name("orbbec_process.py")
                     self.process = subprocess.Popen(
                         [str(self.python), "-u", str(script), "--buffer", str(folder / "slot.bin"),
-                         "--fps", str(self.fps), "--warmup", str(self.warmup)],
+                         "--mode", self.mode, "--fps", str(self.fps), "--warmup", str(self.warmup)],
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                         text=True, bufsize=1, cwd=folder)
                     if self._stop_requested:
@@ -90,26 +103,32 @@ class OrbbecWorker(QtCore.QThread):
                         if event["type"] == "ready":
                             self.calibration = event["calibration"]
                             layouts = event["layouts"]
-                            if len(layouts) != 3 or event["nbytes"] > 128 * 1024 * 1024:
+                            if len(layouts) != (1 if self.mode == "rgb" else 3) or event["nbytes"] > 128 * 1024 * 1024:
                                 raise ValueError("RGB-D 共享缓冲区布局无效")
                             mapping = np.memmap(folder / "slot.bin", mode="r", dtype=np.uint8,
                                                 shape=(event["nbytes"],))
                         elif event["type"] == "frame":
+                            parsed_ns = time.monotonic_ns()
                             if mapping is None:
                                 raise ValueError("RGB-D 数据先于布局到达")
                             arrays = [np.ndarray(tuple(x["shape"]), dtype=x["dtype"],
                                                  buffer=mapping, offset=x["offset"]).copy()
                                       for x in layouts]
                             timing = event["timing"]
+                            timing["host_event_parsed_mono_ns"] = parsed_ns
                             timing["host_bridge_mono_ns"] = time.monotonic_ns()
                             observation = CameraObservation(
                                 timing["host_received_mono_ns"], "orbbec", arrays[0], None, None,
-                                RGBDData(arrays[1], arrays[2], self.calibration, timing))
+                                RGBDData(arrays[1], arrays[2], self.calibration, timing) if self.mode == "rgbd" else None,
+                                self.calibration, timing)
                             with self._lock:
                                 if self._latest is not None:
                                     self.consumer_skipped += 1
                                 self._latest = observation
                                 self.last_timing = timing
+                                sink = self._pose_sink
+                            if sink is not None:
+                                sink(observation)
                             self.process.stdin.write("STOP\n" if self._stop_requested else "ACK\n")
                             self.process.stdin.flush()
                         elif event["type"] == "error":

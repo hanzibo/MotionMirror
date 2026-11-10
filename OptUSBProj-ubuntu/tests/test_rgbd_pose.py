@@ -107,10 +107,14 @@ class DepthPoseTests(unittest.TestCase):
             recorder = FusionSessionRecorder(Path(folder), tail_trim_seconds=0)
             obs, xy, scores = fixture()
             recorder.write_camera(obs)
-            recorder.write_vision(DepthPoseEstimator().estimate(obs, xy, scores))
+            estimate=DepthPoseEstimator().estimate(obs, xy, scores)
+            estimate.diagnostics['sam_runtime']={'run_id':'test-run','frame_status':{'captured':True}}
+            recorder.write_vision(estimate)
             recorder.close()
             row = json.loads((recorder.path/"vision.jsonl").read_text())
             self.assertEqual(row["captured_mono_ns"], obs.captured_mono_ns)
+            manifest=json.loads((recorder.path/'manifest.json').read_text())
+            self.assertTrue(manifest['sam_runtime_runs']['test-run']['frame_status']['captured'])
             self.assertTrue((recorder.path/row["frame"]).is_file())
             replay = FusionSessionReplay(recorder.path)
             try:

@@ -50,7 +50,7 @@ class VisualWearingDialog(CameraCalibrationDialog):
         add_prior_control(self, owner, visual=True)
         self.replay.setText('双人体回放 · 现有映射 vs 视觉辅助')
         self.apply.setText('应用所选合格穿戴映射（不启用航向纠偏）')
-        layout = self.layout()
+        layout = self.content_layout
         status_index = layout.indexOf(self.status)
         layout.removeWidget(self.status)
         status_scroll = QtWidgets.QScrollArea()
@@ -94,16 +94,8 @@ class VisualWearingDialog(CameraCalibrationDialog):
         self.restore_button.setEnabled(False)
         self.restore_button.clicked.connect(self.restore_previous)
         layout.addWidget(self.restore_button)
-        # Keep the complete form usable on small/high-DPI screens. The inner
-        # status scroll handles long diagnostics; the outer scroll prevents
-        # Qt from compressing/overlapping the action buttons.
-        content = QtWidgets.QWidget()
-        content.setLayout(layout)
+        # CameraCalibrationDialog already supplies the outer scroll container.
         layout.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True); scroll.setWidget(content)
-        outer = QtWidgets.QVBoxLayout(self)
-        outer.addWidget(scroll)
         self.update_plan()
 
     def capture_parts(self):

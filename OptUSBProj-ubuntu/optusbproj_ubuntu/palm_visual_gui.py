@@ -69,6 +69,7 @@ class PalmVisualDialog(QtWidgets.QDialog):
         if h.replay_mode:return '回放中不可重做视觉参考'
         if h.session is not None or h._record_start_deadline is not None:return '请先结束联合录制/预约'
         if h.camera_source!='orbbec' or h.camera_worker is None or not h.rgbd_pose_enabled.isChecked():return '请启动Gemini和人体三维观测'
+        if getattr(h.camera_worker, 'mode', 'rgbd') == 'rgb':return '掌面深度几何需要 RGB-D；请停止相机并切换采集模式'
         if h.engine.algorithm_modes['left_hand']!='gyro_tilt':return '左手请选择陀螺＋加计，本版同步使用纯IMU轨迹'
         device=h.engine.assignments['left_hand']
         if not device or not h.engine.is_live(device,max_age=1):return '左手设备未分配或数据过期'

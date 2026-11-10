@@ -489,7 +489,7 @@ class X1LiveTests(unittest.TestCase):
         limits = []
 
         def fake_fit(model, elbow, wrist, previous, *, human_bend_deg,
-                     max_step_rad, diagnostics):
+                     max_step_rad, diagnostics, straight_prior_enabled=True):
             limits.append(np.rad2deg(max_step_rad))
             q = previous.copy()
             q[3] += max_step_rad
@@ -703,3 +703,22 @@ class X1LiveTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PriorRoutingTests(unittest.TestCase):
+    def test_disabled_prior_reaches_both_solver_backends(self):
+        from optusbproj_ubuntu.x1_retarget import fit_arm as real_fit
+        from optusbproj_ubuntu.x1_ik import solve as real_solve
+        for backend in ('least_squares', 'jacobian'):
+            engine = prepared_engine()
+            bridge = LiveRetargeter(engine, URDF, backend=backend,
+                                    straight_prior_enabled=False)
+            with patch('optusbproj_ubuntu.x1_live.fit_arm', wraps=real_fit) as fit, \
+                 patch('optusbproj_ubuntu.x1_live.solve', wraps=real_solve) as solver:
+                bridge.step()
+            if backend == 'least_squares':
+                self.assertEqual(fit.call_count,2)
+                self.assertTrue(all(not c.kwargs['straight_prior_enabled'] for c in fit.call_args_list))
+            else:
+                self.assertEqual(solver.call_count,2)
+                self.assertTrue(all(not c.args[0].straight_prior_enabled for c in solver.call_args_list))

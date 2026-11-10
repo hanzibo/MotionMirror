@@ -82,6 +82,8 @@ class SceneRuntime:
                             models[side].lower,models[side].upper,relative_targets[side]) for side in targets}
                         previous=actual
                         log.write({'mono_s':readback_at,'input_mono_s':sample['at'],
+                            'source_kind':sample.get('source_kind','imu'),
+                            'source_frame_ns':sample.get('source_frame_ns'),
                             'target':{s:q.tolist() for s,q in targets.items()},
                             'actual':{s:q.tolist() for s,q in actual.items()},'errors':errors,
                             'task':sample.get('task','positions'),'scale':sample.get('scale','uniform'),

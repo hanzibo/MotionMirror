@@ -39,7 +39,7 @@ SIDE_FIELDS = (
     "candidate_q4", "candidate_q5",
 )
 FRAME_FIELDS = (
-    "frame", "tick_mono_ns", "wall_ns", "elapsed_s", "dt_s", "send_seq",
+    "source_kind", "source_frame_ns", "vision_timing_json", "frame", "tick_mono_ns", "wall_ns", "elapsed_s", "dt_s", "send_seq",
     "ack_seq", "ack_recv_mono_ns", "ros_subscribers",
     "collision_status_json",
 ) + tuple(f"published_joint_{name}" for name in JOINT_NAMES) + tuple(f"{part}_{name}" for part in (*PARTS, *HAND_PARTS)
@@ -68,6 +68,7 @@ class X1DiagnosticRecorder:
         self.previous_tick_ns: int | None = None
         self.count = 0
         self._closed = False
+        self.sam_runtime_runs = {}
         self.manifest = {
             "format": "x1-live-diagnostic-v3",
             "purpose": "RViz preview diagnostics only; not robot control commands",
@@ -82,7 +83,7 @@ class X1DiagnosticRecorder:
                 "basis_matrix": retargeter.bases[part].tolist(),
                 "mapping_source": "wearing_calibration" if retargeter.arm_calibrated[part] else "manual_axis_mapping",
                 "neutral_matrix": retargeter.neutrals[part].tolist(),
-            } for part in PARTS},
+            } for part in PARTS if part in retargeter.ids},
             **{f"{side}_hand": ({"enabled": True,
                   "device_id": snapshot["device_id"],
                   "mapping": list(snapshot["mapping"]),
@@ -90,12 +91,13 @@ class X1DiagnosticRecorder:
                   "algorithm_mode": snapshot["algorithm_mode"],
                   "basis_matrix": snapshot["basis"].tolist(),
                   "neutral_matrix": snapshot["neutral"].tolist()}
-                if (snapshot := retargeter.hands.get(side)) is not None
+                if (snapshot := retargeter.hands.get(side)) is not None and "device_id" in snapshot
                 else {"enabled": False}) for side in SIDES},
             "urdf": str(urdf.resolve()),
             "urdf_sha256": hashlib.sha256(urdf.read_bytes()).hexdigest(),
             "solver": {"tick_interval_s": NOMINAL_TICK_S,
                        "backend": retargeter.backend, "task_mode": retargeter.task_mode,
+                       "straight_prior_enabled": getattr(retargeter, "straight_prior_enabled", True),
                        "scale_mode": retargeter.scale_mode,
                        "length_scales": {side: {"upper": values[0], "forearm": values[1]}
                                          for side, values in retargeter.length_scales.items()},
@@ -112,12 +114,28 @@ class X1DiagnosticRecorder:
                        "wrist_preview_limits_deg": {"axial": [-90, 90],
                                                     "radial": [-45, 45]}},
         }
+        if retargeter.pose_runtime is not None:
+            runtime = retargeter.pose_runtime
+            self.manifest['source_kind'] = 'sam'
+            self.manifest['sam_reference'] = [value.tolist() for value in runtime.ref]
+            self.manifest['sam_revision'] = runtime.revision
+            self.manifest['sam_active_parts'] = sorted(runtime.active)
+            self.manifest['sam_epoch'] = runtime.epoch
+            from .sam3d_runtime_info import record_runtime
+            record_runtime(self.sam_runtime_runs, runtime.estimate.diagnostics.get('sam_runtime'))
+            self.manifest['imu_sampling'] = 'not used: SAM camera capture timestamps'
+            for side in SIDES:
+                self.manifest[f'{side}_hand'] = {'enabled': side in retargeter.hands, 'source_kind': 'sam'}
+        else:
+            self.manifest['source_kind'] = 'imu'
         self._write_manifest()
         self.file = (self.path / "frames.csv").open("w", newline="", encoding="utf-8")
         self.writer = csv.DictWriter(self.file, fieldnames=FRAME_FIELDS)
         self.writer.writeheader()
+        self.events_file = (self.path/'events.jsonl').open('w', encoding='utf-8')
 
     def _write_manifest(self) -> None:
+        self.manifest['sam_runtime_runs'] = self.sam_runtime_runs
         (self.path / "manifest.json").write_text(
             json.dumps(self.manifest, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8")
@@ -130,7 +148,14 @@ class X1DiagnosticRecorder:
             raise RuntimeError("诊断录制已结束")
         if len(positions) != len(JOINT_NAMES):
             raise ValueError("双臂关节角数量不正确")
+        if retargeter.pose_runtime is not None:
+            from .sam3d_runtime_info import record_runtime
+            record_runtime(self.sam_runtime_runs,
+                           retargeter.pose_runtime.estimate.diagnostics.get('sam_runtime'))
         row = {
+            'source_kind': 'sam' if retargeter.pose_runtime is not None else 'imu',
+            'source_frame_ns': retargeter.pose_runtime.estimate.captured_mono_ns if retargeter.pose_runtime is not None else '',
+            'vision_timing_json': json.dumps(retargeter.pose_runtime.estimate.diagnostics.get('sam_transport', {})) if retargeter.pose_runtime is not None else '',
             "frame": self.count,
             "tick_mono_ns": tick_mono_ns,
             "wall_ns": time.time_ns(),
@@ -147,9 +172,9 @@ class X1DiagnosticRecorder:
         for part in (*PARTS, *HAND_PARTS):
             if part in HAND_PARTS:
                 snapshot = retargeter.hands.get(part.removesuffix("_hand"))
-                device = snapshot["device_id"] if snapshot else None
+                device = snapshot.get("device_id") if snapshot else None
             else:
-                device = retargeter.ids[part]
+                device = retargeter.ids.get(part)
             if device is None:
                 continue
             packet = engine.packets.get(device)
@@ -216,6 +241,11 @@ class X1DiagnosticRecorder:
         if self.count % 20 == 0:
             self.file.flush()
 
+    def event(self, name, **data):
+        if self._closed:return
+        self.events_file.write(json.dumps(dict(event=name, mono_ns=time.monotonic_ns(), **data), ensure_ascii=False)+'\n')
+        self.events_file.flush()
+
     def close(self, reason: str = "stopped") -> None:
         if self._closed:
             return
@@ -224,6 +254,7 @@ class X1DiagnosticRecorder:
             self.file.flush()
         finally:
             self.file.close()
+            self.events_file.close()
         self.manifest.update({"finished_wall_ns": time.time_ns(),
                               "frames": self.count, "stop_reason": reason})
         self._write_manifest()

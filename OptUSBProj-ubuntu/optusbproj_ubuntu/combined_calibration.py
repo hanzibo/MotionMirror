@@ -186,7 +186,9 @@ def camera_diagnostics(vision, series, part, data, windows, check_phases):
                 endpoints_camera_m=xyz.tolist(),endpoint_depth_difference_m=float(xyz[1,2]-xyz[0,2]))
             samples[phase]=(Rotation.from_matrix(rotations).mean().as_matrix(),p,v)
         summaries[phase]=metric
-    diagnostic={'note':'预测与RGB-D表面方向的一致性，非GT；不改变拟合/验收门槛',
+    sam_reference=bool(vision) and all(row.get('format')=='sam3d-bone-observation-v1' for row in vision)
+    diagnostic={'note':('IMU预测与SAM模型骨段方向的一致性，非GT；端点Z差来自模型，不是深度测量；不改变拟合/验收门槛'
+                        if sam_reference else '预测与RGB-D表面方向的一致性，非GT；不改变拟合/验收门槛'),
                 'windows':summaries,'return_vs_initial':{}}
     if 'neutral' in samples and 'neutral_return' in samples:
         n=samples['neutral'];r=samples['neutral_return']

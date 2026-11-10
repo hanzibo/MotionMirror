@@ -36,6 +36,9 @@ def needs_review(result):
 
 
 def _trusted_points(row, indices):
+    if row.get('format')=='sam3d-bone-observation-v1':
+        xyz=np.asarray(row['points_camera_m'],float)
+        return xyz if all(row['valid'][i] for i in indices) and np.isfinite(xyz[list(indices)]).all() else None
     coco = (5, 6, 7, 8, 9, 10, 11, 12)
     if not all(row['valid'][i] and row['support'][i] >= .7 and
                row['confidence'][coco[i]] >= .6 for i in indices):
@@ -187,9 +190,7 @@ def body_frame(neutral_rows):
     ups, lefts = [], []
     for row in neutral_rows:
         ids = (0, 1, 6, 7)
-        if not all(row['valid'][i] and row['support'][i] >= .7 for i in ids):
-            continue
-        if min(row['confidence'][i] for i in (5, 6, 11, 12)) < .6:
+        if _trusted_points(row,ids) is None:
             continue
         xyz = np.asarray(row['points_camera_m'], float)
         if not np.isfinite(xyz[list(ids)]).all():

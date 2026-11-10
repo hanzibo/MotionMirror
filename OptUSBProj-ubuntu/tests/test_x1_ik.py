@@ -103,3 +103,24 @@ class IKTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StraightPriorOptionTests(unittest.TestCase):
+    def test_disabled_prior_residual_and_jacobian_and_legacy_parity(self):
+        from optusbproj_ubuntu.x1_retarget import fit_arm
+        for side in ('left', 'right'):
+            model = PoEArmKinematics(URDF, side)
+            q = np.array([.2,-.1,.1,.4,0.,0.])
+            _, e, w = model.points(q)
+            task = ArmTask(model,e,w,q.copy(),20.,straight_prior_enabled=False)
+            residual, jacobian = task.evaluate(q,True)
+            self.assertEqual(residual[-1],0.)
+            np.testing.assert_array_equal(jacobian[-1],np.zeros(6))
+            legacy,*_ = fit_arm(model,e,w,q,human_bend_deg=20.,straight_prior_enabled=False)
+            result = solve(task,'least_squares')
+            np.testing.assert_allclose(result.q,legacy,atol=1e-5)
+            enabled = ArmTask(model,e,w,q.copy(),20.)
+            self.assertGreater(abs(enabled.evaluate(q)[-1]),.1)
+            analytic = solve(task,'jacobian')
+            self.assertTrue(analytic.success)
+            self.assertLess(np.linalg.norm(analytic.q-legacy),.02)

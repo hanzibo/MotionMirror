@@ -18,6 +18,7 @@ class ArmTask:
     bend: AngleDegrees = 180.
     relative_rotation: RotationMatrix | None = None
     target_pose: TransformMeters | None = None
+    straight_prior_enabled: bool = True
 
     @property
     def mode(self):
@@ -36,7 +37,8 @@ class ArmTask:
                 return r
             Jb = adjoint(inverse(hand)) @ m.space_jacobian(q)
             return r, weights[:, None] * (-se3_left_inverse(e) @ Jb)
-        straight = .65 * np.clip((45. - self.bend) / 35., 0., 1.)
+        straight = (.65 * np.clip((45. - self.bend) / 35., 0., 1.)
+                    if self.straight_prior_enabled else 0.)
         wrist_bias = .06 if self.relative_rotation is not None else .5
         r = [5. * (hand[:3, 3] - self.wrist),
              2.5 * (elbow[:3, 3] - self.elbow),

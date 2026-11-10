@@ -47,11 +47,20 @@ def analyze_camera(args, *, context=None):
     if not args.train[0] <= args.neutral[0] < args.neutral[1] <= args.train[1]:
         raise ValueError('neutral 必须位于 train 内')
     manifest = context.manifest
+    dynamics=manifest.get('heading_dynamics',dict(tau_s=3.,max_rate_deg_s=3.))
+    import json
+    event_path=args.session/'fusion_events.jsonl'
+    dynamics_events=[]
+    if event_path.exists():
+        with event_path.open() as stream:
+            dynamics_events=[event for line in stream if (event:=json.loads(line)).get('type')=='heading_dynamics_changed']
+        dynamics_events.sort(key=lambda event:event['time_ns'])
     try:participants=capture_parts(args.session,args.parts,guide=context.guide)
     except ValueError as exc:raise ValueError(str(exc))
     rows = context.vision
     if not rows:
         raise ValueError('没有 RGB-D 三维观测')
+    sam_reference = all(r.get('format') == 'sam3d-bone-observation-v1' for r in rows)
     origin = int(manifest['started_mono_ns'])
     guide_path=args.session/'camera_guide.json'
     guide=context.guide
@@ -83,12 +92,15 @@ def analyze_camera(args, *, context=None):
               'orientation_source':'live_runtime_pose' if args.live_state else 'recomputed_from_raw_imu',
               'camera_epoch':manifest.get('camera_epoch'),
               'vision_config':manifest.get('vision_config'),'vision_epoch':manifest.get('vision_epoch'),
-              'heading_max_offset_deg':args.max_offset_deg,
+              'heading_max_offset_deg':None if sam_reference else args.max_offset_deg,
+              'heading_direct_reference':sam_reference,
+              'heading_min_innovation_deg':1. if sam_reference else 0.,
               'neutral_window_s':args.neutral, 'training_window_s':args.train,
               'camera_up_assumption':'upright torso shoulder-to-hip direction in neutral window; NOT a measured floor gravity',
               'camera_up':up_camera.tolist(), 'neutral_up_spread_p90_deg':up_spread,
               'clock_note':'device time for gyro integration, host arrival for matching; lag=0 not physically synchronized',
-              'measurement_note':'direction errors are against noisy RGB-D surfaces, NOT ground-truth pose accuracy; no axial twist correction',
+              'measurement_note':('direction errors are against SAM predicted bones, NOT ground-truth pose accuracy; no axial twist correction'
+                                  if sam_reference else 'direction errors are against noisy RGB-D surfaces, NOT ground-truth pose accuracy; no axial twist correction'),
               'participants':participants,'parts':{}}
     outputs = [{'captured_mono_ns':r['captured_mono_ns'],'completed_mono_ns':r['completed_mono_ns'],
                 'time_s':seconds(r),'frame':r['frame'],'vision':r, 'parts':{}} for r in rows]
@@ -141,10 +153,17 @@ def analyze_camera(args, *, context=None):
         if visible_protocol:
             summary['training_phase_samples']={p:len(v) for p,v in phase_directions.items()}
             summary['oblique_lateral_separation_deg']=separation
-        corrector = HeadingCorrector(up_camera,max_offset_deg=args.max_offset_deg)
+        corrector = HeadingCorrector(up_camera,tau_s=dynamics['tau_s'],max_rate_deg_s=dynamics['max_rate_deg_s'],min_innovation_deg=1. if sam_reference else 0.,
+                                     max_offset_deg=args.max_offset_deg)
         gates, baseline_errors, fused_before_errors, fused_after_errors = Counter(), [], [], []
         events = []
+        dynamics_index=0
         for r, output in zip(rows,outputs):
+            while dynamics_index<len(dynamics_events) and dynamics_events[dynamics_index]['time_ns']<=r.get('completed_mono_ns',r['captured_mono_ns']):
+                event=dynamics_events[dynamics_index]
+                validated=HeadingCorrector(up_camera,tau_s=event['tau_s'],max_rate_deg_s=event['max_rate_deg_s'])
+                corrector.tau_s=validated.tau_s;corrector.max_rate=validated.max_rate
+                dynamics_index+=1
             matrix = series.at(r['captured_mono_ns'])
             if matrix is None:
                 output['parts'][part]={'reason':'无可插值 IMU / 间隔超过100ms'}
@@ -156,7 +175,8 @@ def analyze_camera(args, *, context=None):
             applied, innovation = False, None
             validation = seconds(r) > args.train[1]
             if validation and fit.accepted and d is not None:
-                applied, reason, innovation = corrector.update(seconds(r),predicted,d)
+                applied, reason, innovation = corrector.update(seconds(r),predicted,d,
+                    direct_reference=r.get('format')=='sam3d-bone-observation-v1')
                 baseline_errors.append(angle_deg(predicted,d))
                 fused_before_errors.append(angle_deg(before @ fit.bone_axis_sensor,d))
             elif not validation:

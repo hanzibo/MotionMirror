@@ -16,7 +16,8 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .x1_live import PREVIEW_PORT, LiveRetargeter, PreviewSender, readiness
+from .x1_live import PREVIEW_PORT, LiveRetargeter, PreviewSender, readiness, VISION_TIMEOUT_S
+from .scene_robot_state import StaleImuInput
 from .x1_live_recording import X1DiagnosticRecorder
 
 
@@ -125,6 +126,11 @@ class X1PreviewDialog(QtWidgets.QDialog):
         self.backend_combo.addItem("PoE / 解析雅可比迭代", "jacobian")
         solver_row.addWidget(self.backend_combo)
         layout.addLayout(solver_row)
+        self.disable_straight_prior = QtWidgets.QCheckBox("取消近伸直先验（实验：减少屈肘时的额外摆动）")
+        self.disable_straight_prior.setToolTip(
+            "仅影响仿人位置任务。勾选后取消人体屈肘角小于45°时将第四轴拉向零角的代价；"
+            "其他关节、位置权重及保护不变。默认不勾选，停止后可切回原算法。")
+        layout.addWidget(self.disable_straight_prior)
         scale_row = QtWidgets.QHBoxLayout()
         scale_row.addWidget(QtWidgets.QLabel("长度换算"))
         self.scale_combo = QtWidgets.QComboBox()
@@ -373,7 +379,8 @@ class X1PreviewDialog(QtWidgets.QDialog):
                             follow_left_hand=self.follow_left_hand.isChecked(),
                             follow_right_hand=self.follow_right_hand.isChecked(),
                             task_mode="pose" if self.precise_pose.isChecked() else "mimic",
-                            allow_manual_arms=self.manual_arms.isChecked())
+                            allow_manual_arms=self.manual_arms.isChecked(),
+                            pose_runtime=(self.host.sam_pose_runtime if getattr(self.host, 'motion_source', 'imu') == 'sam' else None))
         if self.host.calibration_dialog is not None and self.host.calibration_dialog.isVisible():
             reasons.append("请先关闭穿戴标定窗口")
         if self.host.settings_dialog is not None and self.host.settings_dialog.isVisible():
@@ -385,6 +392,10 @@ class X1PreviewDialog(QtWidgets.QDialog):
             self.readiness_label.setText("臂段及已启用手掌的标定快照已锁定；归零或改绑会自动停止预览。")
             return
         reasons = self._preconditions()
+        if getattr(self.host, 'motion_source', 'imu') == 'sam':
+            self.readiness_label.setText('纯 SAM → STL → X1 RViz：'+ ('准备就绪' if not reasons else '；'.join(reasons)))
+            self.start_button.setEnabled(not reasons and URDF.is_file())
+            return
         self.readiness_label.setText(
             ("准备就绪：快速验证，未标定臂段使用手动映射；不代表映射精度已验证"
              if self.manual_arms.isChecked() else
@@ -405,9 +416,11 @@ class X1PreviewDialog(QtWidgets.QDialog):
                 follow_left_hand=self.follow_left_hand.isChecked(),
                 follow_right_hand=self.follow_right_hand.isChecked(),
                 backend=self.backend_combo.currentData(),
+                straight_prior_enabled=not self.disable_straight_prior.isChecked(),
                 task_mode="pose" if self.precise_pose.isChecked() else "mimic",
                 scale_mode=self.scale_combo.currentData(),
-                allow_manual_arms=self.manual_arms.isChecked())
+                allow_manual_arms=self.manual_arms.isChecked(),
+                            pose_runtime=(self.host.sam_pose_runtime if getattr(self.host, 'motion_source', 'imu') == 'sam' else None))
             self.sender = PreviewSender()
             self._start_ros_receiver()
             self._begin_collision_policy()
@@ -426,6 +439,7 @@ class X1PreviewDialog(QtWidgets.QDialog):
         self.follow_left_hand.setEnabled(False)
         self.follow_right_hand.setEnabled(False)
         self.backend_combo.setEnabled(False)
+        self.disable_straight_prior.setEnabled(False)
         self.scale_combo.setEnabled(False)
         self.precise_pose.setEnabled(False)
         self.manual_arms.setEnabled(False)
@@ -452,11 +466,13 @@ class X1PreviewDialog(QtWidgets.QDialog):
             self.sender = None
         self._stop_ros_receiver()
         self.retargeter = None
+        self._vision_waiting = False
         self.first_send_at = None
         self.stop_button.setEnabled(False)
         self.follow_left_hand.setEnabled(True)
         self.follow_right_hand.setEnabled(True)
         self.backend_combo.setEnabled(True)
+        self.disable_straight_prior.setEnabled(True)
         self.scale_combo.setEnabled(True)
         self.precise_pose.setEnabled(True)
         self.manual_arms.setEnabled(True)
@@ -677,6 +693,7 @@ class X1PreviewDialog(QtWidgets.QDialog):
             if not self._collision_ready():
                 return
             tick_ns = time.monotonic_ns()
+            input_stage = "before_ik"
             self.sender.poll_ack()
             if self.collision_protection.isChecked():
                 choices = [s for s in (self.sender.safety, self._safety) if s and
@@ -691,10 +708,24 @@ class X1PreviewDialog(QtWidgets.QDialog):
                 # Continue the candidate trajectory during normal tracking.
                 # Re-anchoring EVERY tick to delayed feedback creates alternating
                 # trajectories. The ROS bridge independently limits/checks output.
-            q, status = self.retargeter.step(now=tick_ns / 1e9,
-                                           commit=True)
+            visual = getattr(self.host, 'motion_source', 'imu') == 'sam'
+            q, status = self.retargeter.step(now=tick_ns / 1e9, commit=not visual)
+            solve_finished_ns = time.monotonic_ns()
+            input_stage = 'after_ik'
+            if visual:
+                # Do not commit an expired solve; reanchor to last published q.
+                self.retargeter.pose_runtime.sample(('left', 'right'), list(self.retargeter.hands),
+                                                   max_age_s=self.retargeter.max_age_s)
+                self.retargeter.accept_published(q)
+                if getattr(self, '_vision_waiting', False):
+                    if self.recorder is not None:self.recorder.event('vision_input_resumed')
+                    self._vision_waiting = False
             sent_at = time.monotonic()
             self.sender.send(q)
+            if visual:
+                self.retargeter.pose_runtime.estimate.diagnostics.setdefault('sam_transport', {}).update(
+                    x1_solve_started_ns=tick_ns, x1_solve_finished_ns=solve_finished_ns,
+                    x1_sent_ns=time.monotonic_ns())
             if self.first_send_at is None:
                 # Geometry initialization has its own watchdog. Start the
                 # first-ACK deadline only when a frame was actually sent.
@@ -708,6 +739,22 @@ class X1PreviewDialog(QtWidgets.QDialog):
                     ack_recv_mono_ns=self.sender.last_ros_recv_mono_ns,
                     ros_subscribers=self.sender.subscribers,
                     safety=safety if self.collision_protection.isChecked() else self._safety)
+        except StaleImuInput as exc:
+            if getattr(self.host, 'motion_source', 'imu') != 'sam':
+                self.stop(f'X1 预览已停止：{exc}');return
+            runtime = self.retargeter.pose_runtime
+            waiting = 0 <= exc.age < VISION_TIMEOUT_S
+            if self.recorder is not None and (not getattr(self, '_vision_waiting', False) or not waiting):
+                self.recorder.event('vision_input_waiting' if waiting else 'vision_input_timeout',
+                    stage=input_stage, age_ms=exc.age*1000,
+                    source_frame_ns=runtime.estimate.captured_mono_ns,
+                    timing=runtime.estimate.diagnostics.get('sam_transport', {}))
+            if waiting:
+                self._vision_waiting=True
+                self.ros_status.setText(f'视觉暂时过期 {exc.age*1000:.0f} ms；保持末次角度，等待新帧（1秒断流停止）')
+                return
+            self.stop(f'X1 预览已停止：视觉持续断流；{exc}')
+            return
         except (OSError, ValueError, RuntimeError) as exc:
             self.stop(f"X1 预览已停止：{exc}")
             return

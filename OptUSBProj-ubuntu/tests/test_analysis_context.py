@@ -30,6 +30,42 @@ def options(session, output, context):
 
 
 class AnalysisContextTests(unittest.TestCase):
+    def test_sam_offline_large_heading_reference_matches_live_policy(self):
+        from scipy.spatial.transform import Rotation
+        from optusbproj_ubuntu.rgbd_fusion import HeadingCorrector
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp);session=root/'capture';session.mkdir()
+            capture(session,camera_oblique=True)
+            rows=[json.loads(line) for line in (session/'vision.jsonl').read_text().splitlines()]
+            # Independent validation is deliberately inconsistent; the offline
+            # simulation may follow SAM, but must still reject this calibration.
+            up=np.array([0,0,1.])
+            for row in rows:
+                if row['captured_mono_ns']>25_000_000_000:
+                    xyz=np.array(row['points_camera_m'])
+                    row['points_camera_m']=Rotation.from_rotvec(up*np.radians(70)).apply(xyz).tolist()
+            for sam in (False,True):
+                for row in rows:
+                    if sam:row['format']='sam3d-bone-observation-v1'
+                (session/'vision.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
+                ctx=AnalysisContext(session)
+                original=HeadingCorrector.update
+                calls=[]
+                def update(corrector,*args,**kwargs):
+                    calls.append(kwargs.get('direct_reference',False))
+                    return original(corrector,*args,**kwargs)
+                with patch.object(HeadingCorrector,'update',update):
+                    report=analyze_camera(options(session,root/str(sam),ctx),context=ctx)
+                self.assertTrue(calls)
+                self.assertEqual(set(calls),{sam})
+                self.assertEqual(report['heading_direct_reference'],sam)
+                if sam:
+                    self.assertIsNone(report['heading_max_offset_deg'])
+                    for data in report['parts'].values():
+                        self.assertNotIn('视觉/IMU 倾斜不一致',data['gates'])
+                        self.assertNotIn('航向创新过大，拒绝强行纠偏',data['gates'])
+                        self.assertFalse(data['accepted'])
+
     def test_shared_and_independent_runs_have_exact_reports_and_exports(self):
         for corrupt,visual in ((False,False),(True,False),(False,True)):
             with self.subTest(corrupt=corrupt,visual=visual),TemporaryDirectory() as tmp:

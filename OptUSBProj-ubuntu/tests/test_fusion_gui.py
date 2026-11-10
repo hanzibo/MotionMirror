@@ -30,6 +30,86 @@ class FusionGuiTests(TestCase):
     def setUpClass(cls):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
+    def test_sam_observation_toggle_keeps_model_until_explicit_release(self):
+        class FakeSource:
+            def seen_devices(self, max_age=3):return {}
+            def close(self):pass
+        with TemporaryDirectory() as directory, patch.object(FusionWindow, 'start_camera'):
+            window = FusionWindow(FakeSource(), Path(directory)/'settings.json', {}, {}, camera_source='orbbec')
+            window.poll_timer.stop()
+            worker = Mock()
+            try:
+                window.sam_source.setChecked(True)
+                window.pose_worker = worker
+                with patch.object(window._camera_controller, 'pose_factory') as factory:
+                    window.rgbd_pose_enabled.setChecked(True)
+                    window.last_pose_estimate = object()
+                    window.rgbd_pose_enabled.setChecked(False)
+                    worker.stop.assert_not_called()
+                    self.assertIsNone(window.last_pose_estimate)
+                    self.assertIn('SAM 模型保留', window.pose_status.text())
+                    window.rgbd_pose_enabled.setChecked(True)
+                    self.assertIs(window.pose_worker, worker)
+                    factory.assert_not_called()
+                    button = next(b for b in window.findChildren(QtWidgets.QPushButton)
+                                  if b.text() == '释放视觉模型')
+                    button.click()
+                    worker.stop.assert_called_once()
+                    self.assertFalse(window.rgbd_pose_enabled.isChecked())
+            finally:
+                window.pose_worker = None
+                window.close()
+
+    def test_rgb_only_selector_disables_depth_preview_and_rejects_depth_backend(self):
+        class Source:
+            def seen_devices(self, max_age=3):return {}
+            def close(self):pass
+        with TemporaryDirectory() as directory, patch.object(FusionWindow, 'start_camera'):
+            window = FusionWindow(Source(), Path(directory)/'settings.json', {}, {}, camera_source='orbbec')
+            window.poll_timer.stop()
+            try:
+                window.depth_preview.setChecked(True)
+                window.camera_capture_mode.setCurrentIndex(window.camera_capture_mode.findData('rgb'))
+                self.assertFalse(window.depth_preview.isChecked())
+                self.assertFalse(window.depth_preview.isEnabled())
+                with patch.object(window._camera_controller, 'pose_factory') as factory:
+                    window.rgbd_pose_enabled.setChecked(True)
+                    factory.assert_not_called()
+                self.assertFalse(window.rgbd_pose_enabled.isChecked())
+                self.assertIn('仅 RGB', window.pose_status.text())
+                window.camera_capture_mode.setCurrentIndex(window.camera_capture_mode.findData('rgbd'))
+                self.assertTrue(window.depth_preview.isEnabled())
+            finally:
+                window.close()
+
+    def test_tabs_preserve_backend_state_and_control_ownership(self):
+        class Source:
+            def seen_devices(self, max_age=3): return {}
+            def close(self): pass
+        with TemporaryDirectory() as directory, patch.object(FusionWindow, 'start_camera'):
+            window = FusionWindow(Source(), Path(directory)/'settings.json', {}, {})
+            window.poll_timer.stop()
+            try:
+                engine, source = window.engine, window.source
+                worker = Mock()
+                window.pose_worker = worker
+                for index in range(6):
+                    window.workspace_tabs.setCurrentIndex(index)
+                    self.app.processEvents()
+                    self.assertIs(window.engine, engine)
+                    self.assertIs(window.source, source)
+                    self.assertIs(window.pose_worker, worker)
+                worker.stop.assert_not_called()
+                for widget, page in ((window.camera_preview, '视觉观测'),
+                                     (window.session_button, '录制诊断'),
+                                     (window.real_robot_button, '机器人'),
+                                     (window.freeze_fusion, '动捕预览'),
+                                     (window.calibration_button, '标定管理')):
+                    self.assertTrue(window.workspace_pages[page].isAncestorOf(widget))
+            finally:
+                window.pose_worker = None
+                window.close()
+
     def test_gripper_popup_reuses_host_packets_and_reopens(self):
         class FakeSource:
             def seen_devices(self,max_age=3):return {}
@@ -156,11 +236,9 @@ class FusionGuiTests(TestCase):
             window = FusionWindow(source, path / "settings.json", {}, {})
             try:
                 self.assertTrue(window.replay_mode)
-                layout = window.centralWidget().layout()
-                panel = layout.itemAt(1).widget()
-                self.assertEqual((layout.stretch(0), layout.stretch(1)), (3, 2))
-                self.assertEqual((panel.minimumWidth(), panel.maximumWidth()),
-                                 (520, 740))
+                self.assertEqual(window.workspace_tabs.count(), 6)
+                self.assertEqual(window.workspace_splitter.count(), 2)
+                self.assertIn('视觉观测', window.workspace_pages)
                 self.assertIsNone(window.camera_worker)
                 self.assertFalse(window.session_button.isEnabled())
                 window._poll()
@@ -218,8 +296,8 @@ class FusionGuiTests(TestCase):
                 self.assertGreater(bounds[3] - bounds[2], 1.6)
                 self.assertNotIn("right_upper_arm", window.engine.continuous_basis)
                 self.assertIn("right_upper_arm", window.candidate_engine.continuous_basis)
-                self.assertIn("你的映射", window.centralWidget().layout().itemAt(
-                    0).widget().findChildren(QtWidgets.QLabel)[0].text())
+                self.assertTrue(any("你的映射" in label.text() for label in
+                                    window.workspace_splitter.widget(0).findChildren(QtWidgets.QLabel)))
                 self.assertFalse(window.combos["right_upper_arm"].isEnabled())
                 self.assertFalse(window.mapping_buttons["right_upper_arm"].isEnabled())
                 source.poll_timed = lambda: [(1, SimpleNamespace(

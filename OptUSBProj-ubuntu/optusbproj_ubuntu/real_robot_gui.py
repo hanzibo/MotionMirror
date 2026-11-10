@@ -216,6 +216,8 @@ class RealRobotDialog(QtWidgets.QDialog):
 
     def _poll(self):
         try:
+            if getattr(self.viewer, 'motion_source', 'imu') == 'sam':
+                raise ValueError('纯 SAM 真机控制尚未开放，请先验证仿真')
             sample, signature = pose_sample(self.viewer.engine, ['left'], [], self.manual.isChecked())
             theta = elbow_angle(sample['sides']['left']['directions'])
             deadline = sample['at'] + .25 - max(sample['device_ages_ms'].values()) / 1000

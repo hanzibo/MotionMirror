@@ -27,6 +27,51 @@ class Worker:
 
 
 class ControllerTests(TestCase):
+    def test_capture_sink_follows_enable_pause_error_and_restart(self):
+        w=self.camera_host(); c=self.camera_controller(w)
+        w.camera_worker=NS(set_pose_sink=Mock())
+        w.pose_worker=NS(submit=Mock(),stop=Mock())
+        w.sam_source.isChecked=lambda:True
+        c._set_rgbd_pose(True)
+        w.camera_worker.set_pose_sink.assert_called_with(w.pose_worker.submit)
+        c._set_rgbd_pose(False)
+        w.camera_worker.set_pose_sink.assert_called_with(None)
+        w.pose_worker.stop.assert_not_called()  # Keep the warm SAM model.
+        c._set_rgbd_pose(True)
+        w.camera_worker.set_pose_sink.assert_called_with(w.pose_worker.submit)
+        c._on_pose_error('test error')
+        w.camera_worker.set_pose_sink.assert_called_with(None)
+
+    def test_rgb_only_rejects_depth_estimator_without_stopping_warm_sam(self):
+        w = self.camera_host()
+        w.camera_capture_mode = Mock(currentData=lambda:'rgb')
+        w.sam_source.isChecked = lambda:False
+        c = self.camera_controller(w)
+        factory = Mock()
+        c.pose_factory = factory
+        c._set_rgbd_pose(True)
+        factory.assert_not_called()
+        w.rgbd_pose_enabled.setChecked.assert_called_with(False)
+        self.assertIn('仅 RGB', w.pose_status.setText.call_args.args[0])
+        w.sam_source.isChecked = lambda:True
+        w.pose_worker = NS(submit=Mock(),stop=Mock())
+        c._set_rgbd_pose(False)
+        w.pose_worker.stop.assert_not_called()
+
+    def test_rgb_capture_mode_passed_and_locked_until_capture_finishes(self):
+        w = self.camera_host()
+        w.camera_capture_mode = Mock(currentData=lambda:'rgb')
+        w.rgbd_pose_enabled.isChecked = lambda:False
+        c = self.camera_controller(w)
+        factory = Mock(side_effect=Worker)
+        c.orbbec_type = factory
+        c.start_camera()
+        self.assertEqual(factory.call_args.kwargs['mode'], 'rgb')
+        w.camera_capture_mode.setEnabled.assert_called_with(False)
+        c.orbbec_type = Worker
+        c._on_camera_finished()
+        w.camera_capture_mode.setEnabled.assert_called_with(True)
+
     def test_imports_do_not_load_qt_or_fusion_window(self):
         code = ('import sys; from optusbproj_ubuntu import '
                 'fusion_camera_controller, fusion_recording_controller, '
@@ -42,7 +87,7 @@ class ControllerTests(TestCase):
                   _on_camera_error=Mock(), _on_camera_finished=Mock(),
                   camera_source_combo=Mock(), start_camera_button=Mock(),
                   stop_camera_button=Mock(), camera_status=Mock(), session=None,
-                  rgbd_pose_enabled=Mock(), live_fusion=Mock(),
+                  rgbd_pose_enabled=Mock(), sam_source=Mock(isChecked=lambda:False), live_fusion=Mock(),
                   _stop_session=Mock(), pose_worker=None, pose_dialog=None,
                   vision_config='config', vision_epoch='epoch', person_target='person',
                   _on_pose_error=Mock(), _on_pose_finished=Mock(), pose_status=Mock())
@@ -75,6 +120,38 @@ class ControllerTests(TestCase):
         w._on_pose_error.assert_called_once_with('current failure')
         w.pose_status.setText.assert_called_once_with('current status')
 
+    def test_explicit_release_completes_and_allows_reloading(self):
+        w=self.camera_host(); c=self.camera_controller(w)
+        w.sam_config_button=Mock(isEnabled=lambda:True)
+        w.sam_legacy_button=Mock(isEnabled=lambda:True)
+        w.sam_release_button=Mock(isEnabled=lambda:True)
+        w.rgbd_pose_enabled.isEnabled=lambda:True
+        c._set_rgbd_pose(True); old=w.pose_worker
+        late_status=old.status.connect.call_args.args[0]
+        c.release_pose_model()
+        self.assertTrue(c.releasing_pose)
+        old.stop.assert_called_once()
+        w.sam_config_button.setEnabled.assert_called_with(False)
+        late_status('late inference status')
+        self.assertIn('正在释放',w.pose_status.setText.call_args.args[0])
+        c._set_rgbd_pose(True)  # queued/programmatic toggles must not restart
+        self.assertIs(w.pose_worker,old)
+        c._on_pose_finished()
+        self.assertFalse(c.releasing_pose)
+        self.assertIsNone(w.pose_worker)
+        self.assertIn('已释放',w.pose_status.setText.call_args.args[0])
+        w.sam_config_button.setEnabled.assert_called_with(True)
+        old.deleteLater.assert_called_once()
+        c._set_rgbd_pose(True)
+        self.assertIsNot(w.pose_worker,old)
+        w.pose_worker.start.assert_called_once()
+
+    def test_release_without_model_reports_completed_immediately(self):
+        w=self.camera_host();c=self.camera_controller(w)
+        c.release_pose_model()
+        self.assertFalse(c.releasing_pose)
+        self.assertIn('已释放',w.pose_status.setText.call_args.args[0])
+
     def test_quick_pose_restart_waits_for_finished_callback(self):
         w=self.camera_host(); c=self.camera_controller(w)
         c._set_rgbd_pose(True); old=w.pose_worker
@@ -100,7 +177,7 @@ class ControllerTests(TestCase):
                 algorithm_modes={}, continuous_basis={}, natural_hand_references={'x':{'v':1}},
                 calibration_references={}), vision_metadata={'signature':'s'},
             vision_epoch='v',last_pose_estimate=None,
-            live_fusion=NS(max_offset_deg=30,bindings={'arm':({'device_id':'a'},NS(offset_rad=.2))}),
+            live_fusion=NS(tau_s=3.,max_rate_deg_s=3.,max_offset_deg=30,bindings={'arm':({'device_id':'a'},NS(offset_rad=.2))}),
             statusBar=Mock(return_value=Mock()), _start_session=Mock(return_value=True),
             _stop_session=Mock(), _update_record_schedule=Mock())
 

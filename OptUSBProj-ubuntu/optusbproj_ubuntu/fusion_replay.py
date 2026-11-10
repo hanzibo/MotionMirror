@@ -116,7 +116,9 @@ class FusionSessionReplay:
                                 self.camera_calibration, depth["timing"])
             self._camera_due.append(CameraObservation(
                 int(row["captured_mono_ns"]), row["backend"], rgb,
-                xy, confidence, rgbd))
+                xy, confidence, rgbd,
+                self.camera_calibration if row.get("camera") else None,
+                row.get("camera", {}).get("timing")))
             self._next_camera = self._read_camera()
         while self._next_vision is not None and self._next_vision["captured_mono_ns"] <= due_ns and len(self._vision_due) < 32:
             import cv2

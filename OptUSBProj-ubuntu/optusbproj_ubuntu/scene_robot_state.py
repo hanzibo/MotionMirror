@@ -85,9 +85,9 @@ def dispatch_reason(enabled,generation,current_generation,current,sample,now):
 
 
 class StaleImuInput(ValueError):
-    def __init__(self,part,device,age):
+    def __init__(self,part,device,age,*,source="IMU",max_age_s=.25):
         self.age=age
-        super().__init__(f'IMU 数据不新鲜：{part} / {device}，年龄 {age*1000:.0f} ms（允许 -100…250 ms）')
+        super().__init__(f'{source} 数据不新鲜：{part} / {device}，年龄 {age*1000:.0f} ms（允许 -100…{max_age_s*1000:g} ms）')
 
 
 def temporary_imu_gap(exc):
@@ -118,6 +118,12 @@ def pose_sample(engine,sides,hand_sides,manual=False) -> tuple[SceneSnapshot, tu
                           engine.neutral[device].tobytes(),
                           None if basis is None else basis.tobytes()))
     transforms=engine.transforms(include_natural=False)
+    result = sides_from_transforms(transforms, sides, hand_sides)
+    return {'at':now,'sides':result,'device_ages_ms':{p:(now-engine.received_at[d])*1000 for p,d in zip(parts,ids)}},tuple(signature)
+
+
+def sides_from_transforms(transforms, sides, hand_sides):
+    """Source-independent robot task extraction from fixed-size STL transforms."""
     result={}
     for side in sides:
         s,e,w=[transforms[PART_BY_KEY[f'{side}_{seg}']][:3,3] for seg in ('upper_arm','forearm','hand')]
@@ -129,4 +135,4 @@ def pose_sample(engine,sides,hand_sides,manual=False) -> tuple[SceneSnapshot, tu
                       'points':tuple(v.copy() for v in (s,e,w)),
                       'rotations':{p:transforms[PART_BY_KEY[f'{side}_{p}']][:3,:3].copy()
                                    for p in ('upper_arm','forearm')}}
-    return {'at':now,'sides':result,'device_ages_ms':{p:(now-engine.received_at[d])*1000 for p,d in zip(parts,ids)}},tuple(signature)
+    return result

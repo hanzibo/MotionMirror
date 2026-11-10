@@ -49,12 +49,12 @@ def add_prior_control(dialog, owner, *, visual=False):
     spin.valueChanged.connect(changed)
     # Initial display must not write configuration.
     update_hint(spin.value())
-    dialog.layout().insertLayout(1, row)
-    dialog.layout().insertWidget(2, hint)
+    getattr(dialog, "content_layout", dialog.layout()).insertLayout(1, row)
+    getattr(dialog, "content_layout", dialog.layout()).insertWidget(2, hint)
     dialog.prior_weight_spin = spin
     dialog.prior_owner = owner
     dialog.prior_capture_label = QtWidgets.QLabel('本轮参数：尚未开始采集／计算')
-    dialog.layout().insertWidget(3, dialog.prior_capture_label)
+    getattr(dialog, "content_layout", dialog.layout()).insertWidget(3, dialog.prior_capture_label)
     if hasattr(owner, '_prior_spins'):
         owner._prior_spins.append(spin)
         spin.destroyed.connect(lambda: owner._prior_spins.remove(spin) if spin in owner._prior_spins else None)

@@ -62,11 +62,14 @@ class FusionRecordingController:
         window.session.person_target_at_start=(None if window.last_pose_estimate is None else
             {k:window.last_pose_estimate.diagnostics.get(k) for k in
              ('target_id','target_mode','target_state','selected_index')})
+        window.session.heading_dynamics=dict(tau_s=window.live_fusion.tau_s,max_rate_deg_s=window.live_fusion.max_rate_deg_s)
         window.session.heading_max_offset_deg=window.live_fusion.max_offset_deg
         window.session.fusion_at_start={part:{'calibration':data,'offset_deg':float(np.degrees(corrector.offset_rad))} for part,(data,corrector) in window.live_fusion.bindings.items()}
         window._fusion_events_file=(window.session.path/'fusion_events.jsonl').open('w',encoding='utf-8')
         window.camera_source_combo.setEnabled(False)
         window.rgbd_rate.setEnabled(False)
+        if hasattr(window, "camera_capture_mode"):
+            window.camera_capture_mode.setEnabled(False)
         if isinstance(window.camera_worker, self.orbbec_type):
             window.session.camera_calibration = window.camera_worker.calibration
             window._bridge_skipped_start = window.camera_worker.consumer_skipped
@@ -141,16 +144,22 @@ class FusionRecordingController:
         window.record_delay.setEnabled(True)
         window.record_duration.setEnabled(True)
         session, window.session = window.session, None
+        event_close_error = None
         if window._fusion_events_file is not None:
-            window._fusion_events_file.close();window._fusion_events_file=None
+            stream, window._fusion_events_file = window._fusion_events_file, None
+            try:stream.close()
+            except OSError as exc:event_close_error = exc
         if session is None:
             return
         if isinstance(window.camera_worker, self.orbbec_type):
             session.camera_bridge_skipped = window.camera_worker.consumer_skipped - window._bridge_skipped_start
         window.camera_source_combo.setEnabled(not window.replay_mode and window.camera_worker is None)
         window.rgbd_rate.setEnabled(not window.replay_mode and window.camera_worker is None)
+        if hasattr(window, "camera_capture_mode"):
+            window.camera_capture_mode.setEnabled(not window.replay_mode and window.camera_worker is None)
         window.session_button.setText("开始联合录制")
         try:
+            if event_close_error is not None:session.error = str(event_close_error)
             session.close()
         except OSError as exc:
             window.record_schedule_status.setText(f"录制不完整：{exc}")

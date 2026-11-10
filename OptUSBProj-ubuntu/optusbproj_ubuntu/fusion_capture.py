@@ -37,6 +37,17 @@ class CameraObservation:
     confidence: np.ndarray | None
     rgbd: RGBDData | None = None
 
+    camera_calibration: dict | None = None
+    camera_timing: dict | None = None
+
+    @property
+    def calibration(self) -> dict | None:
+        return self.rgbd.calibration if self.rgbd is not None else self.camera_calibration
+
+    @property
+    def timing(self) -> dict:
+        return self.rgbd.timing if self.rgbd is not None else (self.camera_timing or {})
+
     def __post_init__(self) -> None:
         if self.backend not in ("mediapipe", "rtmw3d", "orbbec"):
             raise ValueError("未知相机识别后端")
@@ -44,8 +55,12 @@ class CameraObservation:
             raise ValueError("相机帧必须为 RGB 图像")
         if self.rgbd is not None and self.rgbd.aligned_depth_mm.shape != self.frame_rgb.shape[:2]:
             raise ValueError("配准深度和彩色尺寸不一致")
-        if self.backend == "orbbec" and (self.rgbd is None or self.keypoints_xy is not None):
-            raise ValueError("阶段 A Orbbec 观测必须包含 RGB-D 且不包含估计关键点")
+        if self.backend == "orbbec":
+            if self.calibration is None or self.keypoints_xy is not None:
+                raise ValueError("Orbbec 观测必须包含相机标定且不包含估计关键点")
+            if self.rgbd is None and (not self.calibration.get("color_intrinsic")
+                                      or self.camera_timing is None):
+                raise ValueError("仅 RGB 观测必须包含彩色内参与时间信息")
         if (self.keypoints_xy is None) != (self.confidence is None):
             raise ValueError("关键点坐标和置信度必须同时提供")
         if self.keypoints_xy is not None:

@@ -52,7 +52,8 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         self.steps=[];self.events=[];self.index=0;self.deadline=0.;self.started_ns=None
         self.devices={};self.process=None;self.log=''
         self.gravity_reference={};self.reference_epochs={}
-        layout=QtWidgets.QVBoxLayout(self)
+        from .ui_readability import scrollable_layout
+        layout=scrollable_layout(self)
         note=QtWidgets.QLabel('支持左右上臂/前臂，同一轮双臂动作独立拟合四份相机标定。相机移动或重新穿戴后重做；固定相机和绑带，不发送设备清零指令，不覆盖穿戴轴映射，也不自动启动机器人。')
         note.setWordWrap(True);layout.addWidget(note)
         scope_row=QtWidgets.QHBoxLayout();scope_row.addWidget(QtWidgets.QLabel('录制范围'))
@@ -92,6 +93,8 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         self.replay=QtWidgets.QPushButton('打开三路离线对比');self.replay.setEnabled(False);self.replay.clicked.connect(self.open_replay);layout.addWidget(self.replay)
         self.apply=QtWidgets.QPushButton('应用相机标定到本次实时会话');self.apply.setEnabled(False);self.apply.clicked.connect(self.apply_live);layout.addWidget(self.apply)
         self.timer=QtCore.QTimer(self);self.timer.setInterval(100);self.timer.timeout.connect(self.tick)
+        from .ui_readability import make_readable
+        make_readable(self, scroll_dialog=True)
         self.scope_combo.currentIndexChanged.connect(self.update_plan)
         self.update_plan()
 
@@ -162,6 +165,9 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
     def begin(self):
         error=self.readiness_error()
         if error:self.status.setText(error);return False
+        from .calibration_trace import CalibrationTrace
+        self.trace = CalibrationTrace(self.owner)
+        self.diagnostic_path = None
         self.devices={k:self.owner.engine.assignments[k] for k in self.capture_parts()}
         self.capture_scope=self.scope_combo.currentData()
         self.reference_epochs={d:getattr(self.owner.engine,'epochs',{}).get(d) for d in self.devices.values()}
@@ -193,11 +199,15 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
             if modes and modes.get(part)!='gyro_tilt':return f'{part} 姿态算法变化，请重录。'
         if self.owner.last_rgbd_observation is None or time.monotonic_ns()-self.owner.last_rgbd_observation.captured_mono_ns>2e9:return 'RGB-D 数据中断，本轮已停止。'
         if not self.owner.rgbd_pose_enabled.isChecked():return '三维观测已关闭，本轮已停止。'
-        if self.owner.last_pose_estimate is None or time.monotonic_ns()-self.owner.last_pose_estimate.captured_mono_ns>3e9:return '三维推理结果超过3秒未更新，本轮已停止。'
+        estimate = self.owner.last_pose_estimate
+        stamp = (estimate.captured_mono_ns if estimate is not None else
+                 getattr(self.owner, '_last_pose_observation_ns', None))
+        if stamp is None or time.monotonic_ns()-stamp>3e9:return '三维推理结果超过3秒未更新，本轮已停止。'
         return None
 
     def tick(self):
         if not self.active:return
+        if getattr(self, 'trace', None) is not None:self.trace.tick()
         error=self.monitor_error()
         if error:self.abort(error);return
         now=time.monotonic()
@@ -290,12 +300,21 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         if isinstance(reason,bool):reason='用户取消本轮'
         if not self.active:return
         self.timer.stop();self.state='cancelled'
+        self._finish_trace(reason)
         if self.started_ns is not None and self.events and self.events[-1]['end_s'] is None:self.events[-1]['end_s']=(time.monotonic_ns()-self.started_ns)/1e9
         if self.owner.session is not None and self.recording_path==self.owner.session.path:self.owner._stop_session()
         self.save_guide('cancelled',reason);self.set_controls(False)
-        self.step_label.setText('本轮已停止');self.status.setText(str(reason)+('；已有原始数据保留。' if self.recording_path else '；未创建录制。'))
+        self.step_label.setText('本轮已停止');self.status.setText(str(reason)+('；已有原始数据保留。' if self.recording_path else '；未创建录制。')
+            + ('\n诊断：'+self.diagnostic_path if getattr(self,'diagnostic_path',None) else ''))
+
+    def _finish_trace(self, reason):
+        trace = getattr(self, 'trace', None)
+        if trace is not None:
+            self.diagnostic_path = trace.finish(self, reason)
+            self.trace = None
 
     def finish(self):
+        self._finish_trace('complete')
         self.timer.stop();self.state='complete';self.owner._stop_session(auto=True)
         self.set_controls(False);self.progress.setValue(len(self.steps))
         if not self.save_guide('complete'):return

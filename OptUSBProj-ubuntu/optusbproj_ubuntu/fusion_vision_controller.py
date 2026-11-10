@@ -34,6 +34,7 @@ class FusionVisionController:
         if window.camera_source!='orbbec':return
         import uuid
         window.vision_epoch=uuid.uuid4().hex;window._vision_changed=True
+        window.sam_pose_runtime.invalidate('人物／视觉会话变化，请重新采集纯 SAM 参考')
         from .live_rgbd_fusion import PERSON_SELECTION_INVALIDATION
         window.live_fusion.invalidate(PERSON_SELECTION_INVALIDATION)
         window.person_restore_ack.setChecked(False)
@@ -77,6 +78,7 @@ class FusionVisionController:
         # pending frames from the prior person must never enter feedback.
         import uuid
         window.vision_epoch=uuid.uuid4().hex;window._vision_changed=True
+        window.sam_pose_runtime.invalidate('人物／视觉会话变化，请重新采集纯 SAM 参考')
         window.pose_worker.select_target(item,'manual',window.vision_epoch)
         window.last_pose_estimate=None;window._person_candidates=[];window._person_frame_ns=None
         window.person_combo.clear();window.person_restore_ack.setChecked(False)

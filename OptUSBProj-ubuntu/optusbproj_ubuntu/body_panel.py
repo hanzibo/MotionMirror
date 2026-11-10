@@ -10,6 +10,8 @@ def build_body_panel(window, layout):
     panel.setMaximumWidth(540)
     panel_layout = QtWidgets.QVBoxLayout(panel)
     layout.addWidget(panel, 2)
+    window.body_panel = panel
+    window.body_sections = [(0, "公共状态")]
 
     title = QtWidgets.QLabel("全身设备分配与姿态")
     font = title.font()
@@ -21,6 +23,7 @@ def build_body_panel(window, layout):
     window.overview.setWordWrap(True)
     panel_layout.addWidget(window.overview)
 
+    window.body_sections.append((panel_layout.count(), "IMU设备"))
     toolbar = QtWidgets.QHBoxLayout()
     for label, callback in (("热点设备", window._show_devices),
                             ("设备参数", window._show_settings),
@@ -32,6 +35,7 @@ def build_body_panel(window, layout):
             button.setEnabled(False)
         toolbar.addWidget(button)
     panel_layout.addLayout(toolbar)
+    window.body_sections.append((panel_layout.count(), "动捕预览"))
     timed_zero_row = QtWidgets.QHBoxLayout()
     timed_zero_row.addWidget(QtWidgets.QLabel("延时"))
     window.zero_delay = QtWidgets.QSpinBox()
@@ -51,6 +55,7 @@ def build_body_panel(window, layout):
     window.zero_countdown = QtWidgets.QLabel("定时归零未启动")
     window.zero_countdown.setWordWrap(True)
     panel_layout.addWidget(window.zero_countdown)
+    window.body_sections.append((panel_layout.count(), "标定管理"))
     window.calibration_button = QtWidgets.QPushButton("穿戴标定…（躯干 / 双臂 / 双手）")
     window.calibration_button.clicked.connect(window._show_calibration)
     window.calibration_button.setEnabled(not window.replay_mode)
@@ -66,6 +71,7 @@ def build_body_panel(window, layout):
     window.natural_hand_button=QtWidgets.QPushButton('左手自然掌面参考…（手动原型）')
     window.natural_hand_button.clicked.connect(window._show_natural_hand)
     window.natural_hand_button.setEnabled(not window.replay_mode);panel_layout.addWidget(window.natural_hand_button)
+    window.body_sections.append((panel_layout.count(), "机器人"))
     window.x1_preview_button = QtWidgets.QPushButton("X1 双臂实时预览…（RViz）")
     window.x1_preview_button.clicked.connect(window._show_x1_preview)
     window.x1_preview_button.setEnabled(not window.replay_mode)
@@ -86,15 +92,18 @@ def build_body_panel(window, layout):
     window.zero_countdown_timer = QtCore.QTimer(window)
     window.zero_countdown_timer.setInterval(100)
     window.zero_countdown_timer.timeout.connect(window._update_zero_countdown)
+    window.body_sections.append((panel_layout.count(), "动捕预览"))
     window.axes_checkbox = QtWidgets.QCheckBox("显示部位坐标轴（红 X · 绿 Y · 蓝 Z）")
     window.axes_checkbox.setChecked(True)
     window.axes_checkbox.toggled.connect(window._toggle_axes)
     panel_layout.addWidget(window.axes_checkbox)
+    window.body_sections.append((panel_layout.count(), "录制诊断"))
     window.record_button = QtWidgets.QPushButton("开始录制 CSV")
     window.record_button.clicked.connect(window._toggle_recording)
     window.record_button.setEnabled(not window.replay_mode)
     panel_layout.addWidget(window.record_button)
 
+    window.body_sections.append((panel_layout.count(), "IMU设备"))
     group = QtWidgets.QGroupBox("设备 ID → 身体部位（支持部分设备先行测试）")
     grid = QtWidgets.QGridLayout(group)
     section_color = ("#76D7FF" if group.palette().color(

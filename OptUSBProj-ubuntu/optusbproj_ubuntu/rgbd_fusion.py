@@ -108,6 +108,8 @@ class HeadingCorrector:
     """World-gravity left correction; no Euler yaw, tilt change or axial fit."""
     def __init__(self, up_camera, *, tau_s=3., max_rate_deg_s=3., max_innovation_deg=30., min_innovation_deg=0., max_offset_deg=30.):
         self.up = unit(up_camera)
+        if not math.isfinite(tau_s) or tau_s < 0:raise ValueError("时间常数必须为非负有限数")
+        if not math.isfinite(max_rate_deg_s) or max_rate_deg_s <= 0:raise ValueError("纠偏速度必须为正有限数")
         self.tau_s = tau_s
         self.max_rate = math.radians(max_rate_deg_s)
         self.max_innovation = math.radians(max_innovation_deg)
@@ -140,7 +142,7 @@ class HeadingCorrector:
         # Keep the unwrapped total for diagnostics, reduce only for evaluation.
         return Rotation.from_rotvec(self.up*math.remainder(self.offset_rad,2*math.pi)).as_matrix()
 
-    def update(self, time_s, predicted_direction, observed_direction):
+    def update(self, time_s, predicted_direction, observed_direction, *, direct_reference=False):
         if self.last_update_s is not None and time_s <= self.last_update_s:
             raise ValueError("correction timestamps must increase")
         dt = .1 if self.last_update_s is None else min(.25, time_s-self.last_update_s)
@@ -151,17 +153,17 @@ class HeadingCorrector:
         if min(np.linalg.norm(ph), np.linalg.norm(dh)) < .35:
             return False, "近竖直肢段：航向不可观测", None
         tilt_difference = abs(math.asin(np.clip(p @ self.up, -1, 1))-math.asin(np.clip(d @ self.up, -1, 1)))
-        if tilt_difference > math.radians(15):
+        if not direct_reference and tilt_difference > math.radians(15):
             return False, "视觉/IMU 倾斜不一致", None
         ph, dh = unit(ph), unit(dh)
         innovation = math.atan2(float(self.up @ np.cross(ph, dh)), float(ph @ dh))
-        if abs(innovation) > self.max_innovation:
+        if not direct_reference and abs(innovation) > self.max_innovation:
             return False, "航向创新过大，拒绝强行纠偏", math.degrees(innovation)
         if abs(innovation)<self.min_innovation:
             return False,"小残差死区：不追随视觉噪声",math.degrees(innovation)
-        delta = float(np.clip((1-math.exp(-dt/self.tau_s))*innovation, -self.max_rate*dt, self.max_rate*dt))
+        delta = float(np.clip((1. if self.tau_s == 0 else 1-math.exp(-dt/self.tau_s))*innovation, -self.max_rate*dt, self.max_rate*dt))
         candidate = self.offset_rad+delta
-        if self.max_offset is not None and abs(candidate) > self.max_offset:
+        if not direct_reference and self.max_offset is not None and abs(candidate) > self.max_offset:
             self.limit_reached=True
             return False, f"累计纠偏将超过±{math.degrees(self.max_offset):g}°，已拒绝继续补偿", math.degrees(innovation)
         self.offset_rad = candidate
@@ -226,6 +228,10 @@ def visual_direction(row, part, expected_length=None):
     a, b = ARM_SEGMENTS[part]
     if not row['valid'][a] or not row['valid'][b]:
         return None, "视觉端点无效"
+    if row.get('format') == 'sam3d-bone-observation-v1':
+        d = np.asarray(row['points_camera_m'], float)[b]-np.asarray(row['points_camera_m'], float)[a]
+        if not np.isfinite(d).all() or np.linalg.norm(d)<1e-6:return None, 'SAM 骨段无效'
+        return unit(d), 'SAM 直接参考实验'
     indices = [5,6,7,8,9,10,11,12]
     if min(row['confidence'][indices[a]], row['confidence'][indices[b]]) < .6:
         return None, "二维分数低于融合门槛"

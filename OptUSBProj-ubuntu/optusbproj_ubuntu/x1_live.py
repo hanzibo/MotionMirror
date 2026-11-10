@@ -33,14 +33,25 @@ PREVIEW_PORT = 13990
 NOMINAL_TICK_S = 0.05
 MAX_JOINT_SPEED_DEG_S = 120.0
 MAX_JOINT_STEP_DEG = 9.0
+VISION_FRESH_S = .35
+VISION_TIMEOUT_S = 1.0
 
 
 def readiness(engine: PoseEngine, *, now: float | None = None,
               max_age_s: float = 0.25,
               follow_left_hand: bool = False,
               follow_right_hand: bool = False,
-              task_mode: str = "mimic", allow_manual_arms: bool = False) -> list[str]:
+              task_mode: str = "mimic", allow_manual_arms: bool = False, pose_runtime=None) -> list[str]:
     """List the reasons a live calibrated bilateral preview cannot start."""
+    if pose_runtime is not None:
+        if task_mode not in ('mimic', 'pose'): return ['未知 X1 任务模式']
+        if task_mode == 'pose' and not (follow_left_hand and follow_right_hand):
+            return ['完整末端位姿模式需同时启用左右手掌跟随']
+        try:
+            pose_runtime.sample(SIDES, [s for s, on in zip(SIDES, (follow_left_hand, follow_right_hand)) if on], now=now, max_age_s=VISION_FRESH_S)
+            return []
+        except ValueError as exc:
+            return [str(exc)]
     moment = time.monotonic() if now is None else now
     problems = []
     if task_mode not in ("mimic", "pose"):
@@ -89,7 +100,8 @@ class LiveRetargeter:
                  follow_right_hand: bool = False,
                  backend: str = "least_squares",
                  task_mode: str = "mimic", scale_mode: str = "uniform",
-                 allow_manual_arms: bool = False) -> None:
+                 allow_manual_arms: bool = False, pose_runtime=None,
+                 straight_prior_enabled: bool = True) -> None:
         if scale_mode not in ("uniform", "segments"):
             raise ValueError("未知人体到机器人长度比例模式")
         if backend not in ("least_squares", "jacobian"):
@@ -97,25 +109,31 @@ class LiveRetargeter:
         problems = readiness(engine, max_age_s=max_age_s,
                              follow_left_hand=follow_left_hand,
                              follow_right_hand=follow_right_hand,
-                             task_mode=task_mode, allow_manual_arms=allow_manual_arms)
+                             task_mode=task_mode, allow_manual_arms=allow_manual_arms, pose_runtime=pose_runtime)
         if problems:
             raise ValueError("；".join(problems))
         self.engine = engine
+        self.pose_runtime = pose_runtime
+        self.vision_revision = pose_runtime.revision if pose_runtime is not None else None
+        self.allow_manual_arms = allow_manual_arms
         self.backend = backend
+        self.straight_prior_enabled = bool(straight_prior_enabled)
         self.task_mode = task_mode
         self.scale_mode = scale_mode
-        self.max_age_s = max_age_s
+        self.max_age_s = VISION_FRESH_S if pose_runtime is not None else max_age_s
         self.follow_left_hand = follow_left_hand
         self.follow_right_hand = follow_right_hand
-        self.ids = {part: engine.assignments[part] for part in PARTS}
-        self.algorithm_modes = {part: engine.algorithm_modes[part] for part in PARTS}
-        self.allow_manual_arms = allow_manual_arms
-        self.arm_calibrated = {part: part in engine.continuous_basis for part in PARTS}
-        self.arm_mappings = {part: engine.axis_mappings[part] for part in PARTS}
-        self.bases = {part: engine.continuous_basis.get(
-            part, mapping_matrix(engine.axis_mappings[part])).copy() for part in PARTS}
-        self.neutrals = {part: engine.neutral[device].copy()
-                         for part, device in self.ids.items()}
+        self.ids = {}; self.algorithm_modes = {}; self.bases = {}; self.neutrals = {}
+        if pose_runtime is None:
+            self.ids = {part: engine.assignments[part] for part in PARTS}
+            self.algorithm_modes = {part: engine.algorithm_modes[part] for part in PARTS}
+            self.allow_manual_arms = allow_manual_arms
+            self.arm_calibrated = {part: part in engine.continuous_basis for part in PARTS}
+            self.arm_mappings = {part: engine.axis_mappings[part] for part in PARTS}
+            self.bases = {part: engine.continuous_basis.get(
+                part, mapping_matrix(engine.axis_mappings[part])).copy() for part in PARTS}
+            self.neutrals = {part: engine.neutral[device].copy()
+                             for part, device in self.ids.items()}
         self.models = {side: PoEArmKinematics(urdf, side) for side in SIDES}
         self.robot_zero = {side: self.models[side].points(np.zeros(6)) for side in SIDES}
         self.robot_wrist_zero = {
@@ -149,6 +167,9 @@ class LiveRetargeter:
         for side, enabled in (("left", follow_left_hand), ("right", follow_right_hand)):
             if not enabled:
                 continue
+            if pose_runtime is not None:
+                self.hands[side] = {"source_kind": "sam"}
+                continue
             part = f"{side}_hand"
             device = engine.assignments[part]
             self.hands[side] = {
@@ -168,6 +189,8 @@ class LiveRetargeter:
         self.hand_neutral = left.get("neutral")
 
     def calibration_changed(self) -> bool:
+        if self.pose_runtime is not None:
+            return self.pose_runtime.revision != self.vision_revision or bool(self.pose_runtime.error)
         arm_changed = any(
             self.engine.assignments.get(part) != device or
             self.engine.algorithm_modes[part] != self.algorithm_modes[part] or
@@ -194,6 +217,10 @@ class LiveRetargeter:
                 return True
         return arm_changed
 
+    def _transforms(self):
+        return (self.pose_runtime.matrices if self.pose_runtime is not None
+                else self.engine.transforms(include_natural=False))
+
     def left_hand_target(self, human_relative: np.ndarray | None = None) -> np.ndarray:
         return self.hand_target("left", human_relative)
 
@@ -210,7 +237,7 @@ class LiveRetargeter:
 
     def absolute_hand_target(self, side: str, wrist: np.ndarray) -> np.ndarray:
         """Fixed neutral-frame conversion, never based on the IK's own forearm."""
-        hand = self.engine.transforms(include_natural=False)[PART_BY_KEY[f"{side}_hand"]][:3, :3]
+        hand = self._transforms()[PART_BY_KEY[f"{side}_hand"]][:3, :3]
         C = self.pose_axes[side]
         target = np.eye(4)
         target[:3, :3] = C @ hand @ C.T @ self.robot_hand_zero[side]
@@ -219,7 +246,7 @@ class LiveRetargeter:
 
     def hand_relative_rotation(self, side: str) -> np.ndarray:
         """Hand orientation relative to the calibrated forearm model frame."""
-        transforms = self.engine.transforms(include_natural=False)
+        transforms = self._transforms()
         forearm = transforms[PART_BY_KEY[f"{side}_forearm"]][:3, :3]
         hand = transforms[PART_BY_KEY[f"{side}_hand"]][:3, :3]
         return forearm.T @ hand
@@ -286,13 +313,23 @@ class LiveRetargeter:
         self.last_step_at = moment
         status = {}
         positions = []
+        if self.pose_runtime is not None:
+            # Validate real capture age; reusing a frame never renews its timestamp.
+            hands = [s for s in SIDES if s in self.hands]
+            self.pose_runtime.sample(SIDES, hands, now=moment, max_age_s=self.max_age_s)
+
         for side in SIDES:
-            ids = (self.ids[f"{side}_upper_arm"], self.ids[f"{side}_forearm"])
-            age = max(moment - self.engine.received_at.get(device, -1e9)
-                      for device in ids)
+            if self.pose_runtime is not None:
+                age = moment - self.pose_runtime.estimate.captured_mono_ns / 1e9
+            else:
+                ids = (self.ids[f"{side}_upper_arm"], self.ids[f"{side}_forearm"])
+                age = max(moment - self.engine.received_at.get(device, -1e9) for device in ids)
             if age > 1.0 or age < -0.1:
                 raise ValueError(f"{side} 臂设备持续断流；X1 预览已停止")
-            human_shoulder, human_elbow, human_wrist = _human_points(self.engine, side)
+            matrices = self._transforms()
+            human_shoulder, human_elbow, human_wrist = tuple(
+                matrices[PART_BY_KEY[f'{side}_{part}']][:3, 3].copy()
+                for part in ('upper_arm', 'forearm', 'hand'))
             target_elbow, target_wrist, bend = retarget_bone_points(
                 self.human_zero[side], (human_shoulder, human_elbow, human_wrist),
                 self.robot_zero[side], scale_mode=self.scale_mode)
@@ -308,10 +345,10 @@ class LiveRetargeter:
             legacy_diagnostics = {}
             hand_snapshot = self.hands.get(side)
             if hand_snapshot is not None:
-                hand_id = hand_snapshot["device_id"]
-                hand_age = moment - self.engine.received_at.get(hand_id, -1e9)
+                hand_id = hand_snapshot.get("device_id")
+                hand_age = age if self.pose_runtime is not None else moment - self.engine.received_at.get(hand_id, -1e9)
                 if (hand_age <= self.max_age_s and hand_age >= -0.1 and
-                        hand_id in self.engine.current):
+                        (self.pose_runtime is not None or hand_id in self.engine.current)):
                     human_relative = self.hand_relative_rotation(side)
                     hand_target = self.hand_target(side, human_relative)
                     hand_axial_deg = self.hand_axial_degrees(side, human_relative)
@@ -332,7 +369,8 @@ class LiveRetargeter:
                 q = self.previous[side]
                 state = "短时断流，保持该侧"
             else:
-                fit_kwargs = {"human_bend_deg": bend, "max_step_rad": max_step_rad}
+                fit_kwargs = {"human_bend_deg": bend, "max_step_rad": max_step_rad,
+                              "straight_prior_enabled": self.straight_prior_enabled}
                 if hand_target is not None:
                     fit_kwargs["target_wrist_rotation"] = hand_target
                 if self.backend == "least_squares" and self.task_mode == "mimic":
@@ -342,7 +380,8 @@ class LiveRetargeter:
                 else:
                     task = ArmTask(self.models[side], target_elbow, target_wrist,
                                    self.previous[side], bend, hand_target,
-                                   pose_target if self.task_mode == "pose" else None)
+                                   pose_target if self.task_mode == "pose" else None,
+                                   straight_prior_enabled=self.straight_prior_enabled)
                     ik_result = solve(task, self.backend, max_step_rad)
                     fitted, error, success = (ik_result.q, ik_result.position_error_m,
                                               ik_result.success)
@@ -352,7 +391,8 @@ class LiveRetargeter:
                 progress = False
                 if success and error > .08 and self.task_mode == 'mimic':
                     tracking_task = ArmTask(self.models[side], target_elbow, target_wrist,
-                                            self.previous[side], bend, hand_target)
+                                            self.previous[side], bend, hand_target,
+                                            straight_prior_enabled=self.straight_prior_enabled)
                     old_residual = tracking_task.evaluate(self.previous[side])
                     new_residual = tracking_task.evaluate(fitted)
                     progress = (np.isfinite(fitted).all() and

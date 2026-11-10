@@ -9,6 +9,7 @@ from .scene_environment import DEFAULT_INSTALL,DEFAULT_SCENE,EnvironmentAction,l
 from .scene_hand import HandMailbox
 from .scene_robot_runtime import SceneRuntime
 # Compatibility exports for existing callers and tests.
+from .sam_pose_runtime import selected_sample
 from .scene_robot_state import (
     Mailbox, dispatch_reason, joint_step, joint_steps, cycle_wait_ms,
     StaleImuInput, temporary_imu_gap, pose_sample,
@@ -298,7 +299,7 @@ class SceneRobotDialog(QtWidgets.QDialog):
                     or (getattr(physical, 'busy', False) and physical._shared_mode())):
                 raise ValueError('真机同源控制占用仿真；请先停止同源控制并关闭镜像')
             sides,hands=self.selected()
-            data,self.signature=pose_sample(self.viewer.engine,sides,hands,self.manual.isChecked())
+            data,self.signature=selected_sample(self.viewer,sides,hands,self.manual.isChecked())
             data.update(task=self.task.currentData(),scale=self.scale.currentData(),
                         solver_mode=self.solver_mode.currentData(),
                         palm_offsets=self.palm_offsets(),
@@ -307,13 +308,13 @@ class SceneRobotDialog(QtWidgets.QDialog):
             self.mailbox.resume(data);self.controls(True);self.timer.start()
             self.last_sample_at=data['at']
             self.input_gap=False
-            self.status.setText('跟随中；IMU 超过 250 ms 保持，1 s 内恢复可自动继续；持续断流或标定变化需重新启动')
+            self.status.setText('跟随中；输入超过 250 ms 保持，1 s 内恢复可自动继续；持续断流或标定变化需重新启动')
         except Exception as exc:self.status.setText(str(exc))
 
     def sample(self):
         try:
             sides,hands=self.selected()
-            data,signature=pose_sample(self.viewer.engine,sides,hands,self.manual.isChecked())
+            data,signature=selected_sample(self.viewer,sides,hands,self.manual.isChecked())
             if signature!=self.signature:raise ValueError('设备分配、姿态模式或标定已改变，请重新启动')
             data['gui_interval_ms']=(data['at']-self.last_sample_at)*1000
             self.last_sample_at=data['at']
@@ -325,13 +326,13 @@ class SceneRobotDialog(QtWidgets.QDialog):
             self.mailbox.set(True,data)
             if self.input_gap:
                 self.input_gap=False
-                self.status.setText('IMU 数据恢复：已核对原标定/模式，按原限速继续跟随，不回放积压目标')
+                self.status.setText('姿态数据恢复：已核对原标定/模式，按原限速继续跟随，不回放积压目标')
                 source=getattr(self.viewer,'source',None)
                 if hasattr(source,'diagnostic_event'):source.diagnostic_event('follow_input_resumed')
         except Exception as exc:
             if temporary_imu_gap(exc):
                 self.mailbox.set(True,None)
-                self.status.setText('短暂 IMU 断流：保持当前角度，等待自动恢复；'+str(exc))
+                self.status.setText('短暂姿态断流：保持当前角度，等待自动恢复；'+str(exc))
                 if not self.input_gap:
                     source=getattr(self.viewer,'source',None)
                     if hasattr(source,'diagnostic_event'):source.diagnostic_event('follow_input_waiting',reason=str(exc))

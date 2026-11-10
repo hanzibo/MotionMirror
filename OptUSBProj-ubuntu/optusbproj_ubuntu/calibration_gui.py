@@ -60,7 +60,8 @@ class GuidedCalibrationDialog(QtWidgets.QDialog):
         self.reference_device_id = ""
         self.shared_calibrations: list[dict] = []
 
-        layout = QtWidgets.QVBoxLayout(self)
+        from .ui_readability import scrollable_layout
+        layout = scrollable_layout(self)
         intro = QtWidgets.QLabel(
             "每次重新穿戴后标定一次；整轮动作中绑带不能相对身体部位滑动。"
             "用静止动作求连续轴映射；手动映射先验权重可调，λ=0时不参与拟合。"
@@ -72,6 +73,7 @@ class GuidedCalibrationDialog(QtWidgets.QDialog):
         self.part_combo.currentIndexChanged.connect(self._part_changed)
         form.addRow("标定部位", self.part_combo)
         self.device_status = QtWidgets.QLabel("等待选择设备")
+        self.device_status.setWordWrap(True)
         device_row = QtWidgets.QHBoxLayout()
         device_row.addWidget(self.device_status, 1)
         self.read_button = QtWidgets.QPushButton("重新读取")
@@ -121,7 +123,7 @@ class GuidedCalibrationDialog(QtWidgets.QDialog):
         self.cancel_button.setEnabled(False)
         row.addWidget(self.cancel_button)
         layout.addLayout(row)
-        result_row = QtWidgets.QHBoxLayout()
+        result_row = QtWidgets.QVBoxLayout()
         self.preview_button = QtWidgets.QPushButton("双模型回放预览")
         self.preview_button.clicked.connect(self.preview)
         self.preview_button.setEnabled(False)
@@ -142,6 +144,8 @@ class GuidedCalibrationDialog(QtWidgets.QDialog):
         self.timer.setInterval(100)
         self.timer.timeout.connect(self._tick)
         self.refresh_parts()
+        from .ui_readability import make_readable
+        make_readable(self, scroll_dialog=True)
 
     def refresh_parts(self) -> None:
         """Reflect assignments made after this dialog was first opened."""
@@ -320,7 +324,7 @@ class BilateralCalibrationDialog(GuidedCalibrationDialog):
         self.part_combo.blockSignals(False)
         self.part = "both_arms"
         self.device_id = ""
-        self.layout().itemAt(0).widget().setText(
+        self.content_layout.itemAt(0).widget().setText(
             "一次完成双臂下垂、前平举和侧平举；左右上臂与前臂分别计算结果。"
             "未绑定或离线的部位会跳过；任一部位失败不影响其余部位。"
             "整个过程保持肘部伸直、躯干不动，绑带不得滑动。")
@@ -336,7 +340,7 @@ class BilateralCalibrationDialog(GuidedCalibrationDialog):
         self.result_select = QtWidgets.QComboBox()
         self.result_select.setEnabled(False)
         self.result_select.currentIndexChanged.connect(self._result_changed)
-        self.layout().insertWidget(self.layout().count() - 2, self.result_select)
+        self.content_layout.insertWidget(self.content_layout.count() - 2, self.result_select)
         self.refresh_devices()
 
     def _part_changed(self) -> None:

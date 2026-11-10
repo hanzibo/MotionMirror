@@ -16,11 +16,20 @@ class LiveRGBDFusion:
         self.gravity_history={}
         self.events=deque()
         self.max_offset_deg=30.
+        self.tau_s=3.;self.max_rate_deg_s=3.
         self.person_restore_blocked=set()
         self.person_restore_mounting={}
         self.model_rechecks={}
         self.model_recheck_failures={}
         self.model_changed=False
+
+    def set_dynamics(self, tau_s, max_rate_deg_s):
+        HeadingCorrector([0,0,1],tau_s=tau_s,max_rate_deg_s=max_rate_deg_s)
+        self.tau_s=float(tau_s);self.max_rate_deg_s=float(max_rate_deg_s)
+        for _, corrector in self.bindings.values():
+            corrector.tau_s=self.tau_s;corrector.max_rate=np.radians(self.max_rate_deg_s)
+        self.events.append(dict(time_ns=time.monotonic_ns(),type='heading_dynamics_changed',
+                                tau_s=self.tau_s,max_rate_deg_s=self.max_rate_deg_s))
 
     def set_max_offset(self,degrees):
         # Validate ALL parts before changing any limit. Never clamp a pose.
@@ -98,7 +107,7 @@ class LiveRGBDFusion:
             if angle_deg(q@up,report['camera_up'])>.5:raise ValueError('Q没有对齐两系重力，拒绝改变倾斜')
             bone=np.asarray(data['bone_axis_sensor'],float)
             if bone.shape!=(3,) or not np.isfinite(bone).all() or not np.isclose(np.linalg.norm(bone),1,atol=1e-5):raise ValueError('标定骨轴无效')
-            proposed[part]=(data,HeadingCorrector(report['camera_up'],min_innovation_deg=1.,max_offset_deg=self.max_offset_deg))
+            proposed[part]=(data,HeadingCorrector(report['camera_up'],tau_s=self.tau_s,max_rate_deg_s=self.max_rate_deg_s,min_innovation_deg=1.,max_offset_deg=self.max_offset_deg))
         if not proposed:raise ValueError('没有通过的部位标定')
         self.model_rechecks.clear();self.model_recheck_failures.clear();self.model_changed=False
         for part,data in report['parts'].items():
@@ -150,10 +159,12 @@ class LiveRGBDFusion:
                 elif direction is not None:
                     q=np.asarray(data['Q_camera_from_imu_world'])
                     predicted=q@base@np.asarray(data['bone_axis_sensor'])
-                    applied,reason,innovation=corrector.update(stamp/1e9,predicted,direction)
+                    applied,reason,innovation=corrector.update(stamp/1e9,predicted,direction,direct_reference=row.get("format")=="sam3d-bone-observation-v1")
                     if applied:self.engine.set_fusion_correction(device,q.T@corrector.rotation()@q)
             state={'reason':reason,'offset_deg':float(np.degrees(corrector.offset_rad)), 'innovation_deg':innovation,'applied':applied,'age_ms':(now-stamp)/1e6,
-                   'max_offset_deg':self.max_offset_deg,'limit_status':corrector.limit_status()}
+                   'max_offset_deg':None if row.get('format')=='sam3d-bone-observation-v1' else self.max_offset_deg,
+                   'direct_reference':row.get('format')=='sam3d-bone-observation-v1',
+                   'limit_status':'SAM 直接参考：不限累计角，保留限速' if row.get('format')=='sam3d-bone-observation-v1' else corrector.limit_status()}
             self.states[part]=state
             self.events.append({'time_ns':now,'type':'observation','source_ns':stamp,'part':part,**state})
 
