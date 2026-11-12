@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 import math
 import uuid
+from collections import deque
 from copy import deepcopy
 
 import numpy as np
@@ -53,6 +54,8 @@ class PoseEngine:
         self.fusion_corrections = {}
         self.packets: dict[str, AttitudePacket] = {}
         self.received_at: dict[str, float] = {}
+        # Host-arrival history, for visual-time alignment; never sensor clock time.
+        self.orientation_history = {}
         self.counts: dict[str, int] = {}
         if assignments:
             for key, device_id in assignments.items():
@@ -162,6 +165,7 @@ class PoseEngine:
         self.mode_neutral.pop(device_id, None)
         self.neutral.pop(device_id, None)
         self.mode_current.pop(device_id, None)
+        self.orientation_history.pop(device_id, None)
         self.current.pop(device_id, None)
         self._tilt_filters.pop(device_id, None)
         self._device_clocks.pop(device_id, None)
@@ -322,12 +326,43 @@ class PoseEngine:
             currents[GYRO_RGBD] = self.fusion_corrections.get(device_id,np.eye(3)) @ estimate.rotation
         self.packets[device_id] = packet
         self.received_at[device_id] = time.monotonic() if received_at is None else received_at
+        self._remember_orientation(device_id)
         self.counts[device_id] = self.counts.get(device_id, 0) + 1
         if device_id in self.assignments.values():
             if device_id not in self.mode_neutral:
                 self.mode_neutral[device_id] = {mode: value.copy()
                                                 for mode, value in currents.items()}
             self._sync_active(device_id)
+
+    def _remember_orientation(self, device_id):
+        stamp = self.received_at[device_id]
+        history = self.orientation_history.setdefault(device_id, deque(maxlen=512))
+        if history and stamp <= history[-1][0]:
+            history.clear()  # Reversed/replayed host time must not bridge sessions.
+        history.append((stamp, {m: r.copy() for m, r in
+                               self.mode_current.get(device_id, {}).items()}))
+        while history and stamp-history[0][0] > 3.0:
+            history.popleft()
+
+    def orientation_at(self, device_id, mode, stamp, max_gap_s=.1):
+        """SO(3) interpolation at host camera time; no extrapolation or long gaps."""
+        from scipy.spatial.transform import Rotation, Slerp
+        history = self.orientation_history.get(device_id, ())
+        previous = None
+        for at, modes in history:
+            if at == stamp:
+                value = modes.get(mode)
+                return None if value is None else value.copy()
+            if at > stamp:
+                if previous is None or at-previous[0] > max_gap_s:
+                    return None
+                before, rotations = previous
+                if mode not in rotations or mode not in modes:
+                    return None
+                pair = Rotation.from_matrix(np.stack((rotations[mode], modes[mode])))
+                return Slerp([0., at-before], pair)([stamp-before]).as_matrix()[0]
+            previous = (at, modes)
+        return None
 
     def set_fusion_correction(self, device_id, matrix):
         value=np.asarray(matrix,float)

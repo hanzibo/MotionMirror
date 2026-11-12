@@ -52,6 +52,8 @@ def cycle_wait_ms(start,now):
 class Mailbox:
     def __init__(self):
         self.lock=threading.Lock()
+        self.changed=threading.Condition(self.lock)
+        self.revision=0
         self.enabled=False
         self.sample=None
         self.generation=0
@@ -63,14 +65,31 @@ class Mailbox:
             if self.enabled != enabled:
                 self.generation+=1
             self.enabled=enabled
-            self.sample=sample
+            self.sample=self._stamp(sample)
             if reason is not None:self.stop_reason=reason
+            self._notify()
     def pause(self):
         with self.lock:
             self.blocked=True;self.enabled=False;self.sample=None;self.generation+=1
+            self._notify()
     def resume(self,sample):
         with self.lock:
-            self.blocked=False;self.enabled=True;self.sample=sample;self.generation+=1
+            self.blocked=False;self.enabled=True;self.sample=self._stamp(sample);self.generation+=1
+            self._notify()
+    def _notify(self):
+        self.revision+=1
+        self.changed.notify_all()
+    def token(self):
+        with self.lock:return self.revision
+    def wait_for_update(self, revision, timeout_s):
+        with self.changed:
+            return self.changed.wait_for(lambda:self.revision!=revision, timeout=max(0.,timeout_s))
+    @staticmethod
+    def _stamp(sample):
+        if sample is None:return None
+        sample = dict(sample)
+        sample['pipeline'] = dict(sample.get('pipeline', {}), snapshot_published_mono_ns=time.monotonic_ns())
+        return sample
     def get(self):
         with self.lock:
             return self.enabled,self.sample,self.generation

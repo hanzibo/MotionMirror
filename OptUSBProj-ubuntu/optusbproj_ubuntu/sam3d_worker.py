@@ -144,7 +144,8 @@ class SAM3DWorker(RGBDPoseWorker):
                     if time.monotonic_ns()-frame.captured_mono_ns>500_000_000:continue
                     index+=1;job=str(index)
                     prepare_ns=time.monotonic_ns()
-                    self.trace('prepare', job=job, captured_mono_ns=frame.captured_mono_ns,
+                    self.trace('prepare', job=job, session_id=session,
+                               input_skipped=self.input_skipped, result_skipped=self.result_skipped, captured_mono_ns=frame.captured_mono_ns,
                                prepare_mono_ns=prepare_ns, gui_submitted_mono_ns=input_submitted_ns,
                                input_submitted_mono_ns=input_submitted_ns,
                                capture_mode=frame.calibration.get('capture_mode', 'rgbd'),
@@ -191,7 +192,8 @@ class SAM3DWorker(RGBDPoseWorker):
                         self.trace_runtime('runtime')
                     self.trace('worker_result', result_mono_ns=time.monotonic_ns(),
                                inference_ms=event['inference_seconds']*1000,
-                               worker_ms=event.get('worker_seconds',0)*1000)
+                               worker_ms=event.get('worker_seconds',0)*1000,
+                               worker_timing=event.get('wt901_timing',{}))
                     with np.load(Path(folder)/'mesh.npz',allow_pickle=False) as data:
                         pose={key:data[key].copy() for key in data.files if key!='faces' and key!='pred_vertices'}
                     self.trace('loaded', loaded_mono_ns=time.monotonic_ns())

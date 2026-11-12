@@ -245,8 +245,16 @@ class LiveRetargeter:
         return target
 
     def hand_relative_rotation(self, side: str) -> np.ndarray:
-        """Hand orientation relative to the calibrated forearm model frame."""
+        """Robot wrist target, retaining mixed-source forearm pronation.
+
+        The hybrid source supplies a robot-specific relative frame because
+        X1's wrist roll actuator also represents the human forearm twist.
+        Other sources keep their existing forearm-relative mapping.
+        """
         transforms = self._transforms()
+        provider = getattr(self.pose_runtime, 'retarget_hand_relative_rotation', None)
+        if provider is not None:
+            return provider(side, transforms)
         forearm = transforms[PART_BY_KEY[f"{side}_forearm"]][:3, :3]
         hand = transforms[PART_BY_KEY[f"{side}_hand"]][:3, :3]
         return forearm.T @ hand

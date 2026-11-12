@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import runpy
 import sys
+import time
 
 
 def main():
@@ -26,11 +27,26 @@ def main():
     import stream_protocol
     from sam3d_transport import read_slot
     original = stream_protocol.read_image
+    worker_timing = {}
     def read_image(command):
+        worker_timing.clear()
+        worker_timing['worker_read_started_mono_ns'] = time.monotonic_ns()
         if command['type'] == 'stream' and 'image_slot' in command:
-            return read_slot(os.environ['WT901_SAM_IMAGE_SLOT'], command['image_slot'])
-        return original(command)
+            image = read_slot(os.environ['WT901_SAM_IMAGE_SLOT'], command['image_slot'])
+        else:
+            image = original(command)
+        worker_timing['worker_read_completed_mono_ns'] = time.monotonic_ns()
+        return image
     stream_protocol.read_image = read_image
+    original_emit_mesh = getattr(stream_protocol, 'emit_mesh', None)
+    def emit_mesh(command, person, faces, seconds, camera_info, began, emit, *args, **kwargs):
+        worker_timing['worker_export_started_mono_ns'] = time.monotonic_ns()
+        def measured_emit(kind, **values):
+            timing = dict(worker_timing, worker_emitted_mono_ns=time.monotonic_ns())
+            emit(kind, wt901_timing=timing, **values)
+        return original_emit_mesh(command, person, faces, seconds, camera_info, began, measured_emit, *args, **kwargs)
+    if original_emit_mesh is not None:
+        stream_protocol.emit_mesh = emit_mesh
     script = 'fast_worker.py' if backend == 'fast' else 'resident_worker.py'
     sys.argv = [str(studio / script)]
     runpy.run_path(str(studio / script), run_name='__main__')

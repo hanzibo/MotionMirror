@@ -10,13 +10,14 @@ from .scene_robot_solver import SceneSolver
 from .scene_robot_session import SceneSession
 from .scene_robot_log import SceneLog, SceneDiagnostics
 from .wrist_diagnostics import WristDiagnostics
-from .x1_live import MAX_JOINT_STEP_DEG, MAX_JOINT_SPEED_DEG_S
+from .x1_live import MAX_JOINT_STEP_DEG, MAX_JOINT_SPEED_DEG_S, NOMINAL_TICK_S
 
 
 class SceneRuntime:
     def __init__(self, port, mailbox, speed, angle, logging, wrist_speed,
                  hand_mailbox, report, failed, interrupted, sleep_ms, *,
-                 bridge_factory=None, clock=time.monotonic, log_folder=None):
+                 bridge_factory=None, clock=time.monotonic, log_folder=None, wait_update=None):
+        self.wait_update = wait_update
         self.port, self.mailbox, self.speed, self.angle = port, mailbox, speed, angle
         self.logging, self.wrist_speed, self.hand_mailbox = logging, wrist_speed, hand_mailbox
         self.report, self.failed = report, failed
@@ -39,16 +40,33 @@ class SceneRuntime:
                     'speed_deg_s':self.speed,'wrist_speed_deg_s':self.wrist_speed,
                     'joint_speed_limits_deg_s':[self.speed]*4+[self.wrist_speed]*2,
                     'joint_step_caps_deg':[MAX_JOINT_STEP_DEG]*4+
-                        [MAX_JOINT_STEP_DEG*self.wrist_speed/MAX_JOINT_SPEED_DEG_S]*2,'version':2}
+                        [MAX_JOINT_STEP_DEG*self.wrist_speed/MAX_JOINT_SPEED_DEG_S]*2,
+                    'scheduling':{'snapshot':'visual_result_and_50ms_timer',
+                                  'worker':'latest_slot_condition_wakeup',
+                                  'min_arm_send_interval_s':NOMINAL_TICK_S,
+                                  'max_ik_lead_s':.04},'version':2}
             log = SceneLog(self.logging, config, folder=self.log_folder)
             session.log = log
             self.report({'connected':True,'angles':previous,'axes':C,'config':config,
                          'log':str(log.path) if log.path else None})
             last=self.clock(); last_read=last
+            last_send=None
+            ik_lead=0.
             wrist_tracker=WristDiagnostics()
             diagnose = SceneDiagnostics(self.report, log, clock=self.clock).emit
             while not self.interrupted():
+                revision=self.mailbox.token()
+                # Start close enough to the next allowed send to avoid solving
+                # an old snapshot far ahead of time. Read latest input afterwards.
+                if last_send is not None:
+                    due=last_send+NOMINAL_TICK_S-ik_lead
+                    while self.clock()<due and self.mailbox.get()[0] and not self.interrupted():
+                        self.sleep_ms(max(1,min(10,int((due-self.clock())*1000+.999))))
+                if self.interrupted():break
+                sent_this_cycle=False
                 now=self.clock(); dt=max(.001,now-last);last=now
+                if last_send is not None:
+                    dt=max(.001,max(now,last_send+NOMINAL_TICK_S)-last_send)
                 enabled,sample,generation=self.mailbox.get()
                 if enabled and sample and now-sample['at']<.25:
                     solve_start=self.clock()
@@ -57,16 +75,35 @@ class SceneRuntime:
                     segment_errors, side_ms = result.segment_errors, result.side_ms
                     palm_targets, relative_targets = result.palm_targets, result.relative_targets
                     step = result.step
-                    # Re-check stop/staleness AFTER solving and before sending.
+                    solve_completed=self.clock()
+                    ik_lead=min(.04,max(0.,solve_completed-solve_start))
+                    # New input may wake IK early, but arm writes stay at <=20 Hz.
+                    gate_started=self.clock()
+                    while last_send is not None and self.clock()<last_send+NOMINAL_TICK_S:
+                        active,_,current_generation=self.mailbox.get()
+                        if self.interrupted() or not active or current_generation!=generation:break
+                        self.sleep_ms(max(1,min(10,int((last_send+NOMINAL_TICK_S-self.clock())*1000+.999))))
+                    if self.interrupted():break
+                    # Re-check stop/staleness AFTER rate gating and before sending.
                     still_on,current,current_generation=self.mailbox.get()
                     finished=self.clock()
-                    timing={'ik_ms':(finished-solve_start)*1000,'side_ik_ms':side_ms,
+                    timing={'ik_ms':(solve_completed-solve_start)*1000,
+                            'send_gate_wait_ms':(finished-gate_started)*1000,'side_ik_ms':side_ms,
+                            'input_age_at_solve_ms':(solve_start-sample['at'])*1000,
+                            'freshness_budget_at_solve_ms':(.25-(solve_start-sample['at']))*1000,
                             'snapshot_age_ms':(finished-sample['at'])*1000,
                             'latest_snapshot_age_ms':None if current is None else (finished-current['at'])*1000,
                             'device_ages_ms':sample.get('device_ages_ms',{}),'gui_interval_ms':sample.get('gui_interval_ms')}
                     reason=dispatch_reason(still_on,generation,current_generation,current,sample,finished)
+                    from .scene_pipeline import solve_pipeline
+                    pipeline = solve_pipeline(sample, solve_start, solve_completed)
+                    log.write(dict(event='solve_attempt', mono_s=finished,
+                                   source_frame_ns=sample.get('source_frame_ns'),
+                                   outcome=reason or 'ready_to_send', pipeline=pipeline, timing=timing))
                     if reason is None:
                         rpc_start=self.clock()
+                        sent_this_cycle=True
+                        last_send=rpc_start
                         actual=session.exchange(targets)
                         timing['rpc_ms']=(self.clock()-rpc_start)*1000
                         if actual is None:break
@@ -83,7 +120,13 @@ class SceneRuntime:
                         previous=actual
                         log.write({'mono_s':readback_at,'input_mono_s':sample['at'],
                             'source_kind':sample.get('source_kind','imu'),
+                            'forearm_twist_enabled':sample.get('forearm_twist_enabled',False),
+                            'forearm_twist_strength':sample.get('forearm_twist_strength',.5),
+                            'forearm_twist_response':sample.get('forearm_twist_response',{}),
+                            'upper_arm_share_config':sample.get('upper_arm_share_config',{}),
+                            'forearm_twist':sample.get('forearm_twist',{}),
                             'source_frame_ns':sample.get('source_frame_ns'),
+                            'pipeline':pipeline,
                             'target':{s:q.tolist() for s,q in targets.items()},
                             'actual':{s:q.tolist() for s,q in actual.items()},'errors':errors,
                             'task':sample.get('task','positions'),'scale':sample.get('scale','uniform'),
@@ -123,8 +166,13 @@ class SceneRuntime:
                         diagnose('missing_snapshot','没有 GUI 快照：保持当前角度')
                     else:
                         diagnose('gui_snapshot_expired','GUI 快照超时：%.0f ms ≥ 250 ms；等待新快照，保持当前角度'%((now-sample['at'])*1000),snapshot_age_ms=(now-sample['at'])*1000)
-                wait=cycle_wait_ms(now,self.clock())
-                if wait:self.sleep_ms(wait)
+                if sent_this_cycle:
+                    wait=max(0,int((last_send+NOMINAL_TICK_S-ik_lead-self.clock())*1000+.999))
+                else:
+                    wait=cycle_wait_ms(now,self.clock())
+                if wait:
+                    if self.wait_update is None:self.sleep_ms(wait)
+                    else:self.wait_update(revision,wait/1000)
         except Exception as exc:
             if log is not None:
                 log.write({'event':'failure','error':str(exc),'mono_s':self.clock()},

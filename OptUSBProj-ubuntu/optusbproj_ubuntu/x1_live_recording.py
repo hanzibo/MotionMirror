@@ -39,7 +39,7 @@ SIDE_FIELDS = (
     "candidate_q4", "candidate_q5",
 )
 FRAME_FIELDS = (
-    "source_kind", "source_frame_ns", "vision_timing_json", "frame", "tick_mono_ns", "wall_ns", "elapsed_s", "dt_s", "send_seq",
+    "forearm_twist_json", "hand_imu_ages_json", "source_kind", "source_frame_ns", "vision_timing_json", "frame", "tick_mono_ns", "wall_ns", "elapsed_s", "dt_s", "send_seq",
     "ack_seq", "ack_recv_mono_ns", "ros_subscribers",
     "collision_status_json",
 ) + tuple(f"published_joint_{name}" for name in JOINT_NAMES) + tuple(f"{part}_{name}" for part in (*PARTS, *HAND_PARTS)
@@ -116,7 +116,7 @@ class X1DiagnosticRecorder:
         }
         if retargeter.pose_runtime is not None:
             runtime = retargeter.pose_runtime
-            self.manifest['source_kind'] = 'sam'
+            self.manifest['source_kind'] = getattr(runtime, 'source_kind', 'sam')
             self.manifest['sam_reference'] = [value.tolist() for value in runtime.ref]
             self.manifest['sam_revision'] = runtime.revision
             self.manifest['sam_active_parts'] = sorted(runtime.active)
@@ -124,8 +124,18 @@ class X1DiagnosticRecorder:
             from .sam3d_runtime_info import record_runtime
             record_runtime(self.sam_runtime_runs, runtime.estimate.diagnostics.get('sam_runtime'))
             self.manifest['imu_sampling'] = 'not used: SAM camera capture timestamps'
+            if getattr(runtime, 'source_kind', '') == 'sam_hand_imu':
+                self.manifest['hand_imu_reference'] = runtime.reference_record()
+                from dataclasses import asdict
+                self.manifest['upper_arm_share_config'] = asdict(runtime.upper_share_config)
+                self.manifest['forearm_twist_enabled'] = runtime.twist_enabled
+                self.manifest['forearm_twist_strength'] = runtime.twist_strength
+                self.manifest['forearm_twist_response'] = dict(fast=runtime.twist_fast,
+                    time_constant_s=runtime.twist_time_constant, max_speed_deg_s=runtime.twist_max_speed)
+                self.manifest['hand_retarget_policy'] = 'X1: pre-correction SAM forearm-relative IMU palm; preserve allocated pronation'
+                self.manifest['imu_sampling'] = 'latest IMU hands; camera-time SAM segments; host-time aligned anchors with optional IMU propagated forearm twist'
             for side in SIDES:
-                self.manifest[f'{side}_hand'] = {'enabled': side in retargeter.hands, 'source_kind': 'sam'}
+                self.manifest[f'{side}_hand'] = {'enabled': side in retargeter.hands, 'source_kind': ('imu' if getattr(runtime, 'source_kind', '') == 'sam_hand_imu' else 'sam')}
         else:
             self.manifest['source_kind'] = 'imu'
         self._write_manifest()
@@ -153,7 +163,9 @@ class X1DiagnosticRecorder:
             record_runtime(self.sam_runtime_runs,
                            retargeter.pose_runtime.estimate.diagnostics.get('sam_runtime'))
         row = {
-            'source_kind': 'sam' if retargeter.pose_runtime is not None else 'imu',
+            'source_kind': getattr(retargeter.pose_runtime, 'source_kind', 'sam') if retargeter.pose_runtime is not None else 'imu',
+            'hand_imu_ages_json': json.dumps(getattr(retargeter.pose_runtime, 'last_ages', {})),
+            'forearm_twist_json': json.dumps(getattr(retargeter.pose_runtime, 'twist_diagnostics', {})),
             'source_frame_ns': retargeter.pose_runtime.estimate.captured_mono_ns if retargeter.pose_runtime is not None else '',
             'vision_timing_json': json.dumps(retargeter.pose_runtime.estimate.diagnostics.get('sam_transport', {})) if retargeter.pose_runtime is not None else '',
             "frame": self.count,

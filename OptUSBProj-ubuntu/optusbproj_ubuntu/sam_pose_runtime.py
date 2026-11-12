@@ -12,6 +12,7 @@ class SamPoseRuntime:
         self.active = set()
         self.revision = 0
         self.key = None
+        self.mapping_timing = {}
         self.matrices = None
         self.estimate = None
         self.error = '请打开纯 SAM 预览并倒计时采集视觉参考'
@@ -40,7 +41,9 @@ class SamPoseRuntime:
                 raise ValueError('SAM 会话变化，请重新采集视觉参考')
             key = (estimate.captured_mono_ns, self.revision)
             if key != self.key:
+                began = time.monotonic_ns()
                 self.matrices = transforms(estimate, self.ref, self.rotation_filter, self.active)
+                self.mapping_timing = dict(stl_started_mono_ns=began, stl_completed_mono_ns=time.monotonic_ns())
                 self.key = key
             self.error = None
         except (ValueError, KeyError, TypeError) as exc:
@@ -65,14 +68,17 @@ class SamPoseRuntime:
                       source_kind='sam', source_age_ms=age*1000,
                       source_frame_ns=self.estimate.captured_mono_ns,
                       device_ages_ms={})
+        from .scene_pipeline import visual_pipeline
+        sample['pipeline'] = visual_pipeline(self.estimate, self.mapping_timing)
         return sample, ('sam', self.epoch, self.revision)
 
 
 def selected_sample(viewer, sides, hands, manual=False):
-    if getattr(viewer, 'motion_source', 'imu') == 'sam':
+    if getattr(viewer, 'motion_source', 'imu') in ('sam', 'sam_hand_imu'):
         if getattr(viewer, 'replay_mode', False):
             raise ValueError('回放姿态仅用于显示，不能驱动机器人')
-        return viewer.sam_pose_runtime.sample(sides, hands)
+        from .sam_hand_imu import selected_runtime
+        return selected_runtime(viewer).sample(sides, hands)
     from .scene_robot_state import pose_sample
     sample, signature = pose_sample(viewer.engine, sides, hands, manual)
     return sample, signature
