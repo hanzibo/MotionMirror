@@ -9,7 +9,7 @@ yolo_log_file="$yolo_log_dir/rgbd-yolo.log"
 cd -- "$yolo_project_dir/.." || exit 1
 "$yolo_conda_executable" run --no-capture-output -n OptUSBProj-yolo \
     python -u "$yolo_project_dir/fusion_run.py" --camera-source orbbec \
-    --rgbd-fps 10 --rgbd-warmup 2 --rgbd-pose --pose-backend yolo26 "$@" \
+    --rgbd-fps 30 --rgbd-warmup 2 --rgbd-pose --pose-backend yolo26 "$@" \
     > "$yolo_log_file" 2>&1
 yolo_status=$?
 if (( yolo_status != 0 )) && command -v zenity >/dev/null 2>&1; then

@@ -29,7 +29,8 @@ class SceneWorker(QtCore.QThread):
         runtime = SceneRuntime(
             self.port, self.mailbox, self.speed, self.angle, self.logging,
             self.wrist_speed, self.hand_mailbox, self.report.emit, self.failed.emit,
-            self.isInterruptionRequested, self.msleep)
+            self.isInterruptionRequested, self.msleep,
+            wait_update=self.mailbox.wait_for_update)
         runtime.run()
 
 
@@ -42,8 +43,28 @@ class SceneRobotDialog(QtWidgets.QDialog):
         self.hand_mailbox=HandMailbox();self.hand_dialog=None;self.hand_angles={};self.hand_readback_at=0.
         self.environment_action=None;self.environment_process=None
         self.setWindowTitle('新机器人 · CoppeliaSim 双臂 / 手指实时预览')
-        self.resize(750,600)
-        layout=QtWidgets.QVBoxLayout(self)
+        self.resize(840,760)
+        from .ui_readability import scrollable_layout, make_readable
+        layout=scrollable_layout(self)
+        self.settings_sections={}
+        def section(key, title):
+            header=QtWidgets.QToolButton()
+            header.setText(title);header.setCheckable(True)
+            header.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            header.setSizePolicy(QtWidgets.QSizePolicy.Expanding,QtWidgets.QSizePolicy.Fixed)
+            header.setStyleSheet('QToolButton { text-align: left; padding: 8px; font-weight: bold; }')
+            body=QtWidgets.QWidget()
+            inner=QtWidgets.QVBoxLayout(body)
+            inner.setContentsMargins(12,4,4,12)
+            inner.setSizeConstraint(QtWidgets.QLayout.SetMinimumSize)
+            def fold(checked):
+                body.setVisible(checked)
+                header.setArrowType(QtCore.Qt.DownArrow if checked else QtCore.Qt.RightArrow)
+            header.toggled.connect(fold);fold(False)
+            layout.addWidget(header);layout.addWidget(body)
+            self.settings_sections[key]=(header,body)
+            return inner
+        environment_layout=section('environment','环境路径与连接设置')
         info=QtWidgets.QLabel('复用当前人体姿态及穿戴标定。仅停止状态运动学预览，不控制真机。\n'
             '请先打开已确认中立位的新场景并停止仿真；勿同时使用关节 demo。\n'
             '零角为屈肘姿态；参考中立位两侧关节4为 −90°。手指可独立配置并启用离散开合。')
@@ -54,24 +75,26 @@ class SceneRobotDialog(QtWidgets.QDialog):
             row=QtWidgets.QHBoxLayout();row.addWidget(QtWidgets.QLabel(label));row.addWidget(field)
             choose=QtWidgets.QPushButton('选择…')
             choose.clicked.connect(lambda checked=False,f=field,d=is_dir:self.choose_environment_path(f,d))
-            row.addWidget(choose);layout.addLayout(row)
+            row.addWidget(choose);environment_layout.addLayout(row)
         row=QtWidgets.QHBoxLayout()
         self.open_environment_button=QtWidgets.QPushButton('打开 CoppeliaSim 环境')
         self.close_environment_button=QtWidgets.QPushButton('关闭 CoppeliaSim 环境')
         row.addWidget(self.open_environment_button);row.addWidget(self.close_environment_button);layout.addLayout(row)
         self.environment_status=QtWidgets.QLabel('环境：可复用手动打开的实例；关闭前请保存场景。')
         self.environment_status.setWordWrap(True);layout.addWidget(self.environment_status)
-        self.environment_gpu=QtWidgets.QCheckBox('新启动环境使用 NVIDIA GPU 渲染（默认开启；已有实例需重启才生效）')
-        self.environment_gpu.setChecked(True);layout.addWidget(self.environment_gpu)
+        self.environment_gpu=QtWidgets.QCheckBox('新启动环境使用 NVIDIA GPU 渲染（默认关闭；已有实例需重启才生效）')
+        self.environment_gpu.setChecked(False);environment_layout.addWidget(self.environment_gpu)
         self.open_environment_button.clicked.connect(self.open_environment)
         self.close_environment_button.clicked.connect(self.close_environment)
-        form=QtWidgets.QFormLayout();layout.addLayout(form)
+        mapping_layout=section('mapping','运动映射、限速与求解参数')
+        form=QtWidgets.QFormLayout();mapping_layout.addLayout(form)
         self.port=QtWidgets.QSpinBox();self.port.setRange(1024,65535);self.port.setValue(23000)
         self.speed=QtWidgets.QSpinBox();self.speed.setRange(5,120);self.speed.setValue(int(MAX_JOINT_SPEED_DEG_S));self.speed.setSuffix(' °/s')
         self.wrist_speed=QtWidgets.QSpinBox();self.wrist_speed.setRange(5,720);self.wrist_speed.setValue(240);self.wrist_speed.setSuffix(' °/s')
         self.wrist_speed.setToolTip('左右手关节 5、6 共用；连接前设置。肩肘 1–4 限速不变。仅仿真预览，不是真机安全参数。')
         self.angle=QtWidgets.QSpinBox();self.angle.setRange(100,170);self.angle.setValue(150);self.angle.setSuffix(' °')
-        form.addRow('本机 ZeroMQ 端口',self.port)
+        connection_form=QtWidgets.QFormLayout();connection_form.addRow('本机 ZeroMQ 端口',self.port)
+        environment_layout.addLayout(connection_form)
         form.addRow('肩肘关节 1–4 限速（左右共用）',self.speed)
         form.addRow('腕部关节 5–6 限速（左右共用）',self.wrist_speed)
         form.addRow('预览区间 ±（非机械安全限位）',self.angle)
@@ -84,6 +107,7 @@ class SceneRobotDialog(QtWidgets.QDialog):
         self.scale=QtWidgets.QComboBox()
         self.scale.addItem('统一比例（X1 默认）','uniform')
         self.scale.addItem('上臂／前臂分别缩放','segments')
+        self.scale.setCurrentIndex(1)
         form.addRow('任务目标',self.task);form.addRow('位置映射长度比例',self.scale)
         self.solver_mode=QtWidgets.QComboBox()
         self.solver_mode.addItem('分层：臂段 1–4 → 手腕 5–6（默认）','staged')
@@ -99,41 +123,48 @@ class SceneRobotDialog(QtWidgets.QDialog):
         self.left=QtWidgets.QCheckBox('左臂');self.right=QtWidgets.QCheckBox('右臂')
         self.left.setChecked(True);self.right.setChecked(True)
         self.lhand=QtWidgets.QCheckBox('左手掌朝向');self.rhand=QtWidgets.QCheckBox('右手掌朝向')
+        self.lhand.setChecked(True);self.rhand.setChecked(True)
         self.manual=QtWidgets.QCheckBox('允许手动轴映射（实验；不要求穿戴标定）')
         row=QtWidgets.QHBoxLayout()
         for w in (self.left,self.right,self.lhand,self.rhand): row.addWidget(w)
-        layout.addLayout(row);layout.addWidget(self.manual)
+        selection_row=row
+        layout.addLayout(selection_row);mapping_layout.addWidget(self.manual)
+        palm_layout=section('palms','手掌固定转向（默认：双侧局部 Z +90°）')
         self.palm_offset_controls={}
         for side,label in (('left','左'),('right','右')):
-            enabled=QtWidgets.QCheckBox(label+'手掌目标固定转向（实验）')
-            axis=QtWidgets.QComboBox();axis.addItems(['x','y','z'])
+            enabled=QtWidgets.QCheckBox(label+'手掌目标固定转向（实验）');enabled.setChecked(True)
+            axis=QtWidgets.QComboBox();axis.addItems(['x','y','z']);axis.setCurrentText('z')
             angle=QtWidgets.QDoubleSpinBox();angle.setRange(-180,180);angle.setValue(90);angle.setSuffix(' °')
             plus=QtWidgets.QPushButton('+90°');minus=QtWidgets.QPushButton('−90°')
             plus.clicked.connect(lambda checked=False,w=angle:w.setValue(90))
             minus.clicked.connect(lambda checked=False,w=angle:w.setValue(-90))
             row=QtWidgets.QHBoxLayout()
             for w in (enabled,axis,angle,plus,minus):row.addWidget(w)
-            layout.addLayout(row)
+            palm_layout.addLayout(row)
             self.palm_offset_controls[side]=(enabled,axis,angle,plus,minus)
         warning=QtWidgets.QLabel('固定转向仅在该侧“手掌朝向”开启时生效；轴为机器人中立手掌局部轴，不是人体轴。会改变中立掌面，无碰撞保护。停止跟随后调整。')
-        warning.setWordWrap(True);layout.addWidget(warning)
+        warning.setWordWrap(True);palm_layout.addWidget(warning)
         self.logging=QtWidgets.QCheckBox('记录角度、腕部目标速度 / 5、6 角速度 / 朝向误差及时序（连接前勾选）')
-        layout.addWidget(self.logging)
+        diagnostic_layout=section('diagnostics','录制与时序诊断')
+        diagnostic_layout.addWidget(self.logging)
         self.connect_button=QtWidgets.QPushButton('连接 / 重新读取场景')
         self.hand_config_button=QtWidgets.QPushButton('左右手指姿态配置…（可独立于双臂运行）')
-        self.hand_config_button.clicked.connect(self.show_hand_config);layout.addWidget(self.hand_config_button)
-        self.hand_status=QtWidgets.QLabel('手指：尚未连接；输出默认关闭');layout.addWidget(self.hand_status)
+        self.hand_config_button.clicked.connect(self.show_hand_config)
+        hand_layout=section('hands','手指配置（独立启用，默认关闭）')
+        hand_layout.addWidget(self.hand_config_button)
+        self.hand_status=QtWidgets.QLabel('手指：尚未连接；输出默认关闭');hand_layout.addWidget(self.hand_status)
         hand_stop=QtWidgets.QPushButton('停止左右手指输出（保持当前位置）')
         hand_stop.clicked.connect(self.stop_hands);layout.addWidget(hand_stop)
         self.start=QtWidgets.QPushButton('启动所选手臂跟随');self.start.setEnabled(False)
         self.stop=QtWidgets.QPushButton('停止双臂发送 · 保持角度（手指独立）')
         self.export=QtWidgets.QPushButton('导出本次运动学配置与参考（诊断 JSON）')
         self.export.setEnabled(False)
-        for w in (self.connect_button,self.start,self.stop,self.export):layout.addWidget(w)
+        for w in (self.connect_button,self.start,self.stop):layout.addWidget(w)
+        diagnostic_layout.addWidget(self.export)
         self.status=QtWidgets.QLabel('未连接。启动后可能逐步移向人体姿态；本版无碰撞保护。')
         self.status.setWordWrap(True);layout.addWidget(self.status)
-        self.diagnostic=QtWidgets.QLabel('时序诊断：尚未启动');self.diagnostic.setWordWrap(True);layout.addWidget(self.diagnostic)
-        self.values=QtWidgets.QPlainTextEdit();self.values.setReadOnly(True);layout.addWidget(self.values)
+        self.diagnostic=QtWidgets.QLabel('时序诊断：尚未启动');self.diagnostic.setWordWrap(True);diagnostic_layout.addWidget(self.diagnostic)
+        self.values=QtWidgets.QPlainTextEdit();self.values.setReadOnly(True);self.values.setMinimumHeight(140);diagnostic_layout.addWidget(self.values)
         self.connect_button.clicked.connect(self.connect_scene)
         self.start.clicked.connect(self.begin)
         self.stop.clicked.connect(self.halt)
@@ -143,6 +174,20 @@ class SceneRobotDialog(QtWidgets.QDialog):
         self.ingress_timer=QtCore.QTimer(self);self.ingress_timer.setInterval(200)
         self.ingress_timer.timeout.connect(self.flush_ingress)
         self.input_gap=False
+        # Keep the launch workflow above optional settings, with both stop actions visible.
+        items=[layout.takeAt(0) for _ in range(layout.count())]
+        headers={header for header,body in self.settings_sections.values()}
+        bodies={body for header,body in self.settings_sections.values()}
+        for item in items:
+            if item.widget() in headers or item.widget() in bodies:continue
+            elif item.layout() is not None:
+                child=item.layout();child.setParent(None);layout.addLayout(child)
+            elif item.widget() is not None:layout.addWidget(item.widget())
+            else:layout.addItem(item)
+        for key in ('environment','mapping','palms','hands','diagnostics'):
+            for widget in self.settings_sections[key]:layout.addWidget(widget)
+        layout.addStretch()
+        make_readable(self.content_layout.parentWidget())
 
     def choose_environment_path(self,field,is_dir):
         if is_dir:path=QtWidgets.QFileDialog.getExistingDirectory(self,'选择 CoppeliaSim 安装目录',field.text())
@@ -310,6 +355,11 @@ class SceneRobotDialog(QtWidgets.QDialog):
             self.input_gap=False
             self.status.setText('跟随中；输入超过 250 ms 保持，1 s 内恢复可自动继续；持续断流或标定变化需重新启动')
         except Exception as exc:self.status.setText(str(exc))
+
+    def on_visual_pose(self):
+        # Called on the GUI thread, after the shared STL runtime was updated.
+        if self.timer.isActive() and self.viewer.motion_source in ('sam', 'sam_hand_imu'):
+            self.sample()
 
     def sample(self):
         try:

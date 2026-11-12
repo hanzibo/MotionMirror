@@ -20,6 +20,48 @@ def distribute(source, sections, destinations):
             target.addItem(item)
 
 
+def collect_motion_sections(layout, groups):
+    """Reparent controls into folding containers without changing their state."""
+    def contains(item, anchor):
+        if anchor is None:return False
+        if item.widget() is anchor or item.layout() is anchor:return True
+        child = item.layout()
+        return child is not None and any(contains(child.itemAt(i), anchor) for i in range(child.count()))
+
+    items = [layout.takeAt(0) for _ in range(layout.count())]
+    sections = {}
+    for key, title, anchors, expanded in groups:
+        header = QtWidgets.QToolButton()
+        header.setText(title)
+        header.setCheckable(True)
+        header.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        header.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+        header.setStyleSheet('QToolButton { text-align: left; padding: 8px; font-weight: bold; }')
+        content = QtWidgets.QWidget()
+        inner = QtWidgets.QVBoxLayout(content)
+        inner.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+        inner.setContentsMargins(12, 4, 4, 12)
+        inner.setSpacing(8)
+        selected = [item for item in items if anchors is None or any(contains(item, anchor) for anchor in anchors)]
+        for item in selected:
+            items.remove(item)
+            if item.widget() is not None:inner.addWidget(item.widget())
+            elif item.layout() is not None:
+                child = item.layout();child.setParent(None);inner.addLayout(child)
+            else:inner.addItem(item)
+        def fold(checked, body=content, button=header):
+            body.setVisible(checked)
+            button.setArrowType(QtCore.Qt.ArrowType.DownArrow if checked else QtCore.Qt.ArrowType.RightArrow)
+        header.toggled.connect(fold)
+        header.setChecked(expanded)
+        fold(expanded)
+        layout.addWidget(header)
+        layout.addWidget(content)
+        sections[key] = (header, content)
+    assert not items, 'Unclassified motion controls'
+    return sections
+
+
 def build_workspace(window, camera_layout, camera_sections):
     main = window.centralWidget().layout()
     panel = window.body_panel
@@ -64,6 +106,7 @@ def build_workspace(window, camera_layout, camera_sections):
     source = QtWidgets.QComboBox()
     source.addItem('IMU 链路（逐部位算法／可选视觉纠偏）', 'imu')
     source.addItem('纯 SAM → STL → CoppeliaSim / X1 RViz（仅仿真）', 'sam')
+    source.addItem('SAM 骨段 + 双手背 IMU → STL / 仿真', 'sam_hand_imu')
     source.setToolTip('纯 SAM 先在预览窗口倒计时采集下垂参考；主人体与机器人仿真共用该姿态。')
     window.motion_source_combo = source
     destinations['动捕预览'].insertWidget(0, source)
@@ -83,10 +126,182 @@ def build_workspace(window, camera_layout, camera_sections):
         x1 = getattr(window, 'x1_preview_dialog', None)
         if x1 is not None: x1.stop('姿态来源切换，请重新启动 X1 预览')
         window.motion_source = source.currentData()
-        if window.motion_source == 'sam': window.live_compare_checkbox.setChecked(False)
-        window.live_compare_checkbox.setEnabled(window.motion_source != 'sam' and not window.replay_mode)
+        if window.motion_source in ('sam', 'sam_hand_imu'): window.live_compare_checkbox.setChecked(False)
+        window.live_compare_checkbox.setEnabled(window.motion_source not in ('sam', 'sam_hand_imu') and not window.replay_mode)
         window._render_dirty = True
     source.currentIndexChanged.connect(change_source)
+    hand_reference = QtWidgets.QPushButton('3 秒后采集双手背 IMU 标准参考（自然下垂，掌心朝内）')
+    hand_hint = QtWidgets.QLabel('混合源：先分配左右手背设备并检查轴映射，再采集参考；骨段方向来自 SAM，前臂可选扭转补偿。手掌采用最新 IMU，骨段位置保留视觉延迟。')
+    hand_hint.setWordWrap(True)
+    destinations['动捕预览'].insertWidget(2, hand_reference)
+    destinations['动捕预览'].insertWidget(3, hand_hint)
+    def capture_hands():
+        if window.replay_mode: return
+        hand_reference.setEnabled(False)
+        hand_hint.setText('准备采集：请在 3 秒内自然下垂，双手掌心朝内，保持稳定。')
+        def finish():
+            try:
+                window.sam_hand_imu_runtime.capture()
+                hand_hint.setText('双手背参考已采集；请用屈伸、侧偏和翻掌验证安装轴。可选开启下方前臂扭转补偿。')
+            except ValueError as exc:
+                hand_hint.setText(str(exc))
+            finally:
+                hand_reference.setEnabled(True)
+                window._render_dirty = True
+        QtCore.QTimer.singleShot(3000, window, finish)
+    hand_reference.clicked.connect(capture_hands)
+    twist_check = QtWidgets.QCheckBox('手背 IMU 辅助前臂扭转（实验）')
+    twist_check.setChecked(window.sam_hand_imu_runtime.twist_enabled)
+    window.sam_forearm_twist_checkbox = twist_check
+    twist_check.setToolTip('按图像采集时刻插值 IMU，用双轴手腕模型估计前臂长轴转动。保持肘腕位置与手掌绝对朝向。切换会停止现有仿真跟随。')
+    twist_status = QtWidgets.QLabel('前臂扭转补偿已启用：请采集手背参考。')
+    twist_status.setWordWrap(True)
+    destinations['动捕预览'].insertWidget(4, twist_check)
+    destinations['动捕预览'].insertWidget(5, twist_status)
+    strength_row = QtWidgets.QHBoxLayout()
+    strength_row.addWidget(QtWidgets.QLabel('前臂补偿比例（0–1）'))
+    twist_strength = QtWidgets.QDoubleSpinBox()
+    twist_strength.setRange(0., 1.); twist_strength.setSingleStep(.01)
+    twist_strength.setDecimals(2); twist_strength.setValue(window.sam_hand_imu_runtime.twist_strength)
+    twist_strength.setToolTip('默认 0.20：应用 20% 估计扭转；0 为不补偿，1 为完整应用。减小可减轻过度修正，但人体前臂旋转表现也会减弱。X1 的翻掌目标保留完整运动。调整会停止仿真跟随。')
+    window.sam_forearm_twist_strength = twist_strength
+    strength_row.addWidget(twist_strength)
+    destinations['动捕预览'].insertLayout(5, strength_row)
+    def toggle_twist(enabled):
+        physical = getattr(window, 'real_robot_dialog', None)
+        if physical is not None and (physical.busy or getattr(getattr(physical, 'auto_start', None), 'phase', 'idle') != 'idle'):
+            with QtCore.QSignalBlocker(twist_check): twist_check.setChecked(not enabled)
+            QtWidgets.QMessageBox.information(window, '前臂扭转', '请先停止真机控制，再调整融合方案。')
+            return
+        change_source()
+        window.sam_hand_imu_runtime.set_twist_enabled(enabled)
+        window._render_dirty = True
+    twist_check.toggled.connect(toggle_twist)
+    def change_twist_strength(value):
+        physical = getattr(window, 'real_robot_dialog', None)
+        if physical is not None and (physical.busy or getattr(getattr(physical, 'auto_start', None), 'phase', 'idle') != 'idle'):
+            with QtCore.QSignalBlocker(twist_strength):
+                twist_strength.setValue(window.sam_hand_imu_runtime.twist_strength)
+            QtWidgets.QMessageBox.information(window, '前臂补偿比例', '请先停止真机控制，再调整融合方案。')
+            return
+        change_source()
+        window.sam_hand_imu_runtime.set_twist_strength(value)
+        window._render_dirty = True
+    twist_strength.valueChanged.connect(change_twist_strength)
+    response_group = QtWidgets.QGroupBox('前臂补偿响应')
+    response_layout = QtWidgets.QFormLayout(response_group)
+    fast_twist = QtWidgets.QCheckBox('IMU 高频传播（不等待下一帧 SAM；关闭可对比视觉帧更新）')
+    fast_twist.setChecked(window.sam_hand_imu_runtime.twist_fast)
+    fast_twist.setToolTip('新 SAM 结果提供历史锚点，再重放后续 IMU 增量到当前。手腕接近分解奇异姿态或收包间隔超过 100 ms 时保持补偿。')
+    response_layout.addRow(fast_twist)
+    twist_tau = QtWidgets.QDoubleSpinBox()
+    twist_tau.setRange(0., 2.); twist_tau.setDecimals(2); twist_tau.setSingleStep(.01)
+    twist_tau.setValue(window.sam_hand_imu_runtime.twist_time_constant); twist_tau.setSuffix(' s')
+    twist_tau.setToolTip('默认 0.02 秒。减小响应更快，但更容易抖动；0 关闭指数平滑。旧版为 0.08 秒。')
+    response_layout.addRow('补偿平滑时间常数', twist_tau)
+    twist_speed = QtWidgets.QDoubleSpinBox()
+    twist_speed.setRange(0., 7200.); twist_speed.setDecimals(1); twist_speed.setSingleStep(.1)
+    twist_speed.setValue(window.sam_hand_imu_runtime.twist_max_speed); twist_speed.setSuffix(' °/s')
+    twist_speed.setToolTip('默认 720°/s，限制缩放前的完整补偿角。提高可减少快速翻掌时的追赶，但突变会更明显；0 关闭补偿限速。旧版为 180°/s。机器人自己的限速保持不变。')
+    response_layout.addRow('补偿最大变化速度（0 不限制）', twist_speed)
+    destinations['动捕预览'].insertWidget(6, response_group)
+    window.sam_twist_fast_checkbox = fast_twist
+    window.sam_twist_time_constant = twist_tau
+    window.sam_twist_max_speed = twist_speed
+    def change_twist_response(*_):
+        runtime = window.sam_hand_imu_runtime
+        physical = getattr(window, 'real_robot_dialog', None)
+        if physical is not None and (physical.busy or getattr(getattr(physical, 'auto_start', None), 'phase', 'idle') != 'idle'):
+            for widget, value in ((fast_twist, runtime.twist_fast), (twist_tau, runtime.twist_time_constant), (twist_speed, runtime.twist_max_speed)):
+                with QtCore.QSignalBlocker(widget):
+                    if widget is fast_twist: widget.setChecked(value)
+                    else: widget.setValue(value)
+            QtWidgets.QMessageBox.information(window, '补偿响应', '请先停止真机控制，再调整融合方案。')
+            return
+        change_source()
+        runtime.set_twist_response(fast=fast_twist.isChecked(), time_constant=twist_tau.value(), max_speed=twist_speed.value())
+        window._render_dirty = True
+    fast_twist.toggled.connect(change_twist_response)
+    twist_tau.valueChanged.connect(change_twist_response)
+    twist_speed.valueChanged.connect(change_twist_response)
+
+    share_group = QtWidgets.QGroupBox('伸直时双向上臂分担（实验；需先启用前臂补偿）')
+    share_form = QtWidgets.QFormLayout(share_group)
+    share_form.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+    share_form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)
+    share_hint = QtWidgets.QLabel('起始角比较缩放前的估计剩余扭转；实际分担仍乘前臂比例；不是人体真实行程。早参与方向从小角度分担，晚参与方向超过起始角后分担。右臂默认负向早参与，左臂镜像；若实际相反，请反转该侧。沿用当前手背参考，无须额外 IMU 标定。')
+    share_hint.setWordWrap(True)
+    share_form.addRow(share_hint)
+    runtime = window.sam_hand_imu_runtime
+    share_controls = {}
+    for key, label in (('enabled', '启用伸直双向上臂分担（默认开启）'),
+                       ('reverse_left', '反转左臂的早／晚参与方向'),
+                       ('reverse_right', '反转右臂的早／晚参与方向')):
+        widget = QtWidgets.QCheckBox(label)
+        widget.setChecked(getattr(runtime.upper_share_config, key))
+        share_controls[key] = widget
+        share_form.addRow(widget)
+    for key, label, maximum, suffix in (
+            ('early_start_deg', '早参与方向：估计剩余角起始值（缩放前）', 170., ' °'),
+            ('early_gain', '早参与方向：上臂分担比例', 1., ''),
+            ('late_start_deg', '晚参与方向：估计剩余角起始值（缩放前）', 170., ' °'),
+            ('late_gain', '晚参与方向：上臂分担比例', 1., ''),
+            ('max_angle_deg', '每侧上臂最大附加角（非人体限位）', 90., ' °')):
+        widget = QtWidgets.QDoubleSpinBox()
+        widget.setRange(0., maximum); widget.setSingleStep(.1)
+        widget.setDecimals(1); widget.setSuffix(suffix)
+        widget.setValue(getattr(runtime.upper_share_config, key))
+        share_controls[key] = widget
+        share_form.addRow(label, widget)
+    advanced_share = QtWidgets.QGroupBox('上臂分担过渡参数')
+    advanced_share_form = QtWidgets.QFormLayout(advanced_share)
+    advanced_share_form.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+    advanced_share_form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)
+    for key, label, minimum, maximum, suffix in (
+            ('straight_full_deg', '肘弯曲角：完全启用', 0., 89.9, ' °'),
+            ('straight_off_deg', '肘弯曲角：退出分担', .1, 90., ' °'),
+            ('transition_deg', '分担起始角的平滑过渡宽度', .1, 170., ' °'),
+            ('time_constant_s', '分担平滑时间常数（0 关闭）', 0., 2., ' s'),
+            ('max_speed_deg_s', '分担限速（0 不限制）', 0., 7200., ' °/s')):
+        widget = QtWidgets.QDoubleSpinBox()
+        widget.setRange(minimum, maximum); widget.setSingleStep(.1)
+        widget.setDecimals(2 if key == 'time_constant_s' else 1); widget.setSuffix(suffix)
+        widget.setValue(getattr(runtime.upper_share_config, key))
+        share_controls[key] = widget
+        advanced_share_form.addRow(label, widget)
+    advanced_share.hide()
+    share_expand = QtWidgets.QPushButton('展开上臂分担过渡参数')
+    share_expand.setCheckable(True)
+    share_expand.toggled.connect(advanced_share.setVisible)
+    share_expand.toggled.connect(lambda checked: share_expand.setText(
+        '收起上臂分担过渡参数' if checked else '展开上臂分担过渡参数'))
+    share_form.addRow(share_expand)
+    share_form.addRow(advanced_share)
+    window.sam_upper_share_controls = share_controls
+    destinations['动捕预览'].insertWidget(7, share_group)
+    def change_upper_share(*_):
+        physical = getattr(window, 'real_robot_dialog', None)
+        busy = physical is not None and (physical.busy or getattr(getattr(physical, 'auto_start', None), 'phase', 'idle') != 'idle')
+        values = {key: widget.isChecked() if isinstance(widget, QtWidgets.QCheckBox) else widget.value()
+                  for key, widget in share_controls.items()}
+        try:
+            if busy: raise ValueError('请先停止真机控制，再调整融合方案。')
+            from dataclasses import replace
+            replace(runtime.upper_share_config, **values).validate()
+        except ValueError as exc:
+            for key, widget in share_controls.items():
+                with QtCore.QSignalBlocker(widget):
+                    value = getattr(runtime.upper_share_config, key)
+                    if isinstance(widget, QtWidgets.QCheckBox): widget.setChecked(value)
+                    else: widget.setValue(value)
+            QtWidgets.QMessageBox.information(window, '上臂分担', str(exc))
+            return
+        change_source()
+        runtime.set_upper_share(**values)
+        window._render_dirty = True
+    for widget in share_controls.values():
+        (widget.toggled if isinstance(widget, QtWidgets.QCheckBox) else widget.valueChanged).connect(change_upper_share)
+
     # Secondary calibration experiments remain available without filling the page.
     advanced = QtWidgets.QGroupBox('高级标定与实验')
     advanced_layout = QtWidgets.QVBoxLayout(advanced)
@@ -102,6 +317,7 @@ def build_workspace(window, camera_layout, camera_sections):
     destinations['标定管理'].addWidget(toggle)
     destinations['标定管理'].addWidget(advanced)
     # A direct zero action belongs beside its timed equivalent.
+    direct_zero = None
     for i in range(destinations['IMU设备'].count()):
         row = destinations['IMU设备'].itemAt(i).layout()
         if row is not None:
@@ -110,6 +326,7 @@ def build_workspace(window, camera_layout, camera_sections):
                 if isinstance(widget, QtWidgets.QPushButton) and widget.text() == '全部归零':
                     row.removeWidget(widget)
                     destinations['动捕预览'].insertWidget(0, widget)
+                    direct_zero = widget
     # Recording must not share the camera start/stop row across pages.
     for row_index in range(destinations['视觉观测'].count()):
         row = destinations['视觉观测'].itemAt(row_index).layout()
@@ -127,6 +344,36 @@ def build_workspace(window, camera_layout, camera_sections):
             combo.parentWidget().layout().removeWidget(combo)
             form.addRow(part.label, combo)
     destinations['动捕预览'].addWidget(algorithms)
+    # Category headers only hide presentation; collapsing never toggles output,
+    # resets a reference or changes any filter/compensation setting.
+    window.motion_sections = collect_motion_sections(destinations['动捕预览'], [
+        ('source', '姿态来源与当前状态', [source, source_status], True),
+        ('preview', 'SAM / STL 模型预览与旋转防抖', [window.sam_preview_button, window.axes_checkbox], True),
+        ('reference', '参考采集与 IMU 中立位归零',
+         [hand_reference, hand_hint, window.zero_delay, window.zero_countdown, direct_zero], True),
+        ('forearm', '手背 IMU · 前臂扭转补偿',
+         [twist_check, twist_strength, response_group, twist_status], False),
+        ('upper_arm', '伸直手臂 · 上臂分担', [share_group], False),
+        ('algorithms', 'IMU · 逐部位姿态算法', [algorithms], False),
+        ('heading', 'IMU + 视觉 · 航偏纠正与对照', None, False),
+    ])
+    window.vision_sections = collect_motion_sections(destinations['视觉观测'], [
+        ('camera', '相机与实时预览',
+         [window.camera_source_combo, window.camera_capture_mode,
+          window.rgbd_pose_enabled, window.sam_config_button, window.pose_status,
+          window.camera_preview, window.camera_preview_placeholder,
+          window.detach_camera_button, window.camera_status, window.start_camera_button], True),
+        ('person', '人物选择与恢复纠偏',
+         [window.person_combo, window.person_auto, window.person_restore_ack,
+          window.person_restore, window.person_status], False),
+        ('mesh', 'SAM 网格演示',
+         [window.sam_mesh_enabled, window.sam_mesh_status], False),
+        ('model', '模型切换与释放',
+         [window.pose_backend_combo, window.sam_source, window.sam_legacy_button], False),
+        ('details', '深度预览与观测详情', None, False),
+    ])
+    # Detach/return must operate on the new owner layout, including its placeholder.
+    window._camera_preview_layout = window.vision_sections['camera'][1].layout()
     note = QtWidgets.QLabel('相机标定用于视觉／惯性对齐。纯 SAM 预览使用独立视觉参考。')
     note.setWordWrap(True)
     destinations['标定管理'].insertWidget(0, note)
@@ -148,10 +395,24 @@ def build_workspace(window, camera_layout, camera_sections):
         recording = '录制中' if window.session is not None else '未录制'
         import time
         runtime = window.sam_pose_runtime
-        if window.motion_source == 'sam':
+        if window.motion_source in ('sam', 'sam_hand_imu'):
             age = (time.monotonic_ns()-runtime.estimate.captured_mono_ns)/1e6 if runtime.estimate is not None else None
             detail = ('视觉观测已暂停' if not window.rgbd_pose_enabled.isChecked() else runtime.error) or ('视觉帧过期，仿真等待／停止' if age is None or age > 250 else '视觉姿态有效')
-            source_status.setText('当前来源：纯 SAM · '+detail + (f' · 图像年龄 {age:.0f} ms' if age is not None else ''))
+            if window.motion_source == 'sam_hand_imu':
+                try:
+                    _, ages = window.sam_hand_imu_runtime.compose(('left', 'right'), time.monotonic())
+                    detail += ' · 双手背有效 · 最大 IMU 年龄 '+f'{max(ages.values()):.0f} ms'
+                    mixed = window.sam_hand_imu_runtime
+                    twist_status.setText(('；'.join(
+                        ('左' if side == 'left' else '右')+f'前臂补偿 {diag.get("angle_deg", 0):+.1f}° · '+diag['status']+
+                        (f' · 上臂分担 {diag["upper_share_deg"]:+.1f}°（先验） · 阈值输入 {diag.get("upper_input_deg", 0):+.1f}° · '+('早参与' if diag.get('upper_direction') == 'early' else '晚参与')+f' · 肘弯 {diag.get("elbow_bend_deg", 0):.1f}° / 权重 {diag.get("upper_gate", 0):.2f}' if 'upper_share_deg' in diag else '')+
+                        (f' · 锚点残差 {diag["residual_deg"]:.1f}°' if 'residual_deg' in diag else '')
+                        for side, diag in mixed.twist_diagnostics.items()) or '等待同步视觉与 IMU')
+                        if mixed.twist_enabled else '前臂扭转补偿关闭：保持第一阶段结果。')
+                except ValueError as exc:
+                    detail += ' · '+str(exc)
+                    twist_status.setText('补偿等待：'+str(exc))
+            source_status.setText('当前来源：'+('SAM + 双手背 IMU' if window.motion_source == 'sam_hand_imu' else '纯 SAM')+' · '+detail + (f' · 图像年龄 {age:.0f} ms' if age is not None else ''))
         else:
             source_status.setText('当前来源：IMU 链路。纯 SAM 预览可独立对照；切换来源会停止现有仿真跟随。')
         status.setText(f'姿态：{window.motion_source.upper()} · 相机：{camera} · 模型：{model} · 观测：{observation} · {recording}')

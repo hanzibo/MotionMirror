@@ -7,9 +7,11 @@ import math
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+DEFAULT_ROTATION_FILTER = (.5, 1., 1.)
+
 
 class RotationOneEuro:
-    def __init__(self, min_cutoff=1., beta=.5, d_cutoff=1., max_gap_s=.5):
+    def __init__(self, min_cutoff=.5, beta=1., d_cutoff=1., max_gap_s=.5):
         if not all(math.isfinite(x) for x in (min_cutoff,beta,d_cutoff,max_gap_s)) or min_cutoff<=0 or beta<0 or d_cutoff<=0 or max_gap_s<=0:
             raise ValueError('截止频率与间断期限须为正数，速度响应须非负')
         self.min_cutoff=min_cutoff;self.beta=beta;self.d_cutoff=d_cutoff;self.max_gap_s=max_gap_s

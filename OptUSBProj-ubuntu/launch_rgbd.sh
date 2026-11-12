@@ -27,7 +27,7 @@ else
     printf 'RGB-D GUI environment: %s\n' "$rgbd_environment" > "$rgbd_log_file"
     "$rgbd_conda_executable" run --no-capture-output -n "$rgbd_environment" \
         python -u "$rgbd_project_dir/fusion_run.py" \
-        --camera-source orbbec --rgbd-fps 10 --rgbd-warmup 2 "$@" \
+        --camera-source orbbec --rgbd-fps 30 --rgbd-warmup 2 "$@" \
         >> "$rgbd_log_file" 2>&1
     rgbd_status=$?
 fi

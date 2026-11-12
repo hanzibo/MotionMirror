@@ -18,6 +18,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from .x1_live import PREVIEW_PORT, LiveRetargeter, PreviewSender, readiness, VISION_TIMEOUT_S
 from .scene_robot_state import StaleImuInput
+from .sam_hand_imu import selected_runtime
 from .x1_live_recording import X1DiagnosticRecorder
 
 
@@ -27,6 +28,29 @@ RECORDINGS = Path(__file__).resolve().parents[1] / "recordings" / "x1_live"
 ROS_WORKSPACE = Path(__file__).resolve().parents[2] / "urdf-model"
 ROS_SETUP = Path("/opt/ros/lyrical/setup.bash")
 ROS_WORKSPACE_SETUP = ROS_WORKSPACE / "install" / "setup.bash"
+
+
+def readiness_text(reasons):
+    """Condense display only; keep the full precondition list for start checks."""
+    names = {'left_upper_arm':'左上臂', 'left_forearm':'左前臂',
+             'right_upper_arm':'右上臂', 'right_forearm':'右前臂',
+             'left_hand':'左手背', 'right_hand':'右手背'}
+    summary=[]
+    remaining=list(reasons)
+    details=[]
+    for part,name in names.items():
+        matches=[r for r in remaining if r.startswith(part+' ')]
+        if not matches:continue
+        remaining=[r for r in remaining if r not in matches]
+        missing_pose=any('尚无当前姿态' in r for r in matches)
+        summary.append(name+'：'+('无姿态' if missing_pose else
+                       '未归零' if any('尚无中立位' in r for r in matches) else '未就绪'))
+        for reason in matches:
+            if missing_pose and '数据不新鲜' in reason:continue
+            details.append(reason.replace(part,name,1))
+    summary.extend(remaining)
+    details.extend(remaining)
+    return '；'.join(summary), '\n'.join('• '+r for r in details)
 
 
 class X1PreviewDialog(QtWidgets.QDialog):
@@ -71,6 +95,8 @@ class X1PreviewDialog(QtWidgets.QDialog):
             "不会发送机器人硬件命令。双臂需四台已标定设备；"
             "每侧手掌跟随另需一台手背设备，可使用手动映射或已应用的平举标定。")
         introduction.setWordWrap(True)
+        introduction.setToolTip(introduction.text())
+        introduction.setText('仅 RViz 仿真，不控制真机。使用主窗口当前姿态源。')
         layout.addWidget(introduction)
         self.readiness_label = QtWidgets.QLabel()
         self.readiness_label.setWordWrap(True)
@@ -134,8 +160,9 @@ class X1PreviewDialog(QtWidgets.QDialog):
         scale_row = QtWidgets.QHBoxLayout()
         scale_row.addWidget(QtWidgets.QLabel("长度换算"))
         self.scale_combo = QtWidgets.QComboBox()
-        self.scale_combo.addItem("统一比例（肩到腕，默认）", "uniform")
-        self.scale_combo.addItem("独立比例（上臂 / 前臂）", "segments")
+        self.scale_combo.addItem("统一比例（肩到腕）", "uniform")
+        self.scale_combo.addItem("独立比例（上臂 / 前臂，默认）", "segments")
+        self.scale_combo.setCurrentIndex(1)
         self.scale_combo.setToolTip(
             "按各侧中立位参考点距离自动计算；独立比例不强制固定骨长，"
             "不保证目标更准确或可达。停止随动后切换，再用同一动作对比。")
@@ -203,6 +230,32 @@ class X1PreviewDialog(QtWidgets.QDialog):
             "请用“停止”结束随动，用“关闭 RViz 模型”结束模型进程。")
         note.setWordWrap(True)
         layout.addWidget(note)
+        for label,text in (
+                (gripper_note,'手机勾选“发送至 RViz”：左 7 / 右 57。断流保持末次角度。勿同时运行关节滑杆。'),
+                (mode_note,'默认模仿肘腕动作；精确位姿模式允许肘部不同。停止后再切换。'),
+                (hand_note,'手掌跟随需有效手背姿态及中立位。模仿模式支持长轴转动和侧偏。'),
+                (note,'开始时自动连接 ROS。关闭窗口仍后台运行；请用“停止”结束随动。')):
+            label.setToolTip(label.text());label.setText(text)
+        self.disable_straight_prior.setText('取消近伸直先验（实验）')
+        self.manual_arms.setText('未标定臂段使用手动映射')
+        self.angle_log_checkbox.setText('记录 ROS 关节角日志')
+        self.gripper_ros_button.setText('启动 ROS 接收（夹爪独立预览）')
+        self.readiness_details=QtWidgets.QLabel()
+        self.readiness_details.setWordWrap(True)
+        layout.addWidget(self.readiness_details)
+        from .fusion_workspace import collect_motion_sections
+        self.settings_sections=collect_motion_sections(layout,[
+            ('main','预览启动', [introduction,self.readiness_label,rviz_row,self.rviz_status,
+                                self.ros_status,hand_row,row,note],True),
+            ('mapping','运动映射与求解设置', [solver_row,scale_row,self.disable_straight_prior,
+                self.precise_pose,self.manual_arms,mode_note,hand_note],False),
+            ('collision','自碰撞实验', [self.collision_protection,self.collision_status],False),
+            ('gripper','手机夹爪', [self.gripper_ros_button,gripper_note,self.gripper_status_label],False),
+            ('diagnostics','状态详情与诊断记录',None,False),
+        ])
+        layout.addStretch()
+        from .ui_readability import make_readable
+        make_readable(content)
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(50)
         self.timer.timeout.connect(self._tick)
@@ -380,7 +433,7 @@ class X1PreviewDialog(QtWidgets.QDialog):
                             follow_right_hand=self.follow_right_hand.isChecked(),
                             task_mode="pose" if self.precise_pose.isChecked() else "mimic",
                             allow_manual_arms=self.manual_arms.isChecked(),
-                            pose_runtime=(self.host.sam_pose_runtime if getattr(self.host, 'motion_source', 'imu') == 'sam' else None))
+                            pose_runtime=(selected_runtime(self.host) if getattr(self.host, 'motion_source', 'imu') in ('sam', 'sam_hand_imu') else None))
         if self.host.calibration_dialog is not None and self.host.calibration_dialog.isVisible():
             reasons.append("请先关闭穿戴标定窗口")
         if self.host.settings_dialog is not None and self.host.settings_dialog.isVisible():
@@ -392,15 +445,17 @@ class X1PreviewDialog(QtWidgets.QDialog):
             self.readiness_label.setText("臂段及已启用手掌的标定快照已锁定；归零或改绑会自动停止预览。")
             return
         reasons = self._preconditions()
-        if getattr(self.host, 'motion_source', 'imu') == 'sam':
-            self.readiness_label.setText('纯 SAM → STL → X1 RViz：'+ ('准备就绪' if not reasons else '；'.join(reasons)))
+        summary,details=readiness_text(reasons)
+        self.readiness_details.setText(details or '姿态与参考均已就绪。')
+        if getattr(self.host, 'motion_source', 'imu') in ('sam', 'sam_hand_imu'):
+            self.readiness_label.setText('SAM → X1：'+ ('准备就绪' if not reasons else summary))
             self.start_button.setEnabled(not reasons and URDF.is_file())
             return
         self.readiness_label.setText(
-            ("准备就绪：快速验证，未标定臂段使用手动映射；不代表映射精度已验证"
+            ("准备就绪：手动映射"
              if self.manual_arms.isChecked() else
-             "准备就绪：四个臂段已标定，所选手背设备在线且有中立位") if not reasons
-            else "尚不能开始：\n" + "\n".join("• " + reason for reason in reasons))
+             "准备就绪") if not reasons
+            else "未就绪：" + summary + '\n展开“状态详情与诊断记录”查看原因。')
         self.start_button.setEnabled(not reasons and URDF.is_file())
 
     def start(self) -> None:
@@ -420,7 +475,7 @@ class X1PreviewDialog(QtWidgets.QDialog):
                 task_mode="pose" if self.precise_pose.isChecked() else "mimic",
                 scale_mode=self.scale_combo.currentData(),
                 allow_manual_arms=self.manual_arms.isChecked(),
-                            pose_runtime=(self.host.sam_pose_runtime if getattr(self.host, 'motion_source', 'imu') == 'sam' else None))
+                            pose_runtime=(selected_runtime(self.host) if getattr(self.host, 'motion_source', 'imu') in ('sam', 'sam_hand_imu') else None))
             self.sender = PreviewSender()
             self._start_ros_receiver()
             self._begin_collision_policy()
@@ -708,7 +763,7 @@ class X1PreviewDialog(QtWidgets.QDialog):
                 # Continue the candidate trajectory during normal tracking.
                 # Re-anchoring EVERY tick to delayed feedback creates alternating
                 # trajectories. The ROS bridge independently limits/checks output.
-            visual = getattr(self.host, 'motion_source', 'imu') == 'sam'
+            visual = getattr(self.host, 'motion_source', 'imu') in ('sam', 'sam_hand_imu')
             q, status = self.retargeter.step(now=tick_ns / 1e9, commit=not visual)
             solve_finished_ns = time.monotonic_ns()
             input_stage = 'after_ik'
@@ -740,7 +795,7 @@ class X1PreviewDialog(QtWidgets.QDialog):
                     ros_subscribers=self.sender.subscribers,
                     safety=safety if self.collision_protection.isChecked() else self._safety)
         except StaleImuInput as exc:
-            if getattr(self.host, 'motion_source', 'imu') != 'sam':
+            if getattr(self.host, 'motion_source', 'imu') not in ('sam', 'sam_hand_imu'):
                 self.stop(f'X1 预览已停止：{exc}');return
             runtime = self.retargeter.pose_runtime
             waiting = 0 <= exc.age < VISION_TIMEOUT_S

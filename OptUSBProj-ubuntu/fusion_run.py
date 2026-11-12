@@ -21,7 +21,7 @@ def main() -> int:
     parser.add_argument("--camera-source", choices=("webcam", "orbbec"), default="webcam")
     parser.add_argument("--orbbec-python", type=Path,
                         default=Path.home() / "miniconda3/envs/orbbec336l/bin/python")
-    parser.add_argument("--rgbd-fps", type=int, default=10, help="RGB-D 输出/录制帧率上限 1～30")
+    parser.add_argument("--rgbd-fps", type=int, default=30, help="RGB-D 输出/录制帧率上限 1～30")
     parser.add_argument("--rgbd-warmup", type=float, default=2, help="启动预热秒数")
     parser.add_argument("--rgbd-pose", action="store_true", help="开启 RGB-D 上半身三维诊断，不纠偏 IMU")
     parser.add_argument('--pose-backend',choices=('rtmw','yolo26'),default='rtmw',help='Gemini RGB-D二维关键点后端')

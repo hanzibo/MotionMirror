@@ -38,7 +38,7 @@ class FusionWindow(BodyWindow):
                  assignments: dict[str, str], axis_mappings: dict,
                  *, camera_index: int = 0, backend: str = "rtmw3d",
                  camera_source: str = "webcam", orbbec_python: Path = DEFAULT_PYTHON,
-                 rgbd_fps: float = 10., rgbd_warmup: float = 2.,
+                 rgbd_fps: float = 30., rgbd_warmup: float = 2.,
                  rgbd_pose: bool = False, pose_backend: str = 'rtmw',
                  yolo_model: Path = DEFAULT_YOLO, pose_imgsz: int = 640,
                  algorithm_modes: dict[str, str] | None = None,
@@ -579,10 +579,16 @@ class FusionWindow(BodyWindow):
         self.live_compare_labels[1].setText('右 · 陀螺＋加计＋RGB-D（非GT）\n'+'；'.join(fused))
 
     def _render_pose(self) -> None:
-        if getattr(self, 'motion_source', 'imu') == 'sam':
-            runtime = self.sam_pose_runtime
-            if runtime.matrices is not None:
-                for actor, axis, matrix in zip(self.actors, self.axis_actors, runtime.matrices):
+        if getattr(self, 'motion_source', 'imu') in ('sam', 'sam_hand_imu'):
+            from .sam_hand_imu import selected_runtime
+            runtime = selected_runtime(self)
+            try:
+                matrices = runtime.matrices
+            except ValueError as exc:
+                self.motion_source_status.setText(str(exc))
+                return
+            if matrices is not None:
+                for actor, axis, matrix in zip(self.actors, self.axis_actors, matrices):
                     actor.user_matrix=matrix; axis.user_matrix=matrix
                 self.plotter.render()
             self._render_dirty=False; self._last_render=time.monotonic()
@@ -934,8 +940,10 @@ class FusionWindow(BodyWindow):
         preview=getattr(self,'sam_stl_window',None)
         if estimate.diagnostics.get('vision_epoch') == self.vision_epoch:
             self.sam_pose_runtime.update(estimate)
+            scene=getattr(self,'scene_robot_dialog',None)
+            if scene is not None:scene.on_visual_pose()
         if preview is not None and preview.isVisible():preview.consume(estimate)
-        if self.motion_source == 'sam': self._render_dirty=True
+        if self.motion_source in ('sam', 'sam_hand_imu'): self._render_dirty=True
         self._last_pose_observation_ns = estimate.captured_mono_ns
         trace = getattr(self, '_calibration_trace', None)
         if trace is not None:

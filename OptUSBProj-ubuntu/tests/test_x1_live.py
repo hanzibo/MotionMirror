@@ -675,8 +675,7 @@ class X1LiveTests(unittest.TestCase):
             if both:
                 dialog.precise_pose.setChecked(True)
                 dialog.backend_combo.setCurrentIndex(1)
-            self.assertEqual(dialog.scale_combo.currentData(), "uniform")
-            dialog.scale_combo.setCurrentIndex(1)
+            self.assertEqual(dialog.scale_combo.currentData(), "segments")
             self.assertTrue(dialog.start_button.isEnabled())
             dialog.start()
             self.assertFalse(dialog.follow_left_hand.isEnabled())

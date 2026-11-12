@@ -64,10 +64,12 @@ def add_visual_controls(window, layout):
     from PySide6 import QtWidgets
     from .sam_pose_runtime import SamPoseRuntime
     window.sam_pose_runtime = SamPoseRuntime()
+    from .sam_hand_imu import SamHandImuRuntime
+    window.sam_hand_imu_runtime = SamHandImuRuntime(window.sam_pose_runtime, window.engine)
     window.motion_source = "imu"
     def check_context():
         if window.replay_mode: return '回放不能驱动机器人'
-        if window.motion_source != 'sam': return '姿态来源已切换'
+        if window.motion_source not in ('sam', 'sam_hand_imu'): return '姿态来源已切换'
         if not window.rgbd_pose_enabled.isChecked(): return '视觉观测已暂停'
         if window.sam_pose_runtime.epoch != window.vision_epoch: return '视觉会话变化，请重新采集参考'
         return None
@@ -95,6 +97,7 @@ def add_visual_controls(window, layout):
         except (OSError,ValueError) as exc:QtWidgets.QMessageBox.warning(window,'纠偏参数',str(exc))
     apply.clicked.connect(change)
     button=QtWidgets.QPushButton('纯 SAM 全身 → STL 预览／视觉参考配置')
+    window.sam_preview_button = button
     layout.addWidget(button);window.sam_stl_window=None
     def show():
         if window.sam_stl_window is None:window.sam_stl_window=Preview(window)
@@ -122,7 +125,10 @@ class Preview(QtWidgets.QDialog):
         filter_row=QtWidgets.QHBoxLayout();layout.addLayout(filter_row)
         self.filter_enabled=QtWidgets.QCheckBox('旋转 One Euro 防抖');self.filter_enabled.setChecked(True);filter_row.addWidget(self.filter_enabled)
         self.filter_controls=[]
-        for label,value,low,high in [('最低截止 Hz',1.,.01,20.),('速度响应 β',.5,0.,20.),('速度截止 Hz',1.,.01,20.)]:
+        from .rotation_one_euro import DEFAULT_ROTATION_FILTER
+        for (label,low,high),value in zip(
+                [('最低截止 Hz',.01,20.),('速度响应 β',0.,20.),('速度截止 Hz',.01,20.)],
+                DEFAULT_ROTATION_FILTER):
             filter_row.addWidget(QtWidgets.QLabel(label))
             spin=QtWidgets.QDoubleSpinBox();spin.setRange(low,high);spin.setDecimals(2);spin.setSingleStep(.1);spin.setValue(value)
             filter_row.addWidget(spin);self.filter_controls.append(spin)
@@ -183,7 +189,8 @@ class Preview(QtWidgets.QDialog):
         for actor in self.axis_actors:actor.SetVisibility(visible)
         self.plotter.render()
     def filter_defaults(self):
-        for spin,value in zip(self.filter_controls,(1.,.5,1.)):
+        from .rotation_one_euro import DEFAULT_ROTATION_FILTER
+        for spin,value in zip(self.filter_controls,DEFAULT_ROTATION_FILTER):
             spin.blockSignals(True);spin.setValue(value);spin.blockSignals(False)
         self.filter_enabled.setChecked(True);self.reset_filter()
     def reset_filter(self, *args):
