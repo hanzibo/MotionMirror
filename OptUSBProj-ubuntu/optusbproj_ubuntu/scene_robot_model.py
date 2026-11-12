@@ -2,7 +2,7 @@
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
-from .core.rigid import exp_se3, adjoint
+from .core.rigid import exp_se3, adjoint, skew
 from .core.retarget import retarget_scales
 
 
@@ -106,7 +106,20 @@ class SceneArm:
         hi=np.minimum(self.upper,previous+step)
         if np.any(lo >= hi):
             raise ValueError('当前角度超出预览限位，请调整后重新连接')
-        def residual(q,include_palm=True):
+        cache = {}
+        chain_q, chain_prefixes = None, None
+        def chain(q):
+            nonlocal chain_q, chain_prefixes
+            changed = np.flatnonzero(q != chain_q) if chain_q is not None else np.array([0])
+            start = int(changed[0]) if len(changed) else 6
+            prefixes = [np.eye(4)] if start == 0 else chain_prefixes[:start+1]
+            for i in range(start,6):
+                prefixes.append(prefixes[-1] @ exp_se3(self.screws[:,i]*(q[i]-self.reference[i])))
+            chain_q, chain_prefixes = q.copy(), prefixes
+            return prefixes
+        def evaluate(q,include_palm=True):
+            evaluation_key = (include_palm, q.tobytes())
+            if cache.get('key') == evaluation_key: return cache['value']
             compiled = getattr(self, '_compiled_geometry', None)
             if compiled is not None:
                 # Optional board backend: only geometry/linear residuals are
@@ -114,7 +127,9 @@ class SceneArm:
                 base, prefixes = compiled(q, previous, directions, positions)
                 r = [base]
             else:
-                prefixes = self.prefixes(q)
+                # During the wrist stage joints 1–4 are fixed. Reuse their
+                # exact transforms, without approximating any moving joint.
+                prefixes = chain(q)
                 s,e,w=tuple((prefixes[i]@self.homes[i])[:3,3] for i in (1,3,5))
                 if positions is None:
                     r=[5*(e-s-self.lengths[0]*directions[0]),
@@ -122,23 +137,58 @@ class SceneArm:
                 else:
                     r=[5*(w-positions[1]),2.5*(e-positions[0])]
                 r.extend([.06*(q-previous), .008*(q-self.neutral)])
+            # Spatial screw Jacobians from the SAME chain as the residual.
+            prefix_array = np.asarray(prefixes[:6])
+            angular = np.einsum('nij,nj->ni',prefix_array[:,:3,:3],self.screws[:3].T).T
+            linear = (np.einsum('nij,nj->ni',prefix_array[:,:3,:3],self.screws[3:].T) +
+                      np.cross(prefix_array[:,:3,3], angular.T)).T
+            def point_j(index):
+                p = (prefixes[index] @ self.homes[index])[:3,3]
+                J = np.cross(angular.T, p).T + linear
+                J[:,index:] = 0.
+                return J
+            js, je, jw = (point_j(i) for i in (1,3,5))
+            jac = ([5*(je-js), 5*(jw-je)] if positions is None else [5*jw, 2.5*je])
+            jac.extend([.06*np.eye(6), .008*np.eye(6)])
+            def rotation_j(target, actual, count):
+                phi = Rotation.from_matrix(target.T @ actual).as_rotvec()
+                theta = np.linalg.norm(phi); K = skew(phi)
+                # Inverse left SO(3) Jacobian: stable at zero and near pi.
+                coefficient = (1/12 + theta*theta/720 if theta < 1e-4 else
+                               (1-.5*theta/np.tan(.5*theta))/(theta*theta))
+                J = (np.eye(3)-.5*K+coefficient*(K@K)) @ target.T @ angular
+                J[:,count:] = 0.
+                return phi, J
             # Reuse one PoE chain instead of recalculating it for each point/frame.
             if segment_weight>0:
                 for key,target in (segment_rotations or {}).items():
-                    r.append(segment_weight*Rotation.from_matrix(
-                        target.T@(prefixes[{'upper_arm':3,'forearm':4}[key]]@
-                                  self.homes[{'upper_arm':3,'forearm':4}[key]])[:3,:3]).as_rotvec())
+                    index = {'upper_arm':3,'forearm':4}[key]
+                    phi, J = rotation_j(target, (prefixes[index]@self.homes[index])[:3,:3], index)
+                    r.append(segment_weight*phi)
+                    jac.append(segment_weight*J)
             if rotation is not None and include_palm:
-                r.append(.3*Rotation.from_matrix(rotation.T@(prefixes[6]@self.tool)[:3,:3]).as_rotvec())
+                phi, J = rotation_j(rotation, (prefixes[6]@self.tool)[:3,:3], 6)
+                r.append(.3*phi)
+                jac.append(.3*J)
             elif rotation is None:
                 r.append(.04*(q[4:]-self.neutral[4:]))
-            return np.concatenate(r)
+                jac.append(.04*np.eye(6)[4:])
+            value = (np.concatenate(r), np.vstack(jac))
+            cache.update(key=evaluation_key, value=value)
+            return value
+        def residual(q, include_palm=True):
+            return evaluate(q, include_palm)[0]
         initial=np.clip(previous,lo,hi)
         def optimize(seed,indices,include_palm):
             def local(values):
                 candidate=seed.copy();candidate[indices]=values
                 return residual(candidate,include_palm)
-            result=least_squares(local,seed[indices],bounds=(lo[indices],hi[indices]),max_nfev=25,
+            def jacobian(values):
+                candidate=seed.copy();candidate[indices]=values
+                return evaluate(candidate,include_palm)[1][:,indices]
+            # Private numerical fallback retained for paired regression/benchmark.
+            jac = jacobian if getattr(self, '_analytic_jacobian', True) else '2-point'
+            result=least_squares(local,seed[indices],jac=jac,bounds=(lo[indices],hi[indices]),max_nfev=25,
                                  ftol=1e-5,xtol=1e-5,gtol=1e-5)
             if not np.isfinite(result.x).all() or np.linalg.norm(local(result.x))>np.linalg.norm(local(seed[indices]))+1e-8:
                 raise ValueError('IK 无有限改进解')
