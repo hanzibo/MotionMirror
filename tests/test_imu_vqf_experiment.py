@@ -17,11 +17,80 @@ from experiments.imu_vqf.compare import (
     run_estimators,
     resample, tilt_and_heading_deg,
 )
-from experiments.imu_vqf.long_run import clock_text, phase_at, progress_text, select_device
+from experiments.imu_vqf.long_run import (
+    Recorder, clock_text, phase_at, progress_text, read_device_settings, select_device,
+)
+from wt901.registers import REG_BANDWIDTH, REG_RATE
 from wt901_viz.so3_filter import rotation_step
 
 
 class LongRunTests(unittest.TestCase):
+    def test_settings_snapshot_and_persistence(self):
+        class Source:
+            def __init__(self):
+                self.requests = []
+                self.replies = []
+
+            def poll_timed(self):
+                return []
+
+            def take_replies(self):
+                replies, self.replies = self.replies, []
+                return replies
+
+            def read_registers(self, device, address):
+                self.requests.append(address)
+                values = (3, 3, 3, 0) if address == REG_BANDWIDTH else (10, 0, 0, 0)
+                self.replies = [("other-device", (0, 0, 0, 0)), (device, values)]
+
+        source = Source()
+        settings = read_device_settings(source, "test")
+        self.assertEqual(source.requests, [REG_BANDWIDTH, REG_RATE])
+        self.assertEqual(settings["status"], "complete")
+        self.assertEqual(settings["bandwidth_hz"], 42)
+        self.assertEqual(settings["output_rate_hz"], 100)
+        self.assertEqual(settings["gyro_range_dps"], 2000)
+        self.assertEqual(settings["acc_range_g"], 16)
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = Recorder(Path(directory), "test", 0, 5, 60,
+                                ("192.168.3.6", 1399),
+                                SimpleNamespace(battery_v=4, battery_percent=90), settings)
+            recorder.close("completed")
+            manifest = json.loads((recorder.path / "manifest.json").read_text())
+            self.assertEqual(manifest["device_settings_at_start"], settings)
+
+    def test_settings_timeout_and_partial_failure(self):
+        class Source:
+            def __init__(self, fail_first):
+                self.requests = []
+                self.replies = []
+                self.fail_first = fail_first
+
+            def poll_timed(self):
+                return []
+
+            def take_replies(self):
+                replies, self.replies = self.replies, []
+                return replies
+
+            def read_registers(self, device, address):
+                self.requests.append(address)
+                if not self.fail_first and address == REG_BANDWIDTH:
+                    self.replies = [(device, (99, 3, 2, 0))]
+
+        unknown_source = Source(True)
+        unknown = read_device_settings(unknown_source, "test", timeout=0)
+        self.assertEqual(unknown["status"], "unknown")
+        self.assertEqual(unknown_source.requests, [REG_BANDWIDTH])
+        self.assertIsNone(unknown["bandwidth_hz"])
+        self.assertTrue(unknown["errors"])
+        partial = read_device_settings(Source(False), "test", timeout=0)
+        self.assertEqual(partial["status"], "partial")
+        self.assertIsNone(partial["bandwidth_hz"])
+        self.assertIsNone(partial["output_rate_hz"])
+        self.assertEqual(partial["acc_range_g"], 8)
+        self.assertEqual(partial["raw_registers"]["0x1F"], 99)
+
     def test_phase_boundaries(self):
         self.assertEqual(phase_at(0, 10, 60), "neutral_start")
         self.assertEqual(phase_at(10, 10, 60), "movement")

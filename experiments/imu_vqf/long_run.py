@@ -19,12 +19,65 @@ sys.path.insert(0, str(ROOT))
 
 from wt901.gui_udp import GuiUdpSource
 from wt901.protocol import AttitudePacket
+from wt901.registers import REG_BANDWIDTH, REG_GYRORANGE, REG_ACCRANGE, REG_RATE
 
 
 PACKET_FIELDS = tuple(item.name for item in fields(AttitudePacket))
 CSV_FIELDS = ("sample", "host_recv_mono_ns", "host_write_wall_ns",
               "elapsed_s", "phase", "device_time") + PACKET_FIELDS
 DEFAULT_OUTPUT = ROOT / "OptUSBProj-ubuntu" / "recordings" / "imu_long_run"
+
+
+def read_device_settings(source, device_id: str, timeout: float = 2.0) -> dict:
+    """Snapshot configuration before recording, using only read commands.
+
+    Replies have no address/request tag. Keep one request in flight and stop
+    after a timeout so a late reply cannot be assigned to a different register.
+    """
+    registers = {}
+    errors = []
+    source.poll_timed()
+    source.take_replies()  # Discard replies predating this snapshot.
+    for address in (REG_BANDWIDTH, REG_RATE):
+        try:
+            source.read_registers(device_id, address)
+            deadline = time.monotonic() + timeout
+            while True:
+                source.poll_timed()
+                replies = [values for device, values in source.take_replies()
+                           if device == device_id]
+                if replies:
+                    registers.update({address + offset: value
+                                      for offset, value in enumerate(replies[0])})
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"register 0x{address:02X}: read timeout")
+                time.sleep(0.01)
+        except (OSError, RuntimeError, TimeoutError) as exc:
+            errors.append(str(exc))
+            break
+
+    def choice(address, options):
+        value = registers.get(address)
+        return options[value] if value is not None and 0 <= value < len(options) else None
+
+    period = registers.get(REG_RATE)
+    settings = {
+        "bandwidth_hz": choice(REG_BANDWIDTH, (256, 188, 98, 42, 20, 10, 5)),
+        "output_period_ms": period if period is not None and 5 <= period <= 5000 else None,
+        "output_rate_hz": 1000 / period if period is not None and 5 <= period <= 5000 else None,
+        "gyro_range_dps": choice(REG_GYRORANGE, (250, 500, 1000, 2000)),
+        "acc_range_g": choice(REG_ACCRANGE, (2, 4, 8, 16)),
+    }
+    return {
+        "status": "complete" if all(v is not None for v in settings.values()) else
+                  ("partial" if registers else "unknown"),
+        "read_wall_ns": time.time_ns(),
+        "device_id": device_id,
+        **settings,
+        "raw_registers": {f"0x{address:02X}": value for address, value in registers.items()},
+        "errors": errors,
+    }
 
 
 def phase_at(elapsed: float, neutral_s: float, movement_s: float) -> str | None:
@@ -71,7 +124,7 @@ def progress_text(elapsed: float, neutral_s: float, movement_s: float,
 class Recorder:
     def __init__(self, output: Path, device_id: str, start_ns: int,
                  neutral_s: float, movement_s: float, endpoint: tuple[str, int],
-                 initial_packet: AttitudePacket) -> None:
+                 initial_packet: AttitudePacket, device_settings: dict | None = None) -> None:
         self.path = output / (datetime.now().strftime("%Y%m%d-%H%M%S")
                               + "-" + uuid4().hex[:6])
         self.path.mkdir(parents=True, exist_ok=False)
@@ -81,6 +134,7 @@ class Recorder:
         self.neutral_s = neutral_s
         self.movement_s = movement_s
         self.endpoint = endpoint
+        self.device_settings = device_settings or {"status": "unknown"}
         self.initial_battery_v = initial_packet.battery_v
         self.initial_battery_percent = initial_packet.battery_percent
         self.counts = {"neutral_start": 0, "movement": 0, "neutral_end": 0}
@@ -97,6 +151,7 @@ class Recorder:
             "format": "wt901-imu-long-run-v1",
             "device_id": self.device_id,
             "endpoint_at_start": [self.endpoint[0], self.endpoint[1]],
+            "device_settings_at_start": self.device_settings,
             "start_mono_ns": self.start_ns,
             "start_wall_ns": self.start_wall_ns,
             "neutral_seconds_each": self.neutral_s,
@@ -108,7 +163,8 @@ class Recorder:
             "last_elapsed_s": None if self.last_received_ns is None else
                 (self.last_received_ns - self.start_ns) / 1e9,
             "status": status,
-            "notes": ["Read-only; no register commands or device reset were sent.",
+            "notes": ["Read-only register queries before recording; no settings writes or device reset.",
+                      "Configuration is a startup snapshot; null means unknown, not a default.",
                       "Host receive timestamps include Wi-Fi/OS jitter.",
                       "Battery percentage is an approximate voltage-table mapping."],
         }
@@ -202,6 +258,11 @@ def main() -> int:
               f" {selected.battery_percent}%（电压并不保证续航）", flush=True)
         if selected.battery_v < 3.87:
             print("警告：电量估计低于约 75%，半小时测试可能中断；可先充电。", flush=True)
+        print("正在回读设备带宽、回传频率及量程（不修改设置）…", flush=True)
+        device_settings = read_device_settings(source, chosen)
+        print("设备配置：" + json.dumps(device_settings, ensure_ascii=False), flush=True)
+        if device_settings["status"] != "complete":
+            print("部分配置未知，仍将继续录制；请勿将未知值当作默认参数。", flush=True)
         print(f"{args.prepare_sec:g} 秒准备；随后中立 {args.neutral_sec:g} 秒，"
               f"运动 {args.minutes:g} 分钟，最后中立 {args.neutral_sec:g} 秒。", flush=True)
         ready_at = time.monotonic() + args.prepare_sec
@@ -213,7 +274,8 @@ def main() -> int:
             raise RuntimeError("准备期间选中的设备离线，未开始录制")
         start_ns = time.monotonic_ns()
         recorder = Recorder(output, chosen, start_ns, args.neutral_sec,
-                            args.minutes * 60, (endpoint[0], endpoint[1]), selected)
+                            args.minutes * 60, (endpoint[0], endpoint[1]), selected,
+                            device_settings)
         print(f"\a开始录制：起始中立位。输出：{recorder.path}", flush=True)
         movement_s = args.minutes * 60
         transitions = [(args.neutral_sec, "开始运动")]
