@@ -105,9 +105,9 @@ def build_workspace(window, camera_layout, camera_sections):
     show_source_options(window.sam_source.isChecked())
     source = QtWidgets.QComboBox()
     source.addItem('IMU 链路（逐部位算法／可选视觉纠偏）', 'imu')
-    source.addItem('纯 SAM → STL → CoppeliaSim / X1 RViz（仅仿真）', 'sam')
-    source.addItem('SAM 骨段 + 双手背 IMU → STL / 仿真', 'sam_hand_imu')
-    source.setToolTip('纯 SAM 先在预览窗口倒计时采集下垂参考；主人体与机器人仿真共用该姿态。')
+    source.addItem('纯 SAM → STL → 仿真／同源真机', 'sam')
+    source.addItem('SAM 骨段 + 双手背 IMU → STL → 仿真／同源真机', 'sam_hand_imu')
+    source.setToolTip('纯 SAM 先在预览窗口倒计时采集下垂参考；主人体、仿真与同源真机 IK 共用该姿态；X1 仅预览。')
     window.motion_source_combo = source
     destinations['动捕预览'].insertWidget(0, source)
     source_status = QtWidgets.QLabel()

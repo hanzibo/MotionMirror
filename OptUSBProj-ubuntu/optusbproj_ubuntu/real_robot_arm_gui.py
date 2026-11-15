@@ -1,4 +1,5 @@
 """Six-axis option added to the existing single-elbow physical dialog."""
+from .real_robot_control import MAX_COMMAND_SPEED, MAX_COMMAND_ACCELERATION
 from collections import deque
 from copy import deepcopy
 import time
@@ -10,6 +11,7 @@ from .real_robot_arm import ArmLimits, ArmControl, RelativeArmIK, load_profile
 from .real_robot_arm_worker import ArmIKWorker
 from .real_robot_protocol import ARM_LIMITS, decode
 from .scene_robot_state import pose_sample, StaleImuInput
+from .real_robot_source import read_visual_sample, input_deadline, source_timing
 from .real_robot_start_diagnostics import snapshot as start_snapshot, delta_text
 from .real_robot_timing import observe as observe_input_timing
 from .real_robot_shared import SharedArmIK, SharedArmControl
@@ -37,6 +39,9 @@ def pose_distance(a, b):
 class RealRobotModesDialog(RealRobotDialog):
     def __init__(self, viewer, *, include_fingers=True):
         # Base construction calls overridden _controls: initialize guards first.
+        self.process_start = None
+        self.dry_run = None
+        self.task_widgets = {}
         self.mode_select = None
         self.end_session = None
         self.checkpoints = None
@@ -56,7 +61,7 @@ class RealRobotModesDialog(RealRobotDialog):
         self.mirror_worker = None
         self.mirror_ready = False
         super().__init__(viewer)
-        self.setWindowTitle('真机受限 IMU 控制 · 单肘 / 左臂六轴 · 无位置反馈')
+        self.setWindowTitle('真机受限动捕控制 · 单肘 / 单臂 / 双臂 · 无位置反馈')
         layout = self.layout()
         self.mode_select = QtWidgets.QComboBox()
         self.mode_select.addItems(['单肘 L4（原方案）', '左臂六轴相对 IK（原方案）',
@@ -80,8 +85,8 @@ class RealRobotModesDialog(RealRobotDialog):
             lo, hi = ARM_LIMITS[6+i]
             lower = self._spin(lo, hi, defaults.lower[i], '')
             upper = self._spin(lo, hi, defaults.upper[i], '')
-            speed = self._spin(.1, 250, defaults.speed[i], '')
-            accel = self._spin(.1, 250, defaults.acceleration[i], '')
+            speed = self._spin(.1, MAX_COMMAND_SPEED, defaults.speed[i], '')
+            accel = self._spin(.1, MAX_COMMAND_ACCELERATION, defaults.acceleration[i], '')
             sign = QtWidgets.QComboBox()
             sign.addItems(['+1（待逐轴验证）', '−1（反向）'])
             sign.currentIndexChanged.connect(self._invalidate_capture)
@@ -96,14 +101,14 @@ class RealRobotModesDialog(RealRobotDialog):
         _, _, provenance = load_profile()
         grid.addWidget(QtWidgets.QLabel('运动学：已验证的场景导出几何；无需启动 CoppeliaSim。'), 8, 0, 1, 6)
         self.arm_panel.setToolTip(provenance)
-        self.ik_label = QtWidgets.QLabel('等待左上臂、左前臂、左手背三个不同设备；先自然下垂归零。')
+        self.ik_label = QtWidgets.QLabel('等待当前姿态源；IMU 模式需臂段设备，SAM 模式需视觉参考。')
         self.ik_label.setWordWrap(True)
         grid.addWidget(self.ik_label, 9, 0, 1, 6)
         self.shared_options = QtWidgets.QWidget()
         options = QtWidgets.QVBoxLayout(self.shared_options)
-        self.shared_palm = QtWidgets.QCheckBox('同源目标使用手掌朝向（需要左手背 IMU）')
+        self.shared_palm = QtWidgets.QCheckBox('同源目标使用左手掌朝向（来自当前姿态源）')
         self.shared_palm.setChecked(True)
-        self.shared_offset = QtWidgets.QCheckBox('手掌目标固定转向（局部坐标，默认关闭）')
+        self.shared_offset = QtWidgets.QCheckBox('左手掌固定转向（机器人局部坐标）')
         self.shared_offset_axis = QtWidgets.QComboBox()
         self.shared_offset_axis.addItems(['x', 'y', 'z'])
         self.shared_offset_axis.setCurrentText('z')
@@ -121,6 +126,8 @@ class RealRobotModesDialog(RealRobotDialog):
         self.follow_button.clicked.connect(self._confirm_follow)
         for widget in (self.shared_palm, self.shared_offset):
             widget.toggled.connect(self._invalidate_capture)
+        from .real_robot_source import build_task_options
+        build_task_options(self, options)
         options.addWidget(self.shared_palm)
         options.addLayout(offset_row)
         for widget in (self.mirror_check, self.follow_button):
@@ -135,7 +142,7 @@ class RealRobotModesDialog(RealRobotDialog):
         self.end_session = EndSession(self)
         layout.insertWidget(8,self.end_session.panel)
         self.end_session.panel.hide()
-        self.setWindowTitle('真机受限 IMU 控制 · 单肘 / 单臂 / 双臂 · 无位置反馈')
+        self.setWindowTitle('真机受限动捕控制 · 单肘 / 单臂 / 双臂 · 无位置反馈')
         self.start_notice = QtWidgets.QLabel('六轴待启动：请采集参考并确认安全许可。')
         self.start_notice.setWordWrap(True)
         self.start_notice.setTextFormat(QtCore.Qt.PlainText)
@@ -156,6 +163,11 @@ class RealRobotModesDialog(RealRobotDialog):
         # Reuse an already configured preview, including its disabled state.
         self._copy_scene_offset(report=False)
         self._copy_right_offset(report=False)
+        self._copy_task_config()
+        if getattr(viewer, 'motion_source', 'imu') in ('sam', 'sam_hand_imu') and getattr(viewer, 'scene_robot_dialog', None) is None:
+            # Same defaults as SceneRobotDialog; legacy IMU-only defaults stay intact.
+            self.shared_offset.setChecked(True)
+            self.right_options[1].setChecked(True)
         self.auto_start = AutoStartSession(self)
         self.content_layout.insertWidget(2, self.auto_start.panel)
         self.checkpoints = CheckpointSession(self)
@@ -165,6 +177,14 @@ class RealRobotModesDialog(RealRobotDialog):
             self.content_layout.insertWidget(4, self.hand_session.panel)
         self.content_layout.removeWidget(self.runtime_recording.panel)
         self.content_layout.insertWidget(2, self.runtime_recording.panel)
+        from .real_robot_dry_run import DryRunSession
+        self.dry_run = DryRunSession(self)
+        self.content_layout.insertWidget(3, self.dry_run.panel)
+        from .real_robot_process_start import ProcessStartSession
+        self.process_start = ProcessStartSession(self)
+        from .real_robot_workspace import build as build_workspace
+        build_workspace(self)
+        self.control_sections['manual'][0].setChecked(not self._shared_mode())
         self._controls()
 
     def _arm_mode(self):
@@ -201,12 +221,15 @@ class RealRobotModesDialog(RealRobotDialog):
         return self._limits().sides if self._bilateral_mode() else ('left',)
 
     def _read_arm_sample(self):
-        if getattr(self.viewer, "motion_source", "imu") in ("sam", "sam_hand_imu"):
-            raise ValueError("纯 SAM 真机接管尚未开放；请先完成仿真验证")
         sides = self._selected_sides()
         if not sides:
             raise ValueError('至少勾选一个关节输出')
-        sample, signature = pose_sample(self.viewer.engine, sides, sides, self.manual.isChecked())
+        if getattr(self.viewer, 'motion_source', 'imu') in ('sam', 'sam_hand_imu'):
+            if not self._shared_mode():
+                raise ValueError('视觉／混合姿态请使用左臂或双臂仿真同源 IK 模式')
+            sample, signature = read_visual_sample(self.viewer, sides, self._task_config())
+        else:
+            sample, signature = pose_sample(self.viewer.engine, sides, sides, self.manual.isChecked())
         payload = sample['sides'] if self._bilateral_mode() else sample['sides']['left']
         return sample, signature, payload
 
@@ -287,6 +310,31 @@ class RealRobotModesDialog(RealRobotDialog):
     def _transition_tolerance(self):
         return self.auto_start.widgets['tolerance'].value() if self.auto_start is not None and self._shared_mode() else 2.
 
+    def _capture_tolerance(self):
+        return 5. if getattr(self.viewer, 'motion_source', 'imu') in ('sam', 'sam_hand_imu') else 2.
+
+    def _capture_stability(self, now=None):
+        now = time.monotonic() if now is None else now
+        history = list(self.arm_history)
+        # Visual estimates have frame-to-frame jitter. Judge the required recent
+        # half second, including its preceding sample, not the whole .7 s buffer.
+        if self._capture_tolerance() == 5. and history:
+            cutoff = history[-1][0] - .5
+            index = next((i for i, (at, _) in enumerate(history) if at >= cutoff), len(history)-1)
+            history = history[max(0, index-1):]
+        span = history[-1][0]-history[0][0] if history else 0.
+        age = now-history[-1][0] if history else None
+        gap = max((b[0]-a[0] for a,b in zip(history, history[1:])), default=0.)
+        continuous = len(history)>=5 and span>=.5 and age is not None and 0<=age<=.25 and 0<gap<=.25
+        delta = max((pose_distance(history[0][1], side) for _,side in history), default=0.)
+        limit = self._capture_tolerance()
+        accepted = continuous and np.isfinite(delta) and delta<=limit
+        reason = ('' if accepted else '没有连续稳定的 0.5 秒输入' if not continuous else
+                  f'朝向波动 {delta:.2f}° 超过 {limit:g}°；请保持上臂、前臂、手掌稳定 ≥0.5 秒')
+        return dict(accepted=bool(accepted), reason=reason, samples=len(history), span_s=span,
+                    newest_age_s=age, max_gap_s=gap, max_delta_deg=float(delta), tolerance_deg=limit,
+                    source_kind=getattr(self.viewer, 'motion_source', 'imu'))
+
     def _pose_guard(self, reference, current, context):
         deltas = reference_deltas((current,), (reference,))
         key = max(deltas, key=deltas.get)
@@ -297,6 +345,9 @@ class RealRobotModesDialog(RealRobotDialog):
             raise ValueError(f'{context}：{label}变化 {deltas[key]:.2f}° > 容差 {limit:g}°；请重新接管')
 
     def _confirm_follow(self, *, automatic=False):
+        if self.dry_run is not None and self.dry_run.running:
+            self.status.setText('请先停止只计算记录，再接管真机')
+            return
         if not automatic and self.auto_start is not None and self.auto_start.pending:
             return
         if automatic and not (self.auto_start.authorized and self.auto_start.phase == 'confirming'):
@@ -338,17 +389,16 @@ class RealRobotModesDialog(RealRobotDialog):
         if self.mirror_check.isChecked():
             self.mirror_check.setChecked(False)
         self.shared_options.setVisible(self._shared_mode())
+        self.follow_button.setVisible(self._shared_mode())
         self.arm_panel.setVisible(arm)
         self.right_panel.setVisible(self._bilateral_mode())
         self.start_notice.setVisible(arm)
         for widget in (self.speed, self.acceleration, self.gain, self.sign):
             widget.setVisible(not arm)
-            for i in range(self.content_layout.count()):
-                form = self.content_layout.itemAt(i).layout()
-                if isinstance(form, QtWidgets.QFormLayout):
-                    label = form.labelForField(widget)
-                    if label is not None:
-                        label.setVisible(not arm)
+            for form in self.findChildren(QtWidgets.QFormLayout):
+                label = form.labelForField(widget)
+                if label is not None:
+                    label.setVisible(not arm)
         self.safety.setText('我已确认安全空间和独立断电手段，允许本次勾选轴输出' if arm else
                             '我已确认安全空间和物理断电手段，允许本次仅 L4 控制')
         self.safety.setChecked(False)
@@ -359,12 +409,16 @@ class RealRobotModesDialog(RealRobotDialog):
         self.start_button.setText('明确启动：勾选的左臂关节' if arm else '明确启动：仅左肘 L4')
         if self._bilateral_mode():
             self.start_button.setText('明确启动：勾选的左 / 右臂关节')
-        self.range_label.setText('六轴独立限速 / 限加速度；250 只是设置上限，不是已验证的安全值。' if arm else
+        if hasattr(self, 'control_sections'):
+            self.control_sections['manual'][0].setChecked(not self._shared_mode())
+        self.range_label.setText('六轴独立限速 / 限加速度；速度 / 加速度为指令限制，不代表硬件能力。' if arm else
                                 f'L4 指令范围 {self.range_text}；首帧保持起点。\n'
-                                '250 仅为可设置上限，不是已验证的真机安全值；请逐步调高。')
+                                '软件设置范围不代表硬件能力。')
         self._controls()
 
     def _invalidate_capture(self, *_):
+        from .real_robot_process_start import InitialProcessIK
+        if isinstance(self.ik_worker, InitialProcessIK): self.ik_worker.shutdown()
         if self.auto_start is not None:
             self.auto_start.cancel('配置、设备或安全许可变化', stop=True)
         if self.arm_capture is not None:
@@ -384,7 +438,11 @@ class RealRobotModesDialog(RealRobotDialog):
         super()._controls()
         if self.mode_select is None:
             return
-        for widget in (self.shared_palm, self.shared_offset, self.shared_offset_axis,
+        if self._arm_mode():
+            self.capture_button.setToolTip(f'连续稳定 ≥0.5 秒，朝向波动 ≤{self._capture_tolerance():g}°；'
+                                           '过渡容差独立设置，输入到期时间不变。')
+        self.stop_button.setEnabled(self.busy or self.ik_worker is not None)
+        for widget in (*self.task_widgets.values(), self.shared_palm, self.shared_offset, self.shared_offset_axis,
                        self.shared_offset_angle, self.shared_offset_copy, self.mirror_check):
             widget.setEnabled(not self.busy and self.ik_worker is None)
         self.follow_button.setEnabled(self.busy and self.shared_phase == 'await_confirmation'
@@ -413,6 +471,13 @@ class RealRobotModesDialog(RealRobotDialog):
             self.auto_start.controls()
         if self.hand_session is not None:
             self.hand_session.panel.setVisible(self._shared_mode())
+        if self.dry_run is not None:
+            self.dry_run.panel.setVisible(self._shared_mode())
+            if self.dry_run.running:
+                self.connect_button.setEnabled(False)
+                self.mode_select.setEnabled(False)
+                self.auto_start.start.setEnabled(False)
+                for widget in self.task_widgets.values(): widget.setEnabled(False)
 
     def _arm_event(self, event, **data):
         if self.worker is not None:
@@ -476,7 +541,8 @@ class RealRobotModesDialog(RealRobotDialog):
         self.input_timing = observe_input_timing(self)
         try:
             sample, signature, side = self._read_arm_sample()
-            deadline = sample['at']+.25-max(sample['device_ages_ms'].values())/1000
+            deadline = input_deadline(sample)
+            self.input_timing.update(source_timing(sample))
             if self.signature != signature:
                 self.arm_history.clear()
                 if self.arm_capture is not None:
@@ -491,10 +557,17 @@ class RealRobotModesDialog(RealRobotDialog):
             self.arm_history.append((now, side))
             while self.arm_history and now-self.arm_history[0][0] > .7:
                 self.arm_history.popleft()
-            self.input_label.setText(f'{len(sample["device_ages_ms"])} 设备有效，最大年龄 {max(sample["device_ages_ms"].values()):.0f} ms；手掌只分配给各侧 5/6')
+            visual_age = self.input_timing.get('visual_age_ms')
+            imu_age = max(sample['device_ages_ms'].values(), default=0.)
+            self.input_label.setText(
+                (f"{sample.get('source_kind')} · 图像年龄 {visual_age:.0f} ms · " if visual_age is not None else '') +
+                f'{len(sample["device_ages_ms"])} 台 IMU，最大年龄 {imu_age:.0f} ms；掌向参与各侧 5/6')
             if self.busy and self.arm_capture is not None and signature == self.arm_capture[2] and self.ik_worker is not None:
                 self._submit_arm_sample(side, deadline)
             self._arm_event('arm_input_timing', valid=True, deadline=deadline, **self.input_timing)
+            if self.busy:
+                self._arm_event('arm_input_pose', deadline=deadline,
+                    signature=repr(signature), **self._reference_log(side))
         except Exception as exc:
             self._arm_event('arm_input_timing', valid=False, reason=str(exc), **self.input_timing)
             if self.arm_input_error != str(exc):
@@ -502,7 +575,7 @@ class RealRobotModesDialog(RealRobotDialog):
             self.arm_input_error = str(exc)
             self.arm_sample = None
             self.arm_history.clear()
-            self.input_label.setText(f'三设备输入无效：{exc}')
+            self.input_label.setText(f'姿态输入无效：{exc}')
             if self.busy and not (isinstance(exc, StaleImuInput) and .25 < exc.age):
                 self._pause(str(exc))
         if self.auto_start is not None:
@@ -522,10 +595,13 @@ class RealRobotModesDialog(RealRobotDialog):
             return super()._capture()
         if self.arm_sample is None or self.origin is None or self.busy or not self.safety.isChecked():
             return
-        history = self.arm_history
-        if (len(history) < 5 or history[-1][0]-history[0][0] < .5 or
-                max(pose_distance(history[0][1], side) for _, side in history) > 2.):
-            self.status.setText('请上臂、前臂、手掌一起稳定保持 ≥0.5 秒，朝向波动不超过 2°')
+        stability = self._capture_stability()
+        self._arm_event('arm_reference_stability', **stability)
+        if not stability['accepted']:
+            self.status.setText(stability['reason'])
+            return
+        if time.monotonic() > self.arm_sample[1]:
+            self.status.setText('当前输入已过期，请等待新鲜数据再采集')
             return
         try:
             limits = self._limits()
@@ -554,6 +630,13 @@ class RealRobotModesDialog(RealRobotDialog):
                     human_segments={k:v.tolist() for k,v in payload['rotations'].items()})
 
     def _start(self, *, automatic=False, _prepared=None):
+        if self.dry_run is not None and self.dry_run.running:
+            self.status.setText('请先停止只计算记录，再接管真机')
+            return
+        from .imu_configuration import pending_setting_reason
+        if reason := pending_setting_reason(self.viewer):
+            self.status.setText(reason)
+            return
         if not automatic and self.auto_start is not None and self.auto_start.pending:
             return
         if automatic and not (self.auto_start.authorized and self.auto_start.phase == 'locking'):
@@ -571,7 +654,7 @@ class RealRobotModesDialog(RealRobotDialog):
                   (self.worker is None, 'missing_serial', '串口未连接'),
                   (self.ik_worker is not None, 'ik_worker_present', '上一轮 IK 尚未退出'),
                   (not self.safety.isChecked(), 'safety_not_confirmed', '未勾选本次安全许可'),
-                  (self.arm_sample is None, 'missing_input', '当前三设备输入无效：'+str(self.arm_input_error or '无样本')),
+                  (self.arm_sample is None, 'missing_input', '当前姿态输入无效：'+str(self.arm_input_error or '无样本')),
                   (data['signature_matches'] is False, 'signature_changed', '设备分配、归零或穿戴映射变化'),
                   (data['input_remaining_ms'] is not None and data['input_remaining_ms'] < 0,
                    'input_expired', '输入已过期（年龄 %.1f ms，上限 250 ms）' % (data['input_age_ms'] or 0)),
@@ -591,12 +674,11 @@ class RealRobotModesDialog(RealRobotDialog):
                     raise ValueError('请先断开独立仿真预览，避免两个写入者')
                 if self.mirror_check.isChecked() and not self.mirror_ready:
                     raise ValueError('仿真镜像尚未就绪')
+                if _prepared is None and self._process_backend():
+                    self.process_start.begin(automatic)
+                    return
                 solver = (_prepared[0] if _prepared is not None else
-                          BilateralIK(self.origin, limits,
-                            palms={'left':self.shared_palm.isChecked(), 'right':self.right_options[0].isChecked()},
-                            offsets={'left':self._palm_offset(),'right':self._right_offset()})
-                          if self._bilateral_mode() else
-                          SharedArmIK(self.origin, limits, palm=self.shared_palm.isChecked(), offset=self._palm_offset()))
+                          self._new_shared_solver(self.origin, limits))
                 initial = _prepared[1] if _prepared is not None else solver.solve(self.arm_capture[0])
                 control = SharedArmControl(self.origin, limits, initial['target'])
                 if self._shared_mode():
@@ -635,6 +717,8 @@ class RealRobotModesDialog(RealRobotDialog):
             self.worker.recorder.record('arm_model', provenance=solver.provenance,
                                         mapping='protocol = 90 + sign * degrees(scene_q)', measured=False,
                                         task_mode='simulation_shared' if self._shared_mode() else 'relative',
+                                        source_kind=getattr(self.viewer, 'motion_source', 'imu'),
+                                        task_config=self._task_config() if self._shared_mode() else None,
                                         palm= self.shared_palm.isChecked() if self._shared_mode() else True,
                                         palm_offset=({'left':self._palm_offset(),'right':self._right_offset()}
                                                      if self._bilateral_mode() else self._palm_offset()) if self._shared_mode() else None)
@@ -651,10 +735,42 @@ class RealRobotModesDialog(RealRobotDialog):
             self._start_rejected('initialization_failed', f'启动初始化失败：{exc}', data)
         self._controls()
 
+    def _task_config(self):
+        from .real_robot_source import task_options
+        return task_options(self)
+
+    def _copy_task_config(self):
+        from .real_robot_source import copy_task_options
+        copy_task_options(self)
+
+    def _new_shared_solver(self, baseline, limits):
+        if self._bilateral_mode():
+            return BilateralIK(baseline, limits,
+                palms={'left': self.shared_palm.isChecked(), 'right': self.right_options[0].isChecked()},
+                offsets={'left': self._palm_offset(), 'right': self._right_offset()},
+                task_config=self._task_config())
+        return SharedArmIK(baseline, limits, palm=self.shared_palm.isChecked(),
+                           offset=self._palm_offset(), task_config=self._task_config())
+
+    def _connect(self):
+        if self.dry_run is not None and self.dry_run.running:
+            self.status.setText('请先停止只计算记录，再连接串口')
+            return
+        super()._connect()
+
+    def _process_backend(self):
+        return self._shared_mode() and self.ik_backend_combo.currentData() == 'process'
+
+    def _process_initial_ready(self, prepared):
+        self.process_start.ready(prepared)
+
     def _make_ik_worker(self, solver):
-        return ArmIKWorker(solver, self, recorder=self.worker.recorder)
+        return ArmIKWorker(solver, self, recorder=self.worker.recorder, coalesce=True)
 
     def _ik_result(self, result):
+        sender = self.sender()
+        if getattr(sender, 'coalesce', False) is True: result = sender.take_latest()
+        if result is None: return
         if self.sender() is not self.ik_worker or not self.busy or self.arm_capture is None:
             return
         if time.monotonic() > result['deadline']:
@@ -778,6 +894,11 @@ class RealRobotModesDialog(RealRobotDialog):
         super()._finished()
 
     def closeEvent(self, event):
+        if self.dry_run is not None and self.dry_run.running:
+            self.closing = True
+            self.dry_run.stop()
+            event.ignore()
+            return
         if self.hand_session is not None:
             self.hand_session.dialog.close()
         if self.auto_start is not None: self.auto_start.cancel('窗口关闭', stop=True)

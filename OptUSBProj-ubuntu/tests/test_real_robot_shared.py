@@ -277,7 +277,7 @@ class SharedTests(unittest.TestCase):
                 dialog._capture()
                 self.assertIsNotNone(dialog.arm_capture)
                 dialog._start()
-                self.assertTrue(dialog.busy)
+                wait_for(lambda:dialog.busy)
                 wait_for(lambda:dialog.shared_phase=='await_confirmation')
                 self.assertEqual(writes[0], BASE)
                 self.assertLess(decode(writes[-1])[0][9],1.)

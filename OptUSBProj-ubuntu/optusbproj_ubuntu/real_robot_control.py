@@ -5,8 +5,9 @@ import math
 from .real_robot_protocol import encode, decode
 from .real_robot_trajectory import stopping_boundary
 
-MAX_COMMAND_SPEED = 250.
-MAX_COMMAND_ACCELERATION = 250.
+# UI/storage ceilings only; not rated hardware limits. Defaults remain unchanged.
+MAX_COMMAND_SPEED = 1_000_000.
+MAX_COMMAND_ACCELERATION = 1_000_000.
 L4_MIN_ANGLE = 0.
 L4_MAX_ANGLE = 100.
 

@@ -46,7 +46,7 @@ def sample_at(model, q):
 
 class ArmTests(unittest.TestCase):
     def test_limit_validation_and_mapping(self):
-        for kwargs in ({'frequency':0}, {'speed':(251.,)*6}, {'acceleration':(0.,)*6},
+        for kwargs in ({'frequency':0}, {'speed':(1000000.01,)*6}, {'acceleration':(0.,)*6},
                        {'lower':(80.,)*6}, {'signs':(0,)*6}, {'enabled':(1,)*6},
                        {'upper':(226.,233.,180.,120.,180.,122.)}):
             with self.assertRaises(ValueError):

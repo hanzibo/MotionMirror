@@ -380,6 +380,7 @@ class ElbowSerialWorker(QThread):
                                 self.last_state = {**self.last_state, 'mode':'braking',
                                                    'reason':'臂已暂停，等待手指指令侧减速结束'}
                             self.recorder.record('write', frame_hex=frame.hex(), count=count,
+                                                 target_timing=self.target_timing,
                                                  input_age_ms=age * 1000,
                                                  gap_ms=None if previous_write is None else (before-previous_write)*1000,
                                                  write_ms=(after-before)*1000, hands=self.hands.status(), **control.status())

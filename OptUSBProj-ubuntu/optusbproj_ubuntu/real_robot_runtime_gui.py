@@ -89,8 +89,11 @@ class RuntimeRecordingSession:
         config = dict(mode=mode.currentText() if mode is not None else '单肘 L4',
                       frequency_hz=d.frequency.value(), manual_mapping=d.manual.isChecked(),
                       control_log=str(path) if path is not None else None,
+                      source_kind=getattr(d.viewer, 'motion_source', 'imu'),
                       assignments=dict(getattr(engine, 'assignments', {})),
                       algorithm_modes=dict(getattr(engine, 'algorithm_modes', {})))
+        if getattr(d, '_shared_mode', lambda:False)():
+            config['task_config'] = d._task_config()
         checkpoints = getattr(d, 'checkpoints', None)
         if checkpoints is not None and d._shared_mode():
             config['parameters'] = {key:value for key,value in checkpoints.snapshot(validated=False).items()

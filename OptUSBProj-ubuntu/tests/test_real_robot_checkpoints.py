@@ -53,7 +53,7 @@ class StoreTests(unittest.TestCase):
                    lambda d: d['joints']['L1'].update(lower=101., upper=100.),
                    lambda d: d['joints']['L1'].update(upper=999.),
                    lambda d: d['joints']['L1'].update(speed=0.),
-                   lambda d: d['joints']['L1'].update(speed=251.),
+                   lambda d: d['joints']['L1'].update(speed=1000000.01),
                    lambda d: d['joints']['L1'].update(speed=True),
                    lambda d: d['joints']['L1'].update(speed='20'),
                    lambda d: d['joints']['L1'].update(speed=float('nan')),
@@ -159,7 +159,7 @@ class StoreTests(unittest.TestCase):
                    ('return_settings', 'order', [1, 2, 3, 4, 5, 5]),
                    ('return_settings', 'order', [True, 2, 3, 4, 5, 6]),
                    ('return_settings', 'order', '1,3,5,6,4,2'),
-                   ('return_settings', 'speed', 0.), ('return_settings', 'acceleration', 251.),
+                   ('return_settings', 'speed', 0.), ('return_settings', 'acceleration', 1000000.01),
                    ('return_settings', 'dwell', -.1), ('return_settings', 'dwell', 10.01)]
         for section, field, value in changes:
             with self.subTest(field=field, value=value):
@@ -176,6 +176,29 @@ class StoreTests(unittest.TestCase):
 
 
 class GuiTests(unittest.TestCase):
+    def test_high_motion_limits_roundtrip_without_clamping(self):
+        self.dialog.mode_select.setCurrentIndex(3)
+        data = self.session.snapshot('高上限参数往返')
+        for row in data['joints'].values():
+            row.update(speed=720., acceleration=4000.)
+        data['return_settings'].update(speed=360., acceleration=2000.)
+        saved = self.session.store.save(data)
+        self.session.apply(self.session.store.load(self.session.mode(), saved['id']))
+        for row in self.dialog.axis_rows + self.dialog.right_axis_rows:
+            self.assertEqual(row[3].value(), 720.)
+            self.assertEqual(row[4].value(), 4000.)
+        self.assertEqual(self.session.snapshot()['return_settings']['acceleration'], 2000.)
+        manager = CheckpointManager(self.session)
+        try:
+            for fields in manager.joint_widgets.values():
+                fields['speed'].setValue(720.)
+                fields['acceleration'].setValue(4000.)
+                self.assertEqual(fields['speed'].value(), 720.)
+                self.assertEqual(fields['acceleration'].value(), 4000.)
+        finally:
+            manager.dirty = False
+            manager.close()
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.viewer = QtWidgets.QWidget(); self.viewer.engine = None; self.viewer.replay_mode = False
@@ -261,7 +284,7 @@ class GuiTests(unittest.TestCase):
 
     def test_invalid_cross_mode_and_widget_bounds_leave_everything_unchanged(self):
         original = self.session.parameters()
-        for mutate in (lambda d: d['joints']['L6'].update(speed=999.),
+        for mutate in (lambda d: d['joints']['L6'].update(speed=1000000.01),
                        lambda d: d['gesture']['L4'].update(tolerance=0.)):
             data = self.session.snapshot(); mutate(data)
             with self.assertRaises(ValueError): self.session.apply(data)

@@ -76,7 +76,7 @@ class RealRobotDialog(QtWidgets.QDialog):
         layout.addLayout(form)
         self.range_text = f'{L4_MIN_ANGLE:g}–{L4_MAX_ANGLE:g}°'
         range_label = QtWidgets.QLabel(f'L4 指令范围 {self.range_text}；首帧保持起点。\n'
-                                      '250 仅为可设置上限，不是已验证的真机安全值；请逐步调高。')
+                                      '软件设置范围不代表硬件能力。')
         range_label.setWordWrap(True)
         self.range_label = range_label
         layout.addWidget(range_label)
@@ -217,7 +217,7 @@ class RealRobotDialog(QtWidgets.QDialog):
     def _poll(self):
         try:
             if getattr(self.viewer, 'motion_source', 'imu') in ('sam', 'sam_hand_imu'):
-                raise ValueError('纯 SAM 真机控制尚未开放，请先验证仿真')
+                raise ValueError('视觉／混合姿态请使用左臂或双臂仿真同源 IK 模式')
             sample, signature = pose_sample(self.viewer.engine, ['left'], [], self.manual.isChecked())
             theta = elbow_angle(sample['sides']['left']['directions'])
             deadline = sample['at'] + .25 - max(sample['device_ages_ms'].values()) / 1000
@@ -256,6 +256,10 @@ class RealRobotDialog(QtWidgets.QDialog):
         self._controls()
 
     def _start(self):
+        from .imu_configuration import pending_setting_reason
+        if reason := pending_setting_reason(self.viewer):
+            self.status.setText(reason)
+            return
         if self.busy or self.capture is None or self.worker is None or not self.safety.isChecked():
             return
         if self.sample is None or self.sample[2] != self.capture[2] or time.monotonic() > self.sample[1]:

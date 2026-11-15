@@ -25,6 +25,9 @@ from .solve_timing import observe
 class ControlDialog(RealRobotModesDialog):
     def __init__(self, viewer):
         super().__init__(viewer, include_fingers=False)
+        # Board production already owns a dedicated accelerated process.
+        self.ik_backend_combo.model().item(1).setEnabled(False)
+        self.ik_backend_combo.setToolTip('板端固定使用独立进程及既有几何加速。')
         self.setWindowTitle('Jetson · 左臂 / 双臂真机控制（独立进程 IK · 无反馈）')
         self.auto_start.inline_safety = True
         self.auto_start.start.setToolTip('点击后核对停止姿态参考，再确认安全空间、独立断电和本次输出轴；取消不会启动。')

@@ -1,4 +1,5 @@
 """End-gesture and manual-return UI/session, isolated from the IK dialog."""
+from .real_robot_control import MAX_COMMAND_SPEED, MAX_COMMAND_ACCELERATION
 from dataclasses import replace
 from PySide6 import QtWidgets
 from .real_robot_protocol import decode, ARM_LIMITS
@@ -57,8 +58,8 @@ class EndSession:
         self.side_order = QtWidgets.QComboBox()
         self.side_order.addItems(['先左臂，再右臂','先右臂，再左臂'])
         self.order = QtWidgets.QLineEdit(','.join(map(str,ORDER)))
-        self.speed = self.spin(.1,250.,10.)
-        self.acceleration = self.spin(.1,250.,20.)
+        self.speed = self.spin(.1,MAX_COMMAND_SPEED,10.)
+        self.acceleration = self.spin(.1,MAX_COMMAND_ACCELERATION,20.)
         self.dwell = self.spin(0.,10.,.5)
         self.manual = QtWidgets.QCheckBox('逐步人工确认（默认开启；连续模式须先验收路径）')
         self.manual.setChecked(True)

@@ -8,10 +8,26 @@ from .scene_robot_solver import SceneSolver
 from .pose import PoseEngine
 
 
+DEFAULT_SHARED_TASK = dict(task='positions', scale='uniform', solver_mode='staged',
+                           segment_orientation=True, segment_weight=.15)
+
+
+def shared_task_config(config=None):
+    result = {**DEFAULT_SHARED_TASK, **(config or {})}
+    if (set(result) != set(DEFAULT_SHARED_TASK) or
+            result['task'] not in ('positions', 'vectors') or
+            result['scale'] not in ('uniform', 'segments') or
+            result['solver_mode'] not in ('staged', 'joint') or
+            not isinstance(result['segment_orientation'], bool) or
+            not np.isfinite(result['segment_weight']) or not 0 <= result['segment_weight'] <= 1):
+        raise ValueError('同源 IK 任务配置无效')
+    return deepcopy(result)
+
+
 class SharedArmIK:
     """Use SceneSolver's absolute STL-rest targets, without a second solver path."""
     def __init__(self, baseline, limits, *, profile=None, human_rest=None,
-                 palm=True, offset=None, side='left'):
+                 palm=True, offset=None, side='left', task_config=None):
         self.side = side
         if limits.side != side:
             raise ValueError('运动学侧别与关节配置不一致')
@@ -28,14 +44,14 @@ class SharedArmIK:
                                  PoseEngine().transforms(include_natural=False)
                                  if human_rest is None else human_rest)
         self.palm, self.offset = palm, deepcopy(offset)
+        self.task_config = shared_task_config(task_config)
 
     def solve(self, side):
         RelativeArmIK._validate(side)
         human = deepcopy(side)
         if not self.palm:
             human['hand'] = None
-        sample = dict(sides={self.side:human}, task='positions', scale='uniform',
-                      solver_mode='staged', segment_orientation=True, segment_weight=.15,
+        sample = dict(self.task_config, sides={self.side:human},
                       palm_offsets={self.side:self.offset} if self.offset else {})
         # The command planner, not IK iterations, owns physical rate limits.
         result = self.solver.solve(sample, {self.side:self.previous}, 100., 100., 1.,

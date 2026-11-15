@@ -8,6 +8,8 @@
 
 ## 运行
 
+逐部位 IMU 姿态算法现支持可选 Mahony / Madgwick / VQF 六轴后端；现有默认不变。使用方法、依赖、标定与缺口处理边界见 [IMU 姿态后端](docs/IMU_BACKENDS.md)。
+
 RGB-D GUI支持RTMW / YOLO26二维关键点切换，复用真实深度和双臂标定/纠偏。启动项「WT901-RGBD-YOLO对比」使用OptUSBProj-yolo，原图标保留。在线模型切换暂停视觉更新；相机与设备未变、确认原标定者后可按当前流程继续，不因仅换二维模型强制重做标定。另有同录像二维/三维可用率比较，详见 [YOLO RGB-D后端](docs/YOLO_RGBD_BACKEND.md)。
 
 纯相机上身 7 部位原型（不需要 WT901，也不占用 UDP 1399）的环境准备和运行命令见 [相机环境说明](docs/CAMERA_SETUP.md)。它与下面的 WT901 程序是独立入口。
@@ -124,4 +126,4 @@ conda run --no-capture-output -n OptUSBProj python -m unittest discover -s OptUS
 
 ## SAM 骨架航偏纠正实验
 
-在融合工作台“视觉观测”页点击“ SAM 启动配置／应用并预热… ”可选择 Fast384、Fast512、Standard512、Embedl INT8 384/512 或自定义方案。通过 Studio 独立进程提供骨段观测，使用原标定和融合接口；也支持纯 SAM → 固定尺寸 STL → CoppeliaSim / X1 RViz 仿真，纯 SAM 真机输出仍保持关闭。操作与验证边界见 [SAM 接入说明](docs/SAM3D_HEADING.md)，量化方案与诊断见 [INT8 接入说明](docs/SAM_EMBEDL_INT8.md)。
+在融合工作台“视觉观测”页点击“ SAM 启动配置／应用并预热… ”可选择 Fast384、Fast512、Standard512、Embedl INT8 384/512 或自定义方案。通过 Studio 独立进程提供骨段观测，使用原标定和融合接口；也支持纯 SAM → 固定尺寸 STL → CoppeliaSim / X1 RViz 仿真，纯 SAM／SAM+双手背 IMU 已接入同源真机 IK，先按 [真机接入与只计算验证](docs/SAM_REAL_ROBOT.md) 完成验证；X1 仍仅预览。操作与验证边界见 [SAM 接入说明](docs/SAM3D_HEADING.md)，量化方案与诊断见 [INT8 接入说明](docs/SAM_EMBEDL_INT8.md)。

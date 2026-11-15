@@ -3,6 +3,7 @@
 Scene geometry is a nominal model, not a measured physical calibration. Command
 states must never be labelled as actual robot joint positions.
 """
+from .real_robot_control import MAX_COMMAND_SPEED, MAX_COMMAND_ACCELERATION
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -48,8 +49,8 @@ class ArmLimits:
             cap = historical[1]
             if not historical[0] <= lo < hi <= cap:
                 raise ValueError(f'{self.side} {i+1} 范围超出原 PC 软件包络（不是实测机械限位）')
-            if not 0 < self.speed[i] <= 250 or not 0 < self.acceleration[i] <= 250:
-                raise ValueError('速度 / 加速度须大于 0 且不超过 250')
+            if not 0 < self.speed[i] <= MAX_COMMAND_SPEED or not 0 < self.acceleration[i] <= MAX_COMMAND_ACCELERATION:
+                raise ValueError(f'速度 / 加速度须大于 0 且分别不超过 {MAX_COMMAND_SPEED:g} / {MAX_COMMAND_ACCELERATION:g}')
 
     def to_sim(self, command):
         return np.deg2rad((np.asarray(command)-90.) / np.asarray(self.signs))

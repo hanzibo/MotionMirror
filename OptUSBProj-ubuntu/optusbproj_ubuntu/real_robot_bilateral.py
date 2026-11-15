@@ -49,11 +49,11 @@ class BilateralLimits:
 
 class BilateralIK:
     """Reuse the same SceneSolver objective per arm; never run a second writer."""
-    def __init__(self, baseline, limits, *, palms=None, offsets=None):
+    def __init__(self, baseline, limits, *, palms=None, offsets=None, task_config=None):
         self.limits = limits
         palms, offsets = palms or {}, offsets or {}
         self.solvers = {s:SharedArmIK(baseline, getattr(limits,s), side=s,
-                                    palm=palms.get(s,True), offset=offsets.get(s))
+                                    palm=palms.get(s,True), offset=offsets.get(s), task_config=task_config)
                         for s in limits.sides}
         if not self.solvers:
             raise ValueError('至少勾选一侧的一个关节')

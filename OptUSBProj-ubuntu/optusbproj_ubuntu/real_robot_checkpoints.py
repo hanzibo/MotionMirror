@@ -1,4 +1,5 @@
 """Versioned parameter presets only. No Qt, sensors, serial or runtime state."""
+from .real_robot_control import MAX_COMMAND_SPEED, MAX_COMMAND_ACCELERATION
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
@@ -33,7 +34,7 @@ def validate_options(stop, returning):
             or any(type(i) is not int for i in order) or set(order) != set(range(1, 7))):
         raise ValueError('每侧回位顺序必须包含 1–6 各一次')
     for field in ('speed', 'acceleration', 'dwell'):
-        lo, hi = (0., 10.) if field == 'dwell' else (.1, 250.)
+        lo, hi = (0., 10.) if field == 'dwell' else (.1, MAX_COMMAND_SPEED if field == 'speed' else MAX_COMMAND_ACCELERATION)
         if not lo <= number(returning[field]) <= hi:
             raise ValueError(f'回位 {field} 须在 {lo}–{hi} 范围内')
 

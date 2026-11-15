@@ -61,6 +61,10 @@ class AutoStartSession:
                 and not d.worker.return_snapshot()[2])
 
     def arm(self):
+        from .imu_configuration import pending_setting_reason
+        if reason := pending_setting_reason(getattr(self.owner, 'viewer', None)):
+            self.label.setText(reason)
+            return
         d = self.owner
         if not self.eligible(): return
         try:
@@ -86,7 +90,7 @@ class AutoStartSession:
                                  limits.lower, limits.upper, limits.speed, limits.acceleration, limits.enabled) if enabled)
             answer = QtWidgets.QMessageBox.warning(d, '二次确认：本次允许自动运动并跟随',
                 f'确认真机仍在已确认的上电姿态，空间及整个过渡路径安全，并有独立断电手段？\n'
-                f'倒计时 {settings["countdown"]:g} 秒后锁定人体目标，须稳定 ≥0.5 秒。\n'
+                f'倒计时 {settings["countdown"]:g} 秒后锁定人体目标，须稳定 ≥0.5 秒，朝向波动 ≤{d._capture_tolerance():g}°。\n'
                 f'过渡容差 {settings["tolerance"]:g}°；指令完成后等待 {settings["settle"]:g} 秒并自动跟随。\n'
                 '无位置反馈：等待不证明真机到位，之后不会再弹出到位确认。\n'
                 '倒计时期间不运动；之后保持人体姿态不变。暂停不是硬件急停。\n'+rows,
@@ -117,6 +121,7 @@ class AutoStartSession:
     def cancel(self, reason, *, stop=False):
         if not self.pending: return
         d = self.owner
+        preparing = self.phase == 'preparing'
         self.phase = 'idle'; self.authorized = False
         self.deadline = self.last_tick = self.wait_until = None
         self.input_deadline = self.gap_until = None
@@ -126,6 +131,7 @@ class AutoStartSession:
         d.start_notice.setText(self.label.text())
         d._arm_event('auto_start_cancelled', reason=reason)
         if stop and d.busy: d._pause(reason)
+        elif preparing: d._stop_ik()
         d._controls()
 
     def tick(self, now=None):
@@ -164,17 +170,12 @@ class AutoStartSession:
                 self.label.setText(f'倒计时 {math.ceil(self.deadline-now)} 秒：请摆好姿态；尚未发送。')
                 return
             self.phase = 'locking'
-            history = d.arm_history
-            if (len(history) < 5 or history[-1][0]-history[0][0] < .5
-                    or now-history[-1][0] > .25
-                    or any(b[0]-a[0] > .25 for a, b in zip(history, list(history)[1:]))):
-                self.cancel('倒计时结束时没有连续稳定的 0.5 秒输入'); return
             d._capture()
             if d.arm_capture is None:
-                self.cancel('倒计时结束时人体未稳定 ≥0.5 秒或目标锁定失败'); return
+                self.cancel('倒计时结束时目标锁定失败：'+d.status.text()); return
             d._start(automatic=True)
             if self.phase == 'preparing':
-                return  # Optional board-only asynchronous initial IK; no output yet.
+                return  # Asynchronous initial IK; no output reserved yet.
             if not d.busy:
                 self.cancel('接管启动失败，请检查启动诊断'); return
             self.phase = 'transition'

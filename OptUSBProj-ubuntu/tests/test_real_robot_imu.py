@@ -58,7 +58,7 @@ class ControlTests(unittest.TestCase):
 
     def test_invalid_limits_and_baseline(self):
         for args in ({'frequency': 0}, {'speed': float('nan')}, {'acceleration': -1}, {'gain': 4},
-                     {'speed': 250.01}, {'acceleration': 250.01}, {'lower': -.01}, {'upper': 100.01}):
+                     {'speed': 1000000.01}, {'acceleration': 1000000.01}, {'lower': -.01}, {'upper': 100.01}):
             with self.assertRaises(ValueError):
                 Limits(**args)
         angles = [90.] * 15
@@ -371,8 +371,8 @@ class DialogTests(unittest.TestCase):
             self.assertEqual(dialog.frequency.value(), 20)
             self.assertEqual(dialog.speed.value(), 10)
             self.assertEqual(dialog.acceleration.value(), 20)
-            self.assertEqual(dialog.speed.maximum(), 250)
-            self.assertEqual(dialog.acceleration.maximum(), 250)
+            self.assertEqual(dialog.speed.maximum(), 1000000)
+            self.assertEqual(dialog.acceleration.maximum(), 1000000)
             dialog.speed.setValue(250)
             dialog.acceleration.setValue(250)
             self.assertEqual(dialog.speed.value(), 250)

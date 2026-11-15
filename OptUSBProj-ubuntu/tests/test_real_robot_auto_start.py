@@ -67,6 +67,43 @@ class AutoStartTests(unittest.TestCase):
         self.d.worker.begin_control.assert_not_called()
         self.d.worker.confirm_follow.assert_not_called()
 
+    def test_cancel_preparing_stops_background_ik_without_output(self):
+        self.arm();self.a.phase='preparing'
+        self.d.ik_worker=Mock()
+        self.a.cancel('cancel warmup')
+        self.d.ik_worker.shutdown.assert_called_once()
+        self.d.worker.begin_control.assert_not_called()
+        self.assertFalse(self.a.authorized)
+
+    def test_visual_capture_accepts_small_jitter_while_imu_keeps_two_degrees(self):
+        now=time.monotonic()
+        moved=deepcopy(self.side)
+        moved['rotations']['forearm']=Rotation.from_euler('x',3.,degrees=True).as_matrix() @ moved['rotations']['forearm']
+        self.d.arm_history=deque((now-.6+i*.1,deepcopy(moved if i%2 else self.side)) for i in range(7))
+        for source,accepted in [('sam',True),('sam_hand_imu',True),('imu',False)]:
+            self.viewer.motion_source=source
+            report=self.d._capture_stability(now)
+            self.assertEqual(report['accepted'],accepted)
+            self.assertAlmostEqual(report['max_delta_deg'],3.)
+
+    def test_visual_capture_rejects_large_motion_gaps_and_short_history(self):
+        self.viewer.motion_source='sam_hand_imu';now=time.monotonic()
+        moved=deepcopy(self.side)
+        moved['hand']=Rotation.from_euler('z',6.,degrees=True).as_matrix() @ moved['hand']
+        self.d.arm_history=deque((now-.6+i*.1,deepcopy(moved if i==5 else self.side)) for i in range(7))
+        self.assertFalse(self.d._capture_stability(now)['accepted'])
+        for times in [(.6,.55,.5,.1,0),(.3,.2,.15,.1,0)]:
+            self.d.arm_history=deque((now-t,deepcopy(self.side)) for t in times)
+            self.assertFalse(self.d._capture_stability(now)['accepted'])
+
+    def test_visual_capture_ignores_motion_before_required_half_second(self):
+        self.viewer.motion_source='sam';now=time.monotonic()
+        moved=deepcopy(self.side)
+        moved['hand']=Rotation.from_euler('x',20.,degrees=True).as_matrix() @ moved['hand']
+        self.d.arm_history=deque((now-.7+i*.1,deepcopy(moved if i==0 else self.side)) for i in range(8))
+        self.assertTrue(self.d._capture_stability(now)['accepted'])
+        self.assertEqual(self.d._transition_tolerance(),2.)
+
     def test_nearby_safety_confirmation_is_synchronized_without_starting(self):
         self.assertTrue(self.a.safety_confirm.isChecked())
         self.a.safety_confirm.click()

@@ -1,4 +1,5 @@
 """Modal preset editor. Saving a file never applies it or starts a robot."""
+from .real_robot_control import MAX_COMMAND_SPEED, MAX_COMMAND_ACCELERATION
 from copy import deepcopy
 from datetime import datetime
 from PySide6 import QtCore, QtWidgets
@@ -43,7 +44,7 @@ class CheckpointManager(QtWidgets.QDialog):
                 grid.addWidget(QtWidgets.QLabel(axis), i, 0)
                 self.joint_widgets[axis] = {}
                 for col, key in enumerate(FIELDS, 1):
-                    widget = self.spin(lo if col < 3 else .1, hi if col < 3 else 250.)
+                    widget = self.spin(lo if col < 3 else .1, hi if col < 3 else (MAX_COMMAND_SPEED if key == 'speed' else MAX_COMMAND_ACCELERATION))
                     self.joint_widgets[axis][key] = widget; grid.addWidget(widget, i, col)
             self.tabs.addTab(page, '左臂' if side == 'left' else '右臂')
         form.addWidget(self.tabs)
@@ -74,8 +75,8 @@ class CheckpointManager(QtWidgets.QDialog):
         self.return_order = QtWidgets.QLineEdit()
         return_form.addRow('每侧顺序（1–6 各一次）', self.return_order)
         self.return_widgets = {}
-        for key, label, lo, hi in (('speed', '回位速度 °/s', .1, 250.),
-                                    ('acceleration', '回位加速度 °/s²', .1, 250.),
+        for key, label, lo, hi in (('speed', '回位速度 °/s', .1, MAX_COMMAND_SPEED),
+                                    ('acceleration', '回位加速度 °/s²', .1, MAX_COMMAND_ACCELERATION),
                                     ('dwell', '步间停留秒（不是到位反馈）', 0., 10.)):
             self.return_widgets[key] = self.spin(lo, hi)
             return_form.addRow(label, self.return_widgets[key])
