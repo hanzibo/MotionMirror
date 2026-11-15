@@ -14,7 +14,7 @@ def validate_reference(data):
     result=copy.deepcopy(data)
     if result.get('format')!='natural-palm-reference-v1' or result.get('part')!='left_hand':
         raise ValueError('首版仅支持左手自然掌面参考')
-    if not result.get('device_id') or not result.get('epoch') or result.get('mode') not in ('vendor_rpy','gyro_tilt'):
+    if not result.get('device_id') or not result.get('epoch') or result.get('mode') not in ('vendor_rpy','gyro_tilt','mahony','vqf','madgwick'):
         raise ValueError('缺少有效设备/积分/算法绑定')
     for name in ('anchor','basis','mapping_basis','neutral_pose'):
         result[name]=proper(result[name]).tolist()

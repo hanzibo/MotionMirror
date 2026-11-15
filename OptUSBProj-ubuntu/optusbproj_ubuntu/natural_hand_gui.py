@@ -53,13 +53,17 @@ class NaturalHandDialog(QtWidgets.QDialog):
             if d is not None and (getattr(d,'active',False) or getattr(d,'state',None)=='analyzing' or (name=='calibration_dialog' and d.isVisible())):return '请先完成或关闭其他标定窗口'
         device=e.assignments[self.key]
         if not device or not e.is_live(device,max_age=2):return '左手设备未分配或数据超过2秒未更新'
-        if e.algorithm_modes[self.key] not in ('vendor_rpy','gyro_tilt'):return '左手请选择厂商RPY或陀螺＋加计'
+        if e.algorithm_modes[self.key] not in ('vendor_rpy','gyro_tilt','mahony','vqf','madgwick'):return '左手请选择厂商RPY或六轴姿态算法'
         if e.current_for(device,e.algorithm_modes[self.key]) is None:return '左手当前算法尚无姿态数据'
         return None
 
     def dirty(self):self.host._render_dirty=True
 
     def begin(self,_checked=False,*,standard=False):
+        from .imu_configuration import pending_setting_reason
+        if reason := pending_setting_reason(self.host):
+            self.status.setText(reason)
+            return
         error=self.error()
         if error:self.status.setText(error);return
         if standard and not self.standard_confirm.isChecked():self.status.setText('请确认标准朝向：手背向前、手指向下');return

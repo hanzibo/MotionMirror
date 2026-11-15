@@ -1,0 +1,2 @@
+# Optional GUI six-axis VQF backend (Mahony only requires existing NumPy).
+vqf==2.1.2

@@ -251,6 +251,10 @@ class BodyWindow(QtWidgets.QMainWindow):
         return self._device_controller._algorithm_changed(key)
 
     def _zero(self, key: str) -> None:
+        from .imu_configuration import pending_setting_reason
+        if reason := pending_setting_reason(self):
+            self.statusBar().showMessage(reason, 5000)
+            return
         self.engine.zero(key)
         self._render_dirty = True
 
@@ -378,12 +382,20 @@ class BodyWindow(QtWidgets.QMainWindow):
         self.calibration_dialog.activateWindow()
 
     def _zero_all(self) -> None:
+        from .imu_configuration import pending_setting_reason
+        if reason := pending_setting_reason(self):
+            self.statusBar().showMessage(reason, 5000)
+            return
         self._cancel_timed_zero(silent=True)
         self.engine.zero()
         self._render_dirty = True
         self.statusBar().showMessage("已立即将当前设备姿态设为中立位", 3000)
 
     def _start_timed_zero(self) -> None:
+        from .imu_configuration import pending_setting_reason
+        if reason := pending_setting_reason(self):
+            self.statusBar().showMessage(reason, 5000)
+            return
         if not any(self.engine.assignments.values()):
             self.zero_countdown.setText("尚未分配设备；请先绑定至少一个身体部位")
             return
@@ -462,6 +474,8 @@ class BodyWindow(QtWidgets.QMainWindow):
                            and not estimator.bias_ready else "")
                           if self.engine.algorithm_modes[key] == GYRO_TILT
                           else MODE_LABELS[self.engine.algorithm_modes[key]])
+            if self.engine.algorithm_modes[key] in ('mahony', 'vqf', 'madgwick'):
+                mode_label += ' · ' + self.engine.backend_status(device_id, self.engine.algorithm_modes[key])
             label.setText(f"{device_id} · {state} · {rate:.0f} 包/s · {ip}\n"
                           f"设备原始 R/P/Y {packet.roll:+.1f}° / {packet.pitch:+.1f}° / {packet.yaw:+.1f}°"
                           f" · 电池 {packet.battery_v:.2f}V/{charge} · RSSI {packet.rssi}dBm"
@@ -496,12 +510,24 @@ class BodyWindow(QtWidgets.QMainWindow):
         if self.settings_dialog is None:
             dialog = DeviceSettingsDialog(self.source, self)
             dialog.neutral_required.connect(self._zero_device_after_setting)
+            dialog.sampling_changed.connect(self._sampling_changed)
             dialog.finished.connect(lambda: setattr(self, "settings_dialog", None))
             self.settings_dialog = dialog
         self.settings_dialog.refresh_devices()
         self.settings_dialog.show()
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
+
+    def _sampling_changed(self, device_id: str, period_ms: int) -> None:
+        # A settings transaction can change timing even if SAVE/readback fails.
+        self.engine.set_sampling_period(device_id, period_ms or None)
+        for key, assigned in self.engine.assignments.items():
+            if assigned == device_id:
+                self.engine.clear_calibration(key)
+        self.engine.invalidate_neutral(device_id)
+        self._render_dirty = True
+        self.statusBar().showMessage(
+            f"{device_id}：采样配置变化，姿态与标定参考已重置；请静止初始化后重新归零／采集参考", 15000)
 
     def _zero_device_after_setting(self, device_id: str) -> None:
         for key, assigned in self.engine.assignments.items():
@@ -520,6 +546,10 @@ class BodyWindow(QtWidgets.QMainWindow):
                     + ("；设备配置改变，穿戴标定已失效" if was_calibrated else ""), 5000)
 
     def _toggle_recording(self) -> None:
+        from .imu_configuration import pending_setting_reason
+        if self.recorder is None and (reason := pending_setting_reason(self)):
+            self.statusBar().showMessage(reason, 5000)
+            return
         if self.recorder is not None:
             self._stop_recording()
             return

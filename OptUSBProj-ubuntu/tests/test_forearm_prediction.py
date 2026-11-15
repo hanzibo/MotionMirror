@@ -127,18 +127,22 @@ class RuntimePredictionTests(unittest.TestCase):
         self.feed(self.at+.02,20.)
         self.runtime.compose(('left','right'),self.at+.02)
         before = self.runtime.twist_diagnostics['left']['estimated_deg']
-        self.feed(self.at+.14,50.)  # 120ms packet gap must not be integrated.
-        self.runtime.compose(('left','right'),self.at+.14)
+        # Derive the synchronized sample from the same integer-ns camera clock.
+        # float(at)+.14 can differ from (ns+140000000)/1e9 by one ULP and
+        # accidentally request extrapolation across the intentional packet gap.
+        anchor_at=(self.e.captured_mono_ns+140_000_000)/1e9
+        self.feed(anchor_at,50.)  # 120ms packet gap must not be integrated.
+        self.runtime.compose(('left','right'),anchor_at)
         self.assertEqual(self.runtime.twist_diagnostics['left']['estimated_deg'], before)
         self.assertIn('间隔',self.runtime.twist_diagnostics['left']['status'])
         self.e.captured_mono_ns += 140_000_000
-        self.runtime.compose(('left','right'),self.at+.14)
+        self.runtime.compose(('left','right'),anchor_at)
         self.assertTrue(self.runtime._twist_predictors['left'].valid)
-        self.runtime.capture(now=self.at+.14)
+        self.runtime.capture(now=anchor_at)
         self.assertEqual(self.runtime._twist_predictors,{})
         self.engine.epochs['left']='new-session'
         with self.assertRaisesRegex(ValueError,'变化'):
-            self.runtime.compose(('left',),self.at+.14)
+            self.runtime.compose(('left',),anchor_at)
 
     def test_runtime_rejects_invalid_response_parameters(self):
         for kwargs in ({'time_constant':-.1},{'time_constant':float('nan')},

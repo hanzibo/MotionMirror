@@ -7,6 +7,8 @@ from dataclasses import dataclass
 
 from PySide6 import QtCore, QtWidgets
 
+from .imu_configuration import change_block_reason
+
 from wt901.registers import (
     REG_ACCRANGE, REG_AXIS6, REG_BANDWIDTH, REG_CALSW, REG_GYRORANGE,
     REG_ORIENT, REG_RATE, REG_SAVE, UNLOCK_SETTLE,
@@ -24,6 +26,7 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
     """One selected online device at a time; all replies come through the main poll loop."""
 
     neutral_required = QtCore.Signal(str)
+    sampling_changed = QtCore.Signal(str, int)
     READ_ADDRESSES = (REG_CALSW, REG_BANDWIDTH, REG_ORIENT, REG_RATE)
     MAG_MIN_SECONDS = 20.0
     MAG_MAX_SECONDS = 90.0
@@ -89,7 +92,8 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         self.bandwidth = self._choice(form, "内部带宽", tuple((f"{hz} Hz", i) for i, hz in
                                                         enumerate((256, 188, 98, 42, 20, 10, 5))), REG_BANDWIDTH)
         self.rate = QtWidgets.QDoubleSpinBox()
-        self.rate.setRange(0.2, 200.0)
+        self.rate.setRange(10.0, 200.0)
+        self.rate.setToolTip("软件姿态与随动支持 10–200 Hz；修改后重建后端并重新采集参考")
         self.rate.setDecimals(1)
         self.rate.setSuffix(" Hz")
         self.rate_button = QtWidgets.QPushButton("设置")
@@ -274,9 +278,12 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
                 if values[0] == setting.value:
                     self.status.setText(f"{setting.label}已保存并回读确认"
                                         + ("；请重新校准安装方向" if address == REG_ORIENT else ""))
+                    if address == REG_RATE:
+                        self.sampling_changed.emit(self.device_id, setting.value)
                     if address in (REG_ORIENT, REG_AXIS6):
                         self.neutral_required.emit(self.device_id)
                 else:
+                    self._sampling_uncertain(setting)
                     self.status.setText(f"{setting.label}未确认：期望 {setting.value}，回读 {values[0]}")
                 self._show_parameters()
                 self._update_controls()
@@ -305,14 +312,29 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
             index = combo.findData(v.get(address))
             if index >= 0:
                 combo.setCurrentIndex(index)
-        if period and 0.2 <= 1000 / period <= 200:
+        if period and 10 <= 1000 / period <= 200:
             self.rate.setValue(1000 / period)
+
+    def _write_allowed(self) -> bool:
+        reason = change_block_reason(self.parent(), include_settings=False)
+        if reason:
+            self.status.setText(reason)
+        return not reason
+
+    def _sampling_uncertain(self, setting) -> None:
+        if setting is not None and setting.address == REG_RATE:
+            self.sampling_changed.emit(self.device_id, 0)
 
     def _set_rate(self) -> None:
         period = max(5, min(5000, round(1000 / self.rate.value())))
         self._apply(Setting(REG_RATE, period, f"回传频率约 {1000 / period:.1f} Hz"))
 
     def _apply(self, setting: Setting) -> None:
+        if not self._write_allowed():
+            return
+        if setting.address == REG_RATE and not 5 <= setting.value <= 100:
+            self.status.setText("软件姿态后端要求 10–200 Hz；未发送设置")
+            return
         if self._busy() or not self.device_id or setting.address not in self.registers:
             return
         try:
@@ -327,6 +349,8 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         if QtWidgets.QMessageBox.question(self, "确认写入设备",
                 f"将 {self.device_id} 的{setting.label}设为所选值？\n"
                 f"会保存到设备并回读验证。{extra}") != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        if not self._write_allowed():
             return
         self.setting = setting
         self.status.setText(f"正在设置{setting.label}…")
@@ -344,9 +368,14 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
     def _write_setting(self, setting: Setting) -> None:
         if self.setting is not setting:
             return
+        if not self._write_allowed():
+            self.setting = None
+            self._update_controls()
+            return
         try:
             self.source.write_register(self.device_id, setting.address, setting.value)
         except (RuntimeError, OSError) as exc:
+            self._sampling_uncertain(setting)
             self.setting = None
             self.status.setText(f"写入失败：{exc}")
             self._update_controls()
@@ -359,6 +388,7 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         try:
             self.source.write_register(self.device_id, REG_SAVE, 0)
         except (RuntimeError, OSError) as exc:
+            self._sampling_uncertain(setting)
             self.setting = None
             self.status.setText(f"设置可能生效，但保存失败：{exc}；请重新读取")
             self._update_controls()
@@ -371,6 +401,7 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         try:
             self.source.read_registers(self.device_id, setting.address)
         except (RuntimeError, OSError) as exc:
+            self._sampling_uncertain(setting)
             self.setting = None
             self.status.setText(f"已发送设置，但回读失败：{exc}")
             self._update_controls()
@@ -406,6 +437,8 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
             f"磁场 X/Y/Z  {p.mag_x:+.1f} / {p.mag_y:+.1f} / {p.mag_z:+.1f} µT")
 
     def _start_mag(self) -> None:
+        if not self._write_allowed():
+            return
         if self._busy() or not self.device_id:
             return
         try:
@@ -425,6 +458,8 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         self._update_controls()
 
     def _start_acc(self) -> None:
+        if not self._write_allowed():
+            return
         if self._busy() or self.registers.get(REG_ORIENT) != 0:
             return
         if QtWidgets.QMessageBox.question(self, "确认加计校准",
@@ -433,6 +468,8 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
             self._begin_calibration("acc")
 
     def _begin_calibration(self, kind: str) -> None:
+        if not self._write_allowed():
+            return
         try:
             self.source.unlock(self.device_id)
         except (RuntimeError, OSError) as exc:
@@ -448,6 +485,10 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
 
     def _enter_calibration(self, kind: str) -> None:
         if self.calibration != f"{kind}_pending":
+            return
+        if not self._write_allowed():
+            self.calibration = None
+            self._update_controls()
             return
         try:
             mode = 0x07 if kind == "mag" else 0x01 if kind == "acc" else self._reference_value
@@ -469,6 +510,8 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
             QtCore.QTimer.singleShot(400, self._stop_calibration)
 
     def _reference(self, value: int) -> None:
+        if not self._write_allowed():
+            return
         if self._busy() or (value == 0x04 and self.registers.get(REG_AXIS6) != 1):
             return
         try:
@@ -533,6 +576,7 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
             self.pending_reads.clear()
             if self.setting is not None:
                 label = self.setting.label
+                self._sampling_uncertain(self.setting)
                 self.setting = None
                 self.status.setText(f"{label}已发送，但回读超时；请重新读取确认")
             else:

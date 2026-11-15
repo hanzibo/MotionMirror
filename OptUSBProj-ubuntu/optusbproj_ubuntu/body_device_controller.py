@@ -4,6 +4,7 @@ from __future__ import annotations
 from .axis_mapping import DEFAULT_AXIS_MAPPING
 from .skeleton import PARTS
 from .pose import MODE_LABELS
+from .imu_configuration import change_block_reason
 
 
 class BodyDeviceController:
@@ -109,13 +110,7 @@ class BodyDeviceController:
         previous = window.engine.algorithm_modes[key]
         if mode == previous:
             return
-        if (window.recorder is not None or
-                getattr(window, "session", None) is not None):
-            error = "录制期间不可切换姿态算法；请先结束录制"
-        elif window.calibration_dialog is not None and window.calibration_dialog.isVisible():
-            error = "穿戴标定窗口打开时不可切换姿态算法；请先关闭标定窗口"
-        else:
-            error = ""
+        error = change_block_reason(window)
         try:
             if error:
                 raise ValueError(error)

@@ -4,6 +4,8 @@ import os
 import sys
 from pathlib import Path
 import unittest
+import time
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 PROJECT = Path(__file__).resolve().parents[1]
@@ -88,6 +90,36 @@ class DeviceSettingsTests(unittest.TestCase):
         self.dialog.device_combo.setCurrentIndex(2)
         self.assertEqual(self.dialog.device_id, "WT5500011381")
         self.assertEqual(self.dialog.device_combo.currentData(), "WT5500011381")
+
+    def test_rate_readback_notifies_only_matching_success_or_uncertainty(self):
+        self._finish_reads()
+        events = []
+        self.dialog.sampling_changed.connect(lambda *args: events.append(args))
+        for actual, expected in [(10, 10), (20, 0)]:
+            self.dialog.setting = Setting(REG_RATE, 10, "100Hz")
+            self.dialog.waiting_address = REG_RATE
+            self.dialog.on_replies([("WT5500011408", (actual,))])
+            self.assertIsNotNone(self.dialog.setting)
+            self.dialog.on_replies([("WT5500011381", (actual,))])
+            self.assertEqual(events[-1], ("WT5500011381", expected))
+        self.dialog.setting = Setting(REG_RATE, 10, "100Hz")
+        self.dialog.waiting_address = REG_RATE
+        self.dialog.read_deadline = time.monotonic()-1
+        self.dialog._tick()
+        self.assertEqual(events[-1], ("WT5500011381", 0))
+
+    def test_unsupported_rate_and_active_runtime_do_not_write(self):
+        self._finish_reads()
+        self.assertEqual(self.dialog.rate.minimum(), 10.)
+        self.dialog._apply(Setting(REG_RATE, 500, "2Hz"))
+        self.assertFalse(self.source.writes)
+        with patch('optusbproj_ubuntu.device_settings.change_block_reason', return_value='随动中'):
+            self.dialog._apply(Setting(REG_RATE, 10, "100Hz"))
+            self.assertEqual(self.dialog.status.text(), '随动中')
+            self.dialog.setting = Setting(REG_RATE, 10, "100Hz")
+            self.dialog._write_setting(self.dialog.setting)
+            self.assertIsNone(self.dialog.setting)
+        self.assertFalse(self.source.writes)
 
     def test_reference_uses_selected_calsw_code(self):
         self.dialog.waiting_address = None

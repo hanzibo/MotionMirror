@@ -159,10 +159,13 @@ class GestureGuiTests(unittest.TestCase):
                     panel.mode.setCurrentIndex(panel.mode.findData(VENDOR_RPY))
                     originals.append(panel.preview_socket)
                     panel.preview_socket=Mock();panel.preview_socket.recvfrom.side_effect=BlockingIOError
+                tick = 0
                 def feed(pitches):
+                    nonlocal tick
+                    tick += 20  # Distinct physical samples need advancing device time.
                     ns=time.monotonic_ns()
                     for device,pitch in pitches.items():
-                        source.feed(ns,SimpleNamespace(device_id=device,roll=0.,pitch=pitch,yaw=0.,hour=0,minute=0,second=0,millisecond=20,
+                        source.feed(ns,SimpleNamespace(device_id=device,roll=0.,pitch=pitch,yaw=0.,hour=0,minute=0,second=tick//1000,millisecond=tick%1000,
                             gyro_x=0.,gyro_y=0.,gyro_z=0.,acc_x=0.,acc_y=0.,acc_z=1.,battery_percent=90))
                     w.tick()
                 feed(dict(LH=0,LF=0,RH=0,RF=0))

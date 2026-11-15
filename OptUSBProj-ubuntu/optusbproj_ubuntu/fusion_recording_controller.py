@@ -32,6 +32,10 @@ class FusionRecordingController:
 
 
     def _start_session(self) -> bool:
+        from .imu_configuration import pending_setting_reason
+        if reason := pending_setting_reason(self.window):
+            self.window.record_schedule_status.setText(reason)
+            return False
         window = self.window
         if window.palm_visual_dialog is not None and window.palm_visual_dialog.active:
             window.record_schedule_status.setText('请先完成左手视觉C0采集，再开始联合录制');return False
@@ -79,6 +83,10 @@ class FusionRecordingController:
 
 
     def _start_timed_session(self) -> None:
+        from .imu_configuration import pending_setting_reason
+        if reason := pending_setting_reason(self.window):
+            self.window.record_schedule_status.setText(reason)
+            return
         window = self.window
         if window.camera_calibration_dialog is not None and window.camera_calibration_dialog.active:
             return

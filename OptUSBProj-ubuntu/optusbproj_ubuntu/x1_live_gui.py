@@ -428,6 +428,9 @@ class X1PreviewDialog(QtWidgets.QDialog):
         return self._safety.get('state') != '初始化'
 
     def _preconditions(self) -> list[str]:
+        from .imu_configuration import pending_setting_reason
+        if reason := pending_setting_reason(self.host):
+            return [reason]
         reasons = readiness(self.host.engine,
                             follow_left_hand=self.follow_left_hand.isChecked(),
                             follow_right_hand=self.follow_right_hand.isChecked(),

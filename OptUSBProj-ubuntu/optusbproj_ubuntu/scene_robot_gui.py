@@ -338,6 +338,10 @@ class SceneRobotDialog(QtWidgets.QDialog):
                 for s,widgets in getattr(self,'palm_offset_controls',{}).items()}
 
     def begin(self):
+        from .imu_configuration import pending_setting_reason
+        if reason := pending_setting_reason(self.viewer):
+            self.status.setText(reason)
+            return
         try:
             physical = getattr(self.viewer, 'real_robot_dialog', None)
             if physical is not None and (getattr(physical, 'mirror_worker', None) is not None

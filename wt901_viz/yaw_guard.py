@@ -136,15 +136,17 @@ class YawGuard:
 
 
 class PacketClock:
-    """Monotonic elapsed time from the WT packet clock, including midnight."""
+    """Monotonic WT clock including midnight; None lets callers handle gaps."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_gap_s: float | None = 1.0, *, skip_resync=False) -> None:
+        self.skip_resync = skip_resync
+        self.max_gap_s = max_gap_s
         self._first_tick: float | None = None
         self._last_tick: float | None = None
         self._last_elapsed = 0.0
         self._day_offset = 0.0
 
-    def elapsed(self, packet) -> float:
+    def elapsed(self, packet) -> float | None:
         tick = (packet.hour * 3600 + packet.minute * 60 + packet.second
                 + packet.millisecond / 1000.0)
         if self._last_tick is not None and tick + self._day_offset < self._last_tick - 43200:
@@ -155,7 +157,16 @@ class PacketClock:
             elapsed = 0.0
         else:
             elapsed = tick - self._first_tick
-            if elapsed <= self._last_elapsed or elapsed - self._last_elapsed > 1.0:
+            if self.skip_resync and elapsed <= self._last_elapsed:
+                # Drop the resynchronized sample; next dt comes from the new
+                # clock instead of fabricating a fixed 20ms integration step.
+                # A slightly older UDP packet is reordering, not a clock reset.
+                if self._last_tick is not None and tick < self._last_tick - .2:
+                    self._first_tick = tick - self._last_elapsed
+                    self._last_tick = tick
+                return None
+            if elapsed <= self._last_elapsed or (self.max_gap_s is not None and
+                    elapsed - self._last_elapsed > self.max_gap_s):
                 # A duplicate/resynchronized device timestamp should not
                 # integrate an arbitrarily long gyro interval.
                 elapsed = self._last_elapsed + 0.02

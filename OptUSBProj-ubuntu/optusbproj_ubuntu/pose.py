@@ -18,6 +18,8 @@ from wt901.protocol import AttitudePacket
 from wt901_viz.orientation import rotation_matrix
 from wt901_viz.so3_filter import AdaptiveTiltFilter, rotation_step
 from wt901_viz.yaw_guard import PacketClock
+from wt901_viz.imu_backends import MahonyBackend, VQFBackend, vqf_available
+from wt901_viz.madgwick import MadgwickBackend
 
 from .axis_mapping import DEFAULT_AXIS_MAPPING, mapping_matrix, normalized_mapping
 from .skeleton import PARTS, PART_BY_KEY, SENSOR_KEYS, transform
@@ -27,8 +29,13 @@ from .natural_hand import validate_reference, rotation as natural_rotation, prop
 VENDOR_RPY = "vendor_rpy"
 GYRO_TILT = "gyro_tilt"
 GYRO_RGBD = "gyro_rgbd"
-ORIENTATION_MODES = (VENDOR_RPY, GYRO_TILT, GYRO_RGBD)
-MODE_LABELS = {VENDOR_RPY:"厂商 R/P/Y", GYRO_TILT:"陀螺＋加计", GYRO_RGBD:"陀螺＋加计＋RGB-D"}
+MAHONY = "mahony"
+VQF = "vqf"
+MADGWICK = "madgwick"
+SIX_AXIS_MODES = (GYRO_TILT, MAHONY, VQF, MADGWICK)
+ORIENTATION_MODES = (VENDOR_RPY, GYRO_TILT, GYRO_RGBD, MAHONY, VQF, MADGWICK)
+MODE_LABELS = {VENDOR_RPY:"厂商 R/P/Y", GYRO_TILT:"陀螺＋加计", GYRO_RGBD:"陀螺＋加计＋RGB-D",
+               MAHONY:"Mahony 六轴", VQF:"VQF 六轴", MADGWICK:"Madgwick 六轴"}
 
 
 class PoseEngine:
@@ -48,6 +55,9 @@ class PoseEngine:
         self.mode_current: dict[str, dict[str, np.ndarray]] = {}
         self.mode_neutral: dict[str, dict[str, np.ndarray]] = {}
         self._tilt_filters: dict[str, AdaptiveTiltFilter] = {}
+        self._alternative_filters = {}
+        self._alternative_clocks = {}
+        self._sampling_periods = {}
         self._device_clocks: dict[str, PacketClock] = {}
         self.epochs = {}
         self.fusion_ready = set()
@@ -90,6 +100,8 @@ class PoseEngine:
     def set_algorithm_mode(self, key: str, mode: str) -> None:
         if key not in self.algorithm_modes or mode not in ORIENTATION_MODES:
             raise ValueError(f"无效姿态算法：{key} / {mode}")
+        if mode == VQF and not vqf_available():
+            raise ValueError("当前 Python 环境缺少 VQF；请安装 requirements/imu-backends.txt 后重启")
         device_id = self.assignments[key]
         if mode == GYRO_RGBD and (key not in ("left_upper_arm","left_forearm","right_upper_arm","right_forearm") or device_id not in self.fusion_ready):
             raise ValueError("需先应用本次实时参考系的相机标定；仅支持左右上臂/前臂")
@@ -137,12 +149,12 @@ class PoseEngine:
         the neutral matrix used for live playback remains unaligned.
         """
         current = self.current_for(device_id, mode)
-        if current is None or mode not in (GYRO_TILT,GYRO_RGBD):
+        if current is None or mode not in (*SIX_AXIS_MODES, GYRO_RGBD):
             return current
-        estimator = self._tilt_filters.get(device_id)
-        if estimator is None or estimator.neutral_up is None:
+        up = self.up_for_mode(device_id, mode)
+        if up is None:
             return None
-        up = np.asarray(estimator.neutral_up, dtype=float)
+        up = np.asarray(up, dtype=float).copy()
         up /= np.linalg.norm(up)
         target = np.array((0.0, 0.0, 1.0))
         axis = np.cross(up, target)
@@ -154,6 +166,35 @@ class PoseEngine:
         else:
             alignment = rotation_step(axis / sine * math.atan2(sine, cosine))
         return alignment @ current
+
+    def up_for_mode(self, device_id, mode):
+        if mode in (GYRO_TILT, GYRO_RGBD):
+            estimator = self._tilt_filters.get(device_id)
+            return None if estimator is None else estimator.neutral_up
+        estimator = self._alternative_filters.get(device_id, {}).get(mode)
+        return None if estimator is None else estimator.up
+
+    def backend_status(self, device_id, mode):
+        estimator = self._alternative_filters.get(device_id, {}).get(mode)
+        if estimator is None:
+            return '等待完整 IMU 数据'
+        if mode == MAHONY:
+            text = 'Kp=1 · Ki=0（比例反馈）'
+        elif mode == MADGWICK:
+            text = f'β={estimator.beta:g}（归一化梯度反馈）'
+        else:
+            if estimator.filter is None:
+                return '采样周期初始化中'
+            text = f'{1/estimator.sample_period_s:.0f} Hz 网格 · ' + ('静止' if estimator.rest_detected else '运动')
+        return text + (f' · 长间隔保持 {estimator.gap_count} 次' if estimator.gap_count else '')
+
+    def set_sampling_period(self, device_id, period_ms):
+        if period_ms is None:
+            self._sampling_periods.pop(device_id, None)
+        elif not 5 <= period_ms <= 100:
+            raise ValueError('软件姿态后端要求 10–200 Hz 回传频率')
+        else:
+            self._sampling_periods[device_id] = period_ms/1000.
 
     def invalidate_neutral(self, device_id: str) -> None:
         for key,assigned in self.assignments.items():
@@ -168,6 +209,8 @@ class PoseEngine:
         self.orientation_history.pop(device_id, None)
         self.current.pop(device_id, None)
         self._tilt_filters.pop(device_id, None)
+        self._alternative_filters.pop(device_id, None)
+        self._alternative_clocks.pop(device_id, None)
         self._device_clocks.pop(device_id, None)
 
     def set_neutral_for_mode(self, device_id: str, mode: str,
@@ -246,7 +289,7 @@ class PoseEngine:
     def make_natural_hand_reference(self,key,anchor,neutral_pose):
         if key!='left_hand':raise ValueError('首版仅支持左手')
         device=self.assignments[key];mode=self.algorithm_modes[key]
-        if not device or mode not in (VENDOR_RPY,GYRO_TILT):raise ValueError('左手需分配设备并选择厂商RPY或陀螺＋加计')
+        if not device or mode not in (VENDOR_RPY,*SIX_AXIS_MODES):raise ValueError('左手需分配设备并选择厂商RPY或六轴姿态算法')
         standard=self.calibration_references.get(key)
         if standard is None:raise ValueError('缺少独立标准朝向基准：请应用左手穿戴标定；手动映射请先采集标准朝向，不能用普通归零代替')
         if standard['device_id']!=device or standard['epoch']!=self.epochs.get(device):raise ValueError('标准标定参考已失效，请重新建立')
@@ -266,7 +309,7 @@ class PoseEngine:
         if key!='left_hand':raise ValueError('首版仅支持左手')
         if key in self.continuous_basis:raise ValueError('已采用穿戴标定，请重新应用原标定结果，不能单独替换与B配对的N')
         device=self.assignments[key];mode=self.algorithm_modes[key]
-        if not device or not self.epochs.get(device) or mode not in (VENDOR_RPY,GYRO_TILT):raise ValueError('缺少设备或有效算法')
+        if not device or not self.epochs.get(device) or mode not in (VENDOR_RPY,*SIX_AXIS_MODES):raise ValueError('缺少设备或有效算法')
         n=proper(neutral);self.clear_natural_hand(key)
         self.calibration_references[key]=dict(device_id=device,epoch=self.epochs[device],
             basis=mapping_matrix(self.axis_mappings[key]).tolist(),source='explicit_manual_standard',
@@ -313,17 +356,34 @@ class PoseEngine:
         self.epochs.setdefault(device_id,uuid.uuid4().hex)
         orientation = rotation_matrix(packet.roll, packet.pitch, packet.yaw)
         currents = self.mode_current.setdefault(device_id, {})
-        currents[VENDOR_RPY] = orientation
         if all(hasattr(packet, name) for name in (
                 "hour", "minute", "second", "millisecond",
                 "gyro_x", "gyro_y", "gyro_z", "acc_x", "acc_y", "acc_z")):
             estimator = self._tilt_filters.setdefault(device_id, AdaptiveTiltFilter())
-            clock = self._device_clocks.setdefault(device_id, PacketClock())
-            estimate = estimator.update(clock.elapsed(packet),
-                                        (packet.gyro_x, packet.gyro_y, packet.gyro_z),
-                                        (packet.acc_x, packet.acc_y, packet.acc_z))
+            clock = self._device_clocks.setdefault(device_id, PacketClock(skip_resync=True))
+            stamp = clock.elapsed(packet)
+            alternative_clock = self._alternative_clocks.setdefault(
+                device_id, PacketClock(max_gap_s=None, skip_resync=True))
+            alternative_stamp = alternative_clock.elapsed(packet)
+            if stamp is None or alternative_stamp is None:
+                return
+            gyro = (packet.gyro_x, packet.gyro_y, packet.gyro_z)
+            acc = (packet.acc_x, packet.acc_y, packet.acc_z)
+            estimate = estimator.update(stamp, gyro, acc)
             currents[GYRO_TILT] = estimate.rotation.copy()
             currents[GYRO_RGBD] = self.fusion_corrections.get(device_id,np.eye(3)) @ estimate.rotation
+            alternatives = self._alternative_filters.get(device_id)
+            if alternatives is None:
+                alternatives = {MAHONY: MahonyBackend(), MADGWICK: MadgwickBackend()}
+                if vqf_available():
+                    alternatives[VQF] = VQFBackend(self._sampling_periods.get(device_id))
+                self._alternative_filters[device_id] = alternatives
+            # Let new backends see true gaps while keeping the legacy clock.
+            for mode, backend in alternatives.items():
+                rotation = backend.update(alternative_stamp, gyro, acc)
+                if backend.up is not None:
+                    currents[mode] = rotation
+        currents[VENDOR_RPY] = orientation
         self.packets[device_id] = packet
         self.received_at[device_id] = time.monotonic() if received_at is None else received_at
         self._remember_orientation(device_id)
@@ -332,6 +392,12 @@ class PoseEngine:
             if device_id not in self.mode_neutral:
                 self.mode_neutral[device_id] = {mode: value.copy()
                                                 for mode, value in currents.items()}
+            elif not any(bound == device_id and key in self.continuous_basis
+                         for key, bound in self.assignments.items()):
+                # VQF becomes ready after its short period initialization. Never replace a
+                # calibrated neutral with an arbitrary later live orientation.
+                for mode, value in currents.items():
+                    self.mode_neutral[device_id].setdefault(mode, value.copy())
             self._sync_active(device_id)
 
     def _remember_orientation(self, device_id):
@@ -381,6 +447,9 @@ class PoseEngine:
                 "orientation_by_mode":{k:v.tolist() for k,v in self.mode_current.get(device_id,{}).items()},
                 "neutral_by_mode":{k:v.tolist() for k,v in self.mode_neutral.get(device_id,{}).items()},
                 "up_world":None if estimator is None or estimator.neutral_up is None else estimator.neutral_up.tolist(),
+                "up_world_by_mode":{mode:up.tolist() for mode in SIX_AXIS_MODES
+                                    if (up:=self.up_for_mode(device_id,mode)) is not None},
+                "imu_backend_status":{mode:self.backend_status(device_id,mode) for mode in (MAHONY,VQF,MADGWICK)},
                 "fusion_correction":self.fusion_corrections.get(device_id,np.eye(3)).tolist(),
                 "natural_hand_references":{key:validate_reference(data) for key,data in self.natural_hand_references.items()
                                            if data['device_id']==device_id},

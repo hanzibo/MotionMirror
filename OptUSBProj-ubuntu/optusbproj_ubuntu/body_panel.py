@@ -1,7 +1,8 @@
 """Main-window panel construction; keeps widget attributes and layout order stable."""
 from PySide6 import QtCore, QtGui, QtWidgets
 from .skeleton import PARTS
-from .pose import GYRO_TILT, VENDOR_RPY, GYRO_RGBD
+from .pose import GYRO_TILT, VENDOR_RPY, GYRO_RGBD, MAHONY, VQF, MADGWICK
+from wt901_viz.imu_backends import vqf_available
 
 
 def build_body_panel(window, layout):
@@ -80,7 +81,7 @@ def build_body_panel(window, layout):
     window.scene_robot_button.clicked.connect(window._show_scene_robot)
     window.scene_robot_button.setEnabled(not window.replay_mode)
     panel_layout.addWidget(window.scene_robot_button)
-    window.real_robot_button = QtWidgets.QPushButton('真机受限 IMU 控制…（单肘 / 单臂 / 双臂）')
+    window.real_robot_button = QtWidgets.QPushButton('真机受限动捕控制…（单肘 / 单臂 / 双臂）')
     window.real_robot_button.clicked.connect(window._show_real_robot)
     window.real_robot_button.setEnabled(not window.replay_mode)
     panel_layout.addWidget(window.real_robot_button)
@@ -151,10 +152,16 @@ def build_body_panel(window, layout):
         algorithm = QtWidgets.QComboBox()
         algorithm.addItem("厂商 R/P/Y", VENDOR_RPY)
         algorithm.addItem("陀螺＋加计", GYRO_TILT)
+        algorithm.addItem("Mahony 六轴（Kp=1，Ki=0）", MAHONY)
+        algorithm.addItem("Madgwick 六轴（β=0.1）", MADGWICK)
+        algorithm.addItem("VQF 六轴" if vqf_available() else "VQF 六轴（未安装）", VQF)
+        if not vqf_available():
+            algorithm.model().item(algorithm.findData(VQF)).setEnabled(False)
         if part.key in ('left_upper_arm','left_forearm','right_upper_arm','right_forearm'):
             algorithm.addItem("陀螺＋加计＋RGB-D（需相机标定）",GYRO_RGBD)
         algorithm.setCurrentIndex(algorithm.findData(window.engine.algorithm_modes[part.key]))
-        algorithm.setToolTip("仅切换本部位软件姿态估计；不改变设备的 6/9 轴寄存器设置")
+        algorithm.setToolTip("仅切换本部位软件姿态估计，不修改设备。Mahony/Madgwick/VQF 不使用磁力计，无法独立纠正航向漂移。"
+                             "VQF 自动按设备时间建立等间隔网格；超过 200ms 缺口保持姿态。切换前停止随动，必要时重新归零/标定。")
         algorithm.currentIndexChanged.connect(
             lambda _index, key=part.key: window._algorithm_changed(key))
         grid.addWidget(algorithm, row + 1, 0, 1, 2)

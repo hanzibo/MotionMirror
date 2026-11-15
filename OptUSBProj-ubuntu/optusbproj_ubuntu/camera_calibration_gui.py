@@ -129,6 +129,9 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
                 'participants':list(self.devices),'camera_pose_protocol':OBLIQUE_PROTOCOL}
 
     def readiness_error(self):
+        from .imu_configuration import pending_setting_reason
+        if reason := pending_setting_reason(self.owner):
+            return reason
         o=self.owner
         other=getattr(o,'camera_calibration_dialog',None)
         if other is not None and other is not self and (other.active or other.state=='analyzing'):

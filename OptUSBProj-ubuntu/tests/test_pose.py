@@ -12,7 +12,8 @@ PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
 sys.path.insert(0, str(PROJECT.parent))
 
-from optusbproj_ubuntu.pose import GYRO_TILT, VENDOR_RPY, PoseEngine
+from optusbproj_ubuntu.pose import GYRO_TILT, VENDOR_RPY, MAHONY, VQF, MADGWICK, PoseEngine
+from wt901_viz.imu_backends import vqf_available
 from optusbproj_ubuntu.axis_mapping import mapping_matrix
 from optusbproj_ubuntu.skeleton import PARTS, PART_BY_KEY, SENSOR_KEYS
 
@@ -32,6 +33,53 @@ def imu_packet(device_id: str, tick_ms: int, gyro_z: float = 0,
 
 
 class PoseEngineTests(unittest.TestCase):
+    def test_mahony_and_vqf_parallel_neutrals_switch_reset_and_snapshot(self):
+        engine = PoseEngine({'left_hand': 'A'})
+        modes = [MAHONY, MADGWICK] + ([VQF] if vqf_available() else [])
+        for tick in range(60):
+            engine.feed(imu_packet('A', tick*10))
+        engine.zero('left_hand')
+        for tick in range(60, 160):
+            engine.feed(imu_packet('A', tick*10, gyro_z=90))
+        for mode in modes:
+            engine.set_algorithm_mode('left_hand', mode)
+            self.assertAlmostEqual(Rotation.from_matrix(engine.rotation_for('left_hand')).magnitude(),
+                                   np.pi/2, delta=.04)
+            self.assertIsNotNone(engine.neutral_for('A', mode))
+            self.assertIn(mode, engine.runtime_snapshot('A', 0)['orientation_by_mode'])
+        engine.zero('left_hand')
+        for mode in modes:
+            engine.set_algorithm_mode('left_hand', mode)
+            np.testing.assert_allclose(engine.rotation_for('left_hand'), np.eye(3), atol=1e-8)
+        engine.invalidate_neutral('A')
+        self.assertNotIn('A', engine._alternative_filters)
+        self.assertIsNone(engine.current_for('A', MAHONY))
+
+    def test_alternative_backends_vertical_mount_calibration(self):
+        for mode in [MAHONY, MADGWICK] + ([VQF] if vqf_available() else []):
+            engine = PoseEngine({'left_hand': 'A'}, algorithm_modes={'left_hand': mode})
+            for tick in range(60):
+                sample = imu_packet('A', tick*10)
+                sample.acc_y, sample.acc_z = 1., 0.
+                engine.feed(sample)
+            aligned = engine.calibration_orientation_for('A', mode)
+            np.testing.assert_allclose(aligned @ [0, 1, 0], [0, 0, 1], atol=1e-4)
+            engine.apply_calibration('left_hand', 'A', np.eye(3), aligned,
+                                     paired_neutrals={mode: engine.current_for('A', mode)})
+            np.testing.assert_allclose(engine.rotation_for('left_hand'), np.eye(3), atol=1e-4)
+
+    def test_alternative_backends_receive_true_long_gap_and_keep_calibration_gate(self):
+        engine = PoseEngine({'left_hand': 'A'})
+        for tick in range(60):
+            engine.feed(imu_packet('A', tick*10))
+        old = engine.current_for('A', MAHONY).copy()
+        engine.feed(imu_packet('A', 2600, gyro_z=90))
+        np.testing.assert_allclose(engine.current_for('A', MAHONY), old)
+        self.assertEqual(engine._alternative_filters['A'][MAHONY].gap_count, 1)
+        engine.apply_calibration('left_hand', 'A', np.eye(3), np.eye(3))
+        with self.assertRaisesRegex(ValueError, '同步中立位'):
+            engine.set_algorithm_mode('left_hand', MAHONY)
+
     def test_vendor_and_gyro_tilt_run_in_parallel_and_switch_without_rezero(self):
         engine = PoseEngine({"left_hand": "A", "right_hand": "B"})
         for tick in range(50):
