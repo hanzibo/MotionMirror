@@ -18,7 +18,7 @@ DEFAULT_MODEL = PROJECT_DIR / "assets" / "mediapipe" / "pose_landmarker_lite.tas
 def main() -> int:
     parser = argparse.ArgumentParser(description="WT901 + 单目相机同步采集基线")
     parser.add_argument("--camera-index", type=int, default=0)
-    parser.add_argument("--camera-source", choices=("webcam", "orbbec"), default="webcam")
+    parser.add_argument("--camera-source", choices=("webcam", "orbbec", "calibrated_webcam"), default="webcam")
     parser.add_argument("--orbbec-python", type=Path,
                         default=Path.home() / "miniconda3/envs/orbbec336l/bin/python")
     parser.add_argument("--rgbd-fps", type=int, default=30, help="RGB-D 输出/录制帧率上限 1～30")

@@ -124,7 +124,7 @@ class VisualWearingDialog(CameraCalibrationDialog):
         if error:
             return error
         if getattr(self.owner, 'camera_worker', None) is None or not getattr(self.owner.camera_worker, 'capture_epoch', None):
-            return '相机采集会话尚未就绪，请启动Gemini并等待预热。'
+            return '相机采集会话尚未就绪，请启动相机并等待预热。'
         if self.owner.x1_preview_dialog is not None and self.owner.x1_preview_dialog.sender is not None:
             return '请先停止 X1 随动，再做穿戴标定。'
         if len({self.owner.engine.assignments[p] for p in self.capture_parts()}) != len(self.capture_parts()):

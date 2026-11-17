@@ -7,11 +7,12 @@ from __future__ import annotations
 
 
 class FusionCameraController:
-    def __init__(self, window, *, camera_factory, orbbec_type, pose_factory):
+    def __init__(self, window, *, camera_factory, orbbec_type, pose_factory, webcam_factory=None):
         self.window = window
         self.camera_factory = camera_factory
         self.orbbec_type = orbbec_type
         self.pose_factory = pose_factory
+        self.webcam_factory = webcam_factory
         self.releasing_pose = False
         self._release_controls = []
 
@@ -26,7 +27,15 @@ class FusionCameraController:
         window = self.window
         if window.camera_worker is not None or window.replay_mode:
             return
-        if window.camera_source == "orbbec":
+        if window.camera_source == "calibrated_webcam":
+            settings = getattr(window, 'sam_settings', None) or {}
+            options = dict(fps=window.rgbd_rate.value(), warmup=window.rgbd_warmup, parent=window)
+            if settings.get('studio'):
+                options['studio'] = settings['studio']
+            worker = self.webcam_factory(**options)
+            window.last_rgbd_observation = None
+            window.rgbd_timer.start()
+        elif window.camera_source == "orbbec":
             capture_mode = getattr(window, 'camera_capture_mode', None)
             options = {"mode": capture_mode.currentData()} if capture_mode is not None else {}
             if (options.get("mode") == "rgb" and window.rgbd_pose_enabled.isChecked()
@@ -56,6 +65,7 @@ class FusionCameraController:
         window.stop_camera_button.setEnabled(True)
         window.camera_status.setText(
             f"正在打开 Gemini / 预热 {window.rgbd_warmup:g} 秒…" if window.camera_source == "orbbec"
+            else "正在打开已标定前置摄像头 / 仅 RGB…" if window.camera_source == "calibrated_webcam"
             else f"正在打开摄像头 {window.camera_index} / {window.backend}…")
         worker.start()
 
@@ -64,11 +74,32 @@ class FusionCameraController:
         window = self.window
         window.camera_source = window.camera_source_combo.currentData()
         window.palm_visual_button.setEnabled(not window.replay_mode and window.camera_source=='orbbec')
-        window.visual_wearing_button.setEnabled(not window.replay_mode and window.camera_source == 'orbbec')
-        window.reuse_calibration_button.setEnabled(not window.replay_mode and window.camera_source == 'orbbec')
-        window.combined_calibration_button.setEnabled(not window.replay_mode and window.camera_source == 'orbbec')
+        supported = window.camera_source in ('orbbec', 'calibrated_webcam')
+        for name in ('visual_wearing_button', 'reuse_calibration_button', 'combined_calibration_button'):
+            getattr(window, name).setEnabled(not window.replay_mode and supported)
         window.rgbd_pose_enabled.setChecked(False)
-        window.rgbd_pose_enabled.setEnabled(window.camera_source == "orbbec")
+        window.rgbd_pose_enabled.setEnabled(supported and not window.replay_mode)
+        if hasattr(window, 'camera_capture_mode'):
+            if window.camera_source == 'calibrated_webcam':
+                window.camera_capture_mode.setCurrentIndex(window.camera_capture_mode.findData('rgb'))
+            window.camera_capture_mode.setEnabled(window.camera_source == 'orbbec' and not window.replay_mode)
+            window._change_capture_mode()
+        if hasattr(window, 'sam_pose_runtime'):
+            import uuid
+            window.vision_epoch = uuid.uuid4().hex
+            window._vision_changed = True
+            if window.pose_worker is not None:
+                window.pose_worker.select_target(None, 'auto', window.vision_epoch)
+            else:
+                window.person_target.reset(mode='auto', selection_id=window.vision_epoch)
+            window._person_candidates = []
+            window._person_frame_ns = None
+            window.person_combo.clear()
+            window.person_restore_ack.setChecked(False)
+            window.sam_pose_runtime.invalidate('相机来源变化，请重新采集参考')
+            window.live_fusion.invalidate('相机来源变化，请重新相机标定')
+            window.last_rgbd_observation = window.last_pose_estimate = None
+
 
 
     def _set_rgbd_pose(self, enabled):
@@ -95,11 +126,11 @@ class FusionCameraController:
                 window.pose_dialog.canvas.update()
                 window.pose_dialog.status.setText("观测已关闭，表格是最后一次历史结果")
             return
-        if window.camera_source != "orbbec":
-            window.pose_status.setText("三维观测需要 Gemini RGB-D 数据")
+        if window.camera_source not in ("orbbec", "calibrated_webcam"):
+            window.pose_status.setText("三维观测需要 Gemini 或已标定前置摄像头")
             return
         capture_mode = getattr(window, 'camera_capture_mode', None)
-        if capture_mode is not None and capture_mode.currentData() == 'rgb' and not window.sam_source.isChecked():
+        if (window.camera_source == 'calibrated_webcam' or (capture_mode is not None and capture_mode.currentData() == 'rgb')) and not window.sam_source.isChecked():
             window.rgbd_pose_enabled.blockSignals(True)
             window.rgbd_pose_enabled.setChecked(False)
             window.rgbd_pose_enabled.blockSignals(False)
@@ -177,7 +208,7 @@ class FusionCameraController:
         window = self.window
         if window.camera_worker is not None:
             window.rgbd_pose_enabled.setChecked(False)
-            if window.camera_source == "orbbec" and window.session is not None:
+            if window.camera_source in ("orbbec", "calibrated_webcam") and window.session is not None:
                 window._stop_session()
             window.camera_worker.stop()
             window.stop_camera_button.setEnabled(False)
@@ -188,7 +219,7 @@ class FusionCameraController:
         window = self.window
         window._camera_failed = True
         window.camera_status.setText(message)
-        if window.camera_source == "orbbec" and window.session is not None:
+        if window.camera_source in ("orbbec", "calibrated_webcam") and window.session is not None:
             window.session.error = f"RGB-D 采集中断：{message}"
             window._stop_session()
 
@@ -210,7 +241,7 @@ class FusionCameraController:
         window.camera_source_combo.setEnabled(not window.replay_mode and window.session is None)
         window.rgbd_rate.setEnabled(not window.replay_mode and window.session is None)
         if hasattr(window, "camera_capture_mode"):
-            window.camera_capture_mode.setEnabled(not window.replay_mode and window.session is None)
+            window.camera_capture_mode.setEnabled(not window.replay_mode and window.session is None and window.camera_source == "orbbec")
         if not window._camera_failed:
             window.camera_status.setText("相机已停止")
 

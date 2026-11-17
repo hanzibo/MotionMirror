@@ -49,15 +49,15 @@ class CameraObservation:
         return self.rgbd.timing if self.rgbd is not None else (self.camera_timing or {})
 
     def __post_init__(self) -> None:
-        if self.backend not in ("mediapipe", "rtmw3d", "orbbec"):
+        if self.backend not in ("mediapipe", "rtmw3d", "orbbec", "calibrated_webcam"):
             raise ValueError("未知相机识别后端")
         if self.frame_rgb.ndim != 3 or self.frame_rgb.shape[2] != 3:
             raise ValueError("相机帧必须为 RGB 图像")
         if self.rgbd is not None and self.rgbd.aligned_depth_mm.shape != self.frame_rgb.shape[:2]:
             raise ValueError("配准深度和彩色尺寸不一致")
-        if self.backend == "orbbec":
+        if self.backend in ("orbbec", "calibrated_webcam"):
             if self.calibration is None or self.keypoints_xy is not None:
-                raise ValueError("Orbbec 观测必须包含相机标定且不包含估计关键点")
+                raise ValueError("已标定相机观测必须包含相机标定且不包含估计关键点")
             if self.rgbd is None and (not self.calibration.get("color_intrinsic")
                                       or self.camera_timing is None):
                 raise ValueError("仅 RGB 观测必须包含彩色内参与时间信息")

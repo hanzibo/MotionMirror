@@ -136,7 +136,8 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         other=getattr(o,'camera_calibration_dialog',None)
         if other is not None and other is not self and (other.active or other.state=='analyzing'):
             return '另一个标定流程正在执行，请先完成或取消。'
-        if o.replay_mode or o.camera_source!='orbbec':return '仅支持实时 Gemini RGB-D 模式。'
+        if o.replay_mode or o.camera_source not in ('orbbec', 'calibrated_webcam'):return '请使用 Gemini 或已标定前置摄像头。'
+        if o.camera_source == 'calibrated_webcam' and not o.sam_source.isChecked():return '前置摄像头标定需要先加载 SAM。'
         if o.session is not None or o._record_start_deadline is not None:return '已有录制/预约，请先结束或取消。'
         if o.last_rgbd_observation is None or time.monotonic_ns()-o.last_rgbd_observation.captured_mono_ns>1e9:return '相机尚未就绪或帧已过期。'
         if not o.rgbd_pose_enabled.isChecked() or o.last_pose_estimate is None or time.monotonic_ns()-o.last_pose_estimate.captured_mono_ns>1e9:return '请开启三维观测并等待模型就绪。'

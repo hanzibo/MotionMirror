@@ -8,6 +8,8 @@
 
 ## 运行
 
+已标定前置摄像头可作为 SAM 的 RGB 输入，沿用 STL、融合与机器人姿态源链路。配置、操作及标定边界见 [前置摄像头＋SAM](docs/WEBCAM_SAM.md)。
+
 逐部位 IMU 姿态算法现支持可选 Mahony / Madgwick / VQF 六轴后端；现有默认不变。使用方法、依赖、标定与缺口处理边界见 [IMU 姿态后端](docs/IMU_BACKENDS.md)。
 
 RGB-D GUI支持RTMW / YOLO26二维关键点切换，复用真实深度和双臂标定/纠偏。启动项「WT901-RGBD-YOLO对比」使用OptUSBProj-yolo，原图标保留。在线模型切换暂停视觉更新；相机与设备未变、确认原标定者后可按当前流程继续，不因仅换二维模型强制重做标定。另有同录像二维/三维可用率比较，详见 [YOLO RGB-D后端](docs/YOLO_RGBD_BACKEND.md)。

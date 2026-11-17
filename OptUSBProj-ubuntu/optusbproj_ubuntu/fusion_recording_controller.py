@@ -41,7 +41,7 @@ class FusionRecordingController:
             window.record_schedule_status.setText('请先完成左手视觉C0采集，再开始联合录制');return False
         if window.engine.natural_hand_previews or (window.natural_hand_dialog is not None and window.natural_hand_dialog.active):
             window.record_schedule_status.setText('请先应用或取消自然掌面预览，并结束采样，再录制');return False
-        if window.camera_source == "orbbec" and (
+        if window.camera_source in ("orbbec", "calibrated_webcam") and (
                 window.last_rgbd_observation is None or window.camera_worker is None
                 or self.clock_ns() - window.last_rgbd_observation.captured_mono_ns > 1_000_000_000):
             window.record_schedule_status.setText("RGB-D 尚未就绪，请先启动相机并等待预热完成")
@@ -49,7 +49,7 @@ class FusionRecordingController:
         default_parent = Path(__file__).resolve().parent.parent / "recordings"
         try:
             window.session = self.recorder_factory(
-                default_parent, max_pending_frames=16 if window.camera_source == "orbbec" else 64,
+                default_parent, max_pending_frames=16 if window.camera_source in ("orbbec", "calibrated_webcam") else 64,
                 assignments=window.engine.assignments,
                 axis_mappings=window.engine.axis_mappings,
                 algorithm_modes=window.engine.algorithm_modes)
@@ -164,7 +164,7 @@ class FusionRecordingController:
         window.camera_source_combo.setEnabled(not window.replay_mode and window.camera_worker is None)
         window.rgbd_rate.setEnabled(not window.replay_mode and window.camera_worker is None)
         if hasattr(window, "camera_capture_mode"):
-            window.camera_capture_mode.setEnabled(not window.replay_mode and window.camera_worker is None)
+            window.camera_capture_mode.setEnabled(not window.replay_mode and window.camera_worker is None and window.camera_source == "orbbec")
         window.session_button.setText("开始联合录制")
         try:
             if event_close_error is not None:session.error = str(event_close_error)

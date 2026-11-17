@@ -27,6 +27,7 @@ from .pose import PoseEngine,GYRO_RGBD,GYRO_TILT
 from .live_rgbd_fusion import LiveRGBDFusion, ARM_SEGMENTS
 from .skeleton import PARTS
 from .fusion_camera_controller import FusionCameraController
+from .webcam_worker import WebcamWorker
 from .fusion_vision_controller import FusionVisionController
 from .fusion_calibration_controller import FusionCalibrationController
 from .fusion_recording_controller import FusionRecordingController
@@ -49,7 +50,7 @@ class FusionWindow(BodyWindow):
         super().__init__(source, settings_path, assignments, axis_mappings,
                          algorithm_modes)
         if isinstance(source, FusionSessionReplay) and source.camera_calibration is not None:
-            camera_source = "orbbec"
+            camera_source = source.camera_calibration.get("camera_source", "orbbec")
         self.setWindowTitle("WT901 + 单目相机 · 同步采集基线")
         self.camera_source = camera_source
         if camera_source == "orbbec":
@@ -167,7 +168,7 @@ class FusionWindow(BodyWindow):
         # Public state stays here for calibration dialogs and replay.
         self._camera_controller = FusionCameraController(
             self, camera_factory=lambda *a, **k: CameraWorker(*a, **k),
-            orbbec_type=OrbbecWorker,
+            orbbec_type=OrbbecWorker, webcam_factory=WebcamWorker,
             pose_factory=self._make_pose_worker)
         self._vision_controller = FusionVisionController(self)
         self._calibration_controller = FusionCalibrationController(self)
@@ -192,7 +193,8 @@ class FusionWindow(BodyWindow):
         self.camera_source_combo = QtWidgets.QComboBox()
         self.camera_source_combo.addItem("普通摄像头 + 姿态检测", "webcam")
         self.camera_source_combo.addItem("Gemini 336L RGB-D", "orbbec")
-        self.camera_source_combo.setCurrentIndex(1 if camera_source == "orbbec" else 0)
+        self.camera_source_combo.addItem("前置摄像头（Studio 已标定 / SAM）", "calibrated_webcam")
+        self.camera_source_combo.setCurrentIndex(self.camera_source_combo.findData(camera_source))
         self.camera_source_combo.currentIndexChanged.connect(self._change_camera_source)
         camera_row.addWidget(self.camera_source_combo)
         self.rgbd_rate = QtWidgets.QSpinBox()
@@ -203,7 +205,7 @@ class FusionWindow(BodyWindow):
         camera_row.addWidget(self.rgbd_rate)
         group_layout.addLayout(camera_row)
         capture_row = QtWidgets.QHBoxLayout()
-        capture_row.addWidget(QtWidgets.QLabel("Gemini 采集模式"))
+        capture_row.addWidget(QtWidgets.QLabel("采集模式"))
         self.camera_capture_mode = QtWidgets.QComboBox()
         self.camera_capture_mode.addItem("RGB-D（二维关键点＋深度 / SAM）", "rgbd")
         self.camera_capture_mode.addItem("仅 RGB（SAM；不启动深度流）", "rgb")
@@ -215,7 +217,7 @@ class FusionWindow(BodyWindow):
         self.camera_capture_mode.currentIndexChanged.connect(self._change_capture_mode)
         pose_row = QtWidgets.QVBoxLayout()
         self.rgbd_pose_enabled = QtWidgets.QCheckBox("三维观测（二维＋深度 / SAM 骨架）")
-        self.rgbd_pose_enabled.setEnabled(camera_source == "orbbec" and not self.replay_mode)
+        self.rgbd_pose_enabled.setEnabled(camera_source in ("orbbec", "calibrated_webcam") and not self.replay_mode)
         self.rgbd_pose_enabled.toggled.connect(self._set_rgbd_pose)
         pose_row.addWidget(self.rgbd_pose_enabled)
         self.pose_details = QtWidgets.QPushButton("三维 / 可靠性详情")
@@ -357,15 +359,15 @@ class FusionWindow(BodyWindow):
         self.camera_calibration_button.clicked.connect(self._show_camera_calibration)
         group_layout.addWidget(self.camera_calibration_button)
         self.visual_wearing_button = QtWidgets.QPushButton("视觉辅助穿戴标定 · 双臂 / 单臂（实验）")
-        self.visual_wearing_button.setEnabled(not self.replay_mode and camera_source == 'orbbec')
+        self.visual_wearing_button.setEnabled(not self.replay_mode and camera_source in ('orbbec', 'calibrated_webcam'))
         self.visual_wearing_button.clicked.connect(self._show_visual_wearing)
         group_layout.addWidget(self.visual_wearing_button)
         self.combined_calibration_button = QtWidgets.QPushButton('双臂一体标定 · 穿戴＋相机（一次动作）')
-        self.combined_calibration_button.setEnabled(not self.replay_mode and camera_source == 'orbbec')
+        self.combined_calibration_button.setEnabled(not self.replay_mode and camera_source in ('orbbec', 'calibrated_webcam'))
         self.combined_calibration_button.clicked.connect(self._show_combined_calibration)
         group_layout.addWidget(self.combined_calibration_button)
         self.reuse_calibration_button = QtWidgets.QPushButton('历史标定 · 保存 / 快速恢复')
-        self.reuse_calibration_button.setEnabled(not self.replay_mode and camera_source == 'orbbec')
+        self.reuse_calibration_button.setEnabled(not self.replay_mode and camera_source in ('orbbec', 'calibrated_webcam'))
         self.reuse_calibration_button.clicked.connect(self._show_calibration_reuse)
         group_layout.addWidget(self.reuse_calibration_button)
         sections.append((group_layout.count(), "动捕预览"))
@@ -430,6 +432,13 @@ class FusionWindow(BodyWindow):
             self._install_live_comparison_header()
         from .fusion_workspace import build_workspace
         build_workspace(self, group_layout, sections)
+        if camera_source == 'calibrated_webcam':
+            self.camera_capture_mode.setCurrentIndex(self.camera_capture_mode.findData('rgb'))
+            self.camera_capture_mode.setEnabled(False)
+            self._change_capture_mode()
+        self.camera_source_combo.setToolTip(
+            '前置摄像头读取 SAM Studio 的 camera_python 和 webcam_calibration；'
+            '仅 RGB、无镜像。需重新采集视觉参考；相机／IMU 对齐需单独标定。')
         if isinstance(source, FusionSessionReplay):
             import json
             manifest=json.loads((source.path/'manifest.json').read_text())
@@ -449,7 +458,7 @@ class FusionWindow(BodyWindow):
                 + f"正在回放：{source.path}")
         else:
             self.start_camera()
-            self.rgbd_pose_enabled.setChecked(rgbd_pose and camera_source == "orbbec")
+            self.rgbd_pose_enabled.setChecked(rgbd_pose and camera_source in ("orbbec", "calibrated_webcam"))
 
     def _install_comparison_view(self, manual_mapping_source: str) -> None:
         """Keep one VTK viewport/camera and place both avatars side by side."""
@@ -723,7 +732,7 @@ class FusionWindow(BodyWindow):
         self.pose_model_button.setEnabled(permitted and self.vision_config.backend=='yolo26')
         self.pose_model_button.setToolTip(str(self.vision_config.model))
         if hasattr(self,'person_select'):
-            enabled=permitted and self.camera_source=='orbbec'
+            enabled=permitted and self.camera_source in ('orbbec', 'calibrated_webcam')
             self.person_combo.setEnabled(enabled)
             self.person_select.setEnabled(enabled and self.rgbd_pose_enabled.isChecked() and bool(self._person_candidates))
             self.person_auto.setEnabled(enabled);self.person_cancel.setEnabled(enabled)
@@ -832,7 +841,7 @@ class FusionWindow(BodyWindow):
         self.pose_dialog.raise_()
 
     def _change_capture_mode(self):
-        rgb_only = self.camera_capture_mode.currentData() == "rgb"
+        rgb_only = self.camera_source == "calibrated_webcam" or self.camera_capture_mode.currentData() == "rgb"
         if rgb_only:
             self.depth_preview.setChecked(False)
         self.depth_preview.setEnabled(not rgb_only)
@@ -900,6 +909,11 @@ class FusionWindow(BodyWindow):
         from .sam3d_dialog import SAM3DDialog
         dialog=SAM3DDialog(self,self.sam_settings)
         if not dialog.exec():return
+        if (isinstance(self.camera_worker, WebcamWorker)
+                and Path(dialog.settings['studio']).expanduser().resolve() != self.camera_worker.studio):
+            QtWidgets.QMessageBox.information(self, '相机配置',
+                'Studio 目录改变后需重新读取相机配置，请先停止相机再应用。')
+            return
         self.sam_settings=dialog.settings
         self.sam_source.setChecked(True)
         self.vision_metadata=self.sam_settings
@@ -1028,9 +1042,14 @@ class FusionWindow(BodyWindow):
         if observation.rgbd is not None:
             delta_ms = abs(timing["color_device_us"] - timing["depth_device_us"]) / 1000
             depth_status = f" · 深度有效 {timing['valid_depth_fraction']:.0%} · RGB-D Δt {delta_ms:.3f} ms"
+        measured_status = ''
+        if self.camera_source == 'calibrated_webcam':
+            capture_fps, output_fps = timing.get('measured_capture_fps'), timing.get('measured_output_fps')
+            if capture_fps is not None and output_fps is not None:
+                measured_status = f' · 实际采集 {capture_fps:.1f} FPS · 桥接输出 {output_fps:.1f} FPS'
         self.camera_status.setText(
-            f"Gemini · 输出上限 {worker.fps:g} FPS · 已收 {self.camera_count} 帧"
-            + depth_status
+            f"{'前置摄像头' if self.camera_source == 'calibrated_webcam' else 'Gemini'} · 输出上限 {worker.fps:g} FPS · 已收 {self.camera_count} 帧"
+            + measured_status + depth_status
             + f" · GUI跳过 {worker.consumer_skipped}" + (" · RGB-D融合状态见下方" if GYRO_RGBD in self.engine.algorithm_modes.values() else " · 只采集，不做视觉纠偏"))
         if self.depth_preview.isChecked() or not self.rgbd_pose_enabled.isChecked() or self.last_pose_estimate is None:
             self._display_rgbd(observation)

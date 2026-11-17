@@ -57,6 +57,8 @@ class Undistorter:
 
     def apply(self, rgb, k, distortion):
         import cv2
+        if np.isfinite(distortion).all() and not np.any(distortion):
+            return rgb  # Already rectified capture, preserving K and original pixels.
         key = (rgb.shape[:2], np.asarray(k).tobytes(), np.asarray(distortion).tobytes())
         if key != self.key:
             h, w = rgb.shape[:2]

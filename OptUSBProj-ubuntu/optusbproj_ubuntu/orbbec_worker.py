@@ -19,6 +19,7 @@ DEFAULT_PYTHON = Path.home() / "miniconda3/envs/orbbec336l/bin/python"
 
 class OrbbecWorker(QtCore.QThread):
     error = QtCore.Signal(str)
+    observation_backend = "orbbec"
 
     def __init__(self, python: Path = DEFAULT_PYTHON, *, fps=10., warmup=2., mode="rgbd", parent=None):
         super().__init__(parent)
@@ -75,10 +76,15 @@ class OrbbecWorker(QtCore.QThread):
             except subprocess.TimeoutExpired:
                 process.kill()
 
+    def capture_command(self, folder):
+        return [str(self.python), "-u", str(Path(__file__).with_name("orbbec_process.py")),
+                "--buffer", str(folder / "slot.bin"), "--mode", self.mode,
+                "--fps", str(self.fps), "--warmup", str(self.warmup)]
+
     def run(self):
         mapping = None
         if not self.python.is_file():
-            self.error.emit(f"Orbbec 环境解释器不存在：{self.python}")
+            self.error.emit(f"相机环境解释器不存在：{self.python}")
             return
         # Private directory prevents another user/process replacing the slot.
         shared_root = "/dev/shm" if Path("/dev/shm").is_dir() else None
@@ -86,10 +92,8 @@ class OrbbecWorker(QtCore.QThread):
             folder = Path(directory)
             with (folder / "stderr.log").open("w+") as log:
                 try:
-                    script = Path(__file__).with_name("orbbec_process.py")
                     self.process = subprocess.Popen(
-                        [str(self.python), "-u", str(script), "--buffer", str(folder / "slot.bin"),
-                         "--mode", self.mode, "--fps", str(self.fps), "--warmup", str(self.warmup)],
+                        self.capture_command(folder),
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                         text=True, bufsize=1, cwd=folder)
                     if self._stop_requested:
@@ -118,7 +122,7 @@ class OrbbecWorker(QtCore.QThread):
                             timing["host_event_parsed_mono_ns"] = parsed_ns
                             timing["host_bridge_mono_ns"] = time.monotonic_ns()
                             observation = CameraObservation(
-                                timing["host_received_mono_ns"], "orbbec", arrays[0], None, None,
+                                timing["host_received_mono_ns"], self.observation_backend, arrays[0], None, None,
                                 RGBDData(arrays[1], arrays[2], self.calibration, timing) if self.mode == "rgbd" else None,
                                 self.calibration, timing)
                             with self._lock:
@@ -139,7 +143,7 @@ class OrbbecWorker(QtCore.QThread):
                     code = self.process.wait(timeout=3)
                     if code and not reported and not self._stop_requested:
                         log.seek(0)
-                        self.error.emit(f"Orbbec 采集进程退出 {code}：{log.read()[-1500:]}")
+                        self.error.emit(f"相机采集进程退出 {code}：{log.read()[-1500:]}")
                 except Exception as exc:
                     if not self._stop_requested:
                         self.error.emit(f"RGB-D 接口失败：{exc}")

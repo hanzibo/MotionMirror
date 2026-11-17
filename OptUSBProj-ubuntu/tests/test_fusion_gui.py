@@ -30,6 +30,39 @@ class FusionGuiTests(TestCase):
     def setUpClass(cls):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
+    def test_calibrated_webcam_uses_sam_only_and_invalidates_reference_on_switch(self):
+        class Source:
+            def seen_devices(self, max_age=3):return {}
+            def close(self):pass
+        with TemporaryDirectory() as directory, patch.object(FusionWindow, 'start_camera'):
+            w=FusionWindow(Source(), Path(directory)/'settings.json', {}, {}, camera_source='calibrated_webcam')
+            w.poll_timer.stop()
+            try:
+                self.assertEqual(w.camera_source_combo.currentData(),'calibrated_webcam')
+                self.assertEqual(w.camera_capture_mode.currentData(),'rgb')
+                self.assertFalse(w.camera_capture_mode.isEnabled())
+                self.assertFalse(w.depth_preview.isEnabled())
+                with patch.object(w._camera_controller,'pose_factory') as factory:
+                    w.rgbd_pose_enabled.setChecked(True)
+                    factory.assert_not_called()
+                self.assertFalse(w.rgbd_pose_enabled.isChecked())
+                w.sam_source.setChecked(True)
+                w.pose_worker=Mock()
+                w.rgbd_pose_enabled.setChecked(True)
+                self.assertTrue(w.rgbd_pose_enabled.isChecked())
+                w.rgbd_pose_enabled.setChecked(False)
+                w.pose_worker.stop.assert_not_called()
+                w.sam_pose_runtime.ref=object()
+                epoch=w.vision_epoch
+                w.camera_source_combo.setCurrentIndex(w.camera_source_combo.findData('orbbec'))
+                self.assertIsNone(w.sam_pose_runtime.ref)
+                self.assertNotEqual(epoch,w.vision_epoch)
+                w.pose_worker.select_target.assert_called_once_with(None,'auto',w.vision_epoch)
+                self.assertTrue(w.camera_capture_mode.isEnabled())
+            finally:
+                w.pose_worker=None
+                w.close()
+
     def test_sam_observation_toggle_keeps_model_until_explicit_release(self):
         class FakeSource:
             def seen_devices(self, max_age=3):return {}

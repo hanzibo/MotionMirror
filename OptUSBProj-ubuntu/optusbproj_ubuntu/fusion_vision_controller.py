@@ -31,7 +31,7 @@ class FusionVisionController:
         window = self.window
         error=window._pose_change_error()
         if error:window.person_status.setText('人物未切换：'+error);return
-        if window.camera_source!='orbbec':return
+        if window.camera_source not in ('orbbec', 'calibrated_webcam'):return
         import uuid
         window.vision_epoch=uuid.uuid4().hex;window._vision_changed=True
         window.sam_pose_runtime.invalidate('人物／视觉会话变化，请重新采集纯 SAM 参考')
@@ -53,7 +53,7 @@ class FusionVisionController:
         window = self.window
         error=window._pose_change_error()
         if error:return error
-        if window.camera_source!='orbbec' or window.camera_worker is None:return '请先启动原相机采集会话'
+        if window.camera_source not in ('orbbec', 'calibrated_webcam') or window.camera_worker is None:return '请先启动原相机采集会话'
         if getattr(window.camera_worker,'capture_epoch',None)!=window._live_camera_epoch:return '相机采集会话已改变，需重新标定'
         if not window.rgbd_pose_enabled.isChecked() or window.pose_worker is None:return '请先开启三维视觉观测'
         item=window.person_combo.currentData()
