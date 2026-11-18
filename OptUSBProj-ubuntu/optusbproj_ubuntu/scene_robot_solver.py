@@ -31,6 +31,30 @@ class SceneSolver:
             for side in models
         }
 
+    def task(self, side, human, sample):
+        models, C = self.models, self.axes
+        human_rest, human_neutral = self.human_rest, self.human_neutral
+        directions=[C@v for v in human['directions']]
+        rotation=None
+        if human['hand'] is not None:
+            rotation=palm_target(C,human['hand'],human_rest[PART_BY_KEY[f'{side}_hand']][:3,:3],
+                models[side].tool_frame(models[side].neutral)[:3,:3],sample.get('palm_offsets',{}).get(side))
+        positions=None
+        if sample.get('task','positions')=='positions':
+            positions=position_targets(models[side],C,human_neutral[side],human['points'],
+                                       sample.get('scale','uniform'))
+        segment_rotations=None
+        if sample.get('segment_orientation',False):
+            human_zero={p:human_rest[PART_BY_KEY[f'{side}_{p}']][:3,:3]
+                        for p in ('upper_arm','forearm')}
+            segment_rotations=segment_targets(models[side],C,human['rotations'],human_zero)
+        return directions, rotation, positions, segment_rotations
+
+    def close(self):
+        if getattr(self, "curobo_adapter", None) is not None:
+            self.curobo_adapter.close()
+            self.curobo_adapter = None
+
     def solve(self, sample: SceneSnapshot, previous, arm_speed, wrist_speed, dt,
               *, step_override=None) -> SolveResult:
         models, C = self.models, self.axes
@@ -40,22 +64,16 @@ class SceneSolver:
         step=joint_steps(arm_speed,wrist_speed,dt) if step_override is None else np.asarray(step_override)
         if step.shape != (6,) or not np.isfinite(step).all() or np.any(step <= 0):
             raise ValueError('关节求解步长无效')
+        if sample.get('solver_mode') == 'curobo':
+            if sample.get('task', 'positions') != 'positions':
+                raise ValueError('cuRobo 当前仅支持肘腕位置任务')
+            if getattr(self, 'curobo_adapter', None) is None:
+                from .curobo_runtime import CuroboAdapter
+                self.curobo_adapter = CuroboAdapter(models, cancelled=getattr(self, 'cancelled', None))
+            return self.curobo_adapter.solve(self, sample, previous, step)
         for side,human in sample['sides'].items():
             side_start=self.clock()
-            directions=[C@v for v in human['directions']]
-            rotation=None
-            if human['hand'] is not None:
-                rotation=palm_target(C,human['hand'],human_rest[PART_BY_KEY[f'{side}_hand']][:3,:3],
-                    models[side].tool_frame(models[side].neutral)[:3,:3],sample.get('palm_offsets',{}).get(side))
-            positions=None
-            if sample.get('task','positions')=='positions':
-                positions=position_targets(models[side],C,human_neutral[side],human['points'],
-                                           sample.get('scale','uniform'))
-            segment_rotations=None
-            if sample.get('segment_orientation',False):
-                human_zero={p:human_rest[PART_BY_KEY[f'{side}_{p}']][:3,:3]
-                            for p in ('upper_arm','forearm')}
-                segment_rotations=segment_targets(models[side],C,human['rotations'],human_zero)
+            directions, rotation, positions, segment_rotations = self.task(side, human, sample)
             palm_targets[side]=rotation
             relative_targets[side]=(segment_rotations['forearm'].T@rotation
                 if rotation is not None and segment_rotations is not None else None)

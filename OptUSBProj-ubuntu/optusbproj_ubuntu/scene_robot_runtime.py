@@ -26,6 +26,7 @@ class SceneRuntime:
 
     def run(self):
         log = None
+        solver = None
         session = SceneSession(
             self.port, self.mailbox, self.hand_mailbox, self.report,
             self.interrupted, self.sleep_ms, bridge_factory=self.bridge_factory,
@@ -35,6 +36,7 @@ class SceneRuntime:
             models = session.models
             human_rest = PoseEngine().transforms(include_natural=False)
             solver = SceneSolver(models, C, human_rest, clock=self.clock)
+            solver.cancelled = self.interrupted
             config={'scene':session.bridge.data,'axes':C.tolist(),'neutral':{s:m.neutral.tolist() for s,m in models.items()},
                     'preview_limits':{s:[m.lower.tolist(),m.upper.tolist()] for s,m in models.items()},
                     'speed_deg_s':self.speed,'wrist_speed_deg_s':self.wrist_speed,
@@ -70,6 +72,8 @@ class SceneRuntime:
                 enabled,sample,generation=self.mailbox.get()
                 if enabled and sample and now-sample['at']<.25:
                     solve_start=self.clock()
+                    if sample.get('solver_mode') == 'curobo' and getattr(solver, 'curobo_adapter', None) is None:
+                        self.report({'diagnostic':'正在后台加载并预热 cuRobo；预热期间不发送运动目标'})
                     result = solver.solve(sample, previous, self.speed, self.wrist_speed, dt)
                     targets, errors = result.targets, result.errors
                     segment_errors, side_ms = result.segment_errors, result.side_ms
@@ -189,4 +193,7 @@ class SceneRuntime:
                     if log is not None:
                         log.close()
                 finally:
-                    session.close()
+                    try:
+                        if solver is not None: solver.close()
+                    finally:
+                        session.close()
