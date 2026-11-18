@@ -53,7 +53,7 @@ def build_task_options(dialog, layout):
     form = QtWidgets.QFormLayout(group)
     entries = {'task': ('任务', [('肘腕位置', 'positions'), ('骨段向量', 'vectors')]),
                'scale': ('长度换算', [('上臂／前臂分别缩放', 'segments'), ('统一比例', 'uniform')]),
-               'solver_mode': ('任务分配', [('臂段 → 手腕分层', 'staged'), ('六轴联合', 'joint')])}
+               'solver_mode': ('任务分配', [('臂段 → 手腕分层', 'staged'), ('六轴联合', 'joint'), ('cuRobo GPU 联合（实验；肘腕位置）', 'curobo')])}
     for key, (label, choices) in entries.items():
         widget = QtWidgets.QComboBox()
         for title, data in choices: widget.addItem(title, data)

@@ -1,5 +1,7 @@
 # OptUSBProj Ubuntu 版
 
+cuRobo 双臂离线实验见 [接入与比较](docs/CUROBO_EXPERIMENT.md)。[GUI／同源真机可选 GPU 后端](docs/CUROBO_GUI.md)已由操作者验证通过 CoppeliaSim 随动和真机控制流程。默认使用 CPU 后端。
+
 当前能力：人体模型的 15 个部件可分配 WT901WIFI；已接入穿戴/相机标定、四臂段 RGB-D 航向纠偏、X1 RViz FK/IK 预览及新机器人 CoppeliaSim 双臂/手指映射。设备通过热点向本机 UDP 1399 发数据。碰撞检查为实验性功能，精度改进目前暂停；上述链路不代表真机安全控制。早期 [重构计划](docs/REFACTOR_PLAN.md) 仅作阶段历史参考；当前结构、工具及验收见 [仓库指南](../docs/REPOSITORY_GUIDE.md)。
 
 实验性真机同源 IK 现可复用双 IMU 离散开合输入驱动每手五个协议量，默认关闭、逐指许可、独立手型 Checkpoint，与双臂共用串口线程。先读[真机五指操作与验收](../docs/REAL_ROBOT_HANDS.md)；仿真十五关节端点不能直接当作真机参数。

@@ -40,6 +40,11 @@ def build(spec):
             arm = prepare(arm)
         arm.previous = raw['previous'].copy()
         arms[side] = arm
+    gpu_arms = {s:a for s,a in arms.items() if a.task_config['solver_mode'] == 'curobo'}
+    if gpu_arms:
+        from .curobo_runtime import CuroboAdapter
+        adapter = CuroboAdapter({s:a.model for s,a in arms.items()})
+        for arm in gpu_arms.values(): arm.solver.curobo_adapter = adapter
     return arms
 
 
@@ -48,6 +53,33 @@ def solve_arms(arms, bilateral, payload):
         return next(iter(arms.values())).solve(payload)
     if set(payload) != set(arms):
         raise ValueError('双臂输入侧别与输出许可不一致')
+    if all(a.task_config['solver_mode'] == 'curobo' for a in arms.values()):
+        # Both arms are one GPU solve, not two isolated single-arm calls.
+        import numpy as np
+        from .scene_robot_solver import SceneSolver
+        first = next(iter(arms.values()))
+        owner = SceneSolver({s:a.model for s,a in arms.items()}, first.solver.axes, first.solver.human_rest)
+        owner.curobo_adapter = first.solver.curobo_adapter
+        human = deepcopy(payload)
+        for s,a in arms.items():
+            if not a.palm: human[s]['hand'] = None
+        sample = dict(first.task_config, sides=human,
+                      palm_offsets={s:a.offset for s,a in arms.items() if a.offset})
+        solved = owner.solve(sample, {s:a.previous for s,a in arms.items()},
+                             100., 100., 1., step_override=np.full(6, 2*np.pi))
+        target, errors = [], {}
+        for side in ('right','left'):
+            if side not in arms:
+                target.extend([90.]*6)
+                continue
+            arm = arms[side]
+            arm.previous = solved.targets[side].copy()
+            target.extend(arm.limits.to_command(arm.previous).tolist())
+            error, orient = solved.errors[side]
+            errors[side] = dict(position_error_mm=error*1000, orientation_error_deg=orient)
+        return dict(target=target, errors=errors,
+                    position_error_mm=max(e['position_error_mm'] for e in errors.values()),
+                    orientation_error_deg=None)
     target, errors = [], {}
     for side in ('right','left'):
         if side not in arms:
@@ -72,6 +104,7 @@ def _forbid_devices(event, args):
 
 def _owner(spec, requests, results):
     sys.addaudithook(_forbid_devices)
+    arms = {}
     try:
         arms = build(spec)
         results.send(('ready', None))
@@ -83,6 +116,7 @@ def _owner(spec, requests, results):
             result = solve_arms(arms, spec['bilateral'], payload)
             timing = dict(wall_ms=(time.monotonic_ns()-wall)/1e6,
                           thread_cpu_ms=(time.thread_time_ns()-cpu)/1e6,
+                          algorithm='curobo' if all(a.task_config['solver_mode']=='curobo' for a in arms.values()) else 'cpu',
                           success=True, arms={s:dict(getattr(a, 'last_solve_timing', {})) for s,a in arms.items()})
             results.send(('result', (sequence,result,timing)))
     except EOFError:
@@ -91,6 +125,7 @@ def _owner(spec, requests, results):
         try:results.send(('error', type(exc).__name__+': '+str(exc)))
         except (EOFError,OSError):pass
     finally:
+        for arm in arms.values(): arm.solver.close()
         requests.close();results.close()
 
 
@@ -101,7 +136,9 @@ class ProcessIK:
     it finishes, the worker takes its latest snapshot; it never replays a backlog.
     No process result grants motion or refreshes an input deadline by itself.
     """
-    def __init__(self, spec, *, startup_timeout=30., cancelled=None):
+    def __init__(self, spec, *, startup_timeout=None, cancelled=None):
+        if startup_timeout is None:
+            startup_timeout = 120. if any(a['task_config']['solver_mode']=='curobo' for a in spec['arms'].values()) else 30.
         self.provenance = deepcopy(spec['provenance'])
         self.cancelled = cancelled if cancelled is not None else threading.Event()
         self.closed = False

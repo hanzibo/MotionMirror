@@ -17,10 +17,12 @@ def shared_task_config(config=None):
     if (set(result) != set(DEFAULT_SHARED_TASK) or
             result['task'] not in ('positions', 'vectors') or
             result['scale'] not in ('uniform', 'segments') or
-            result['solver_mode'] not in ('staged', 'joint') or
+            result['solver_mode'] not in ('staged', 'joint', 'curobo') or
             not isinstance(result['segment_orientation'], bool) or
             not np.isfinite(result['segment_weight']) or not 0 <= result['segment_weight'] <= 1):
         raise ValueError('同源 IK 任务配置无效')
+    if result['solver_mode'] == 'curobo' and result['task'] != 'positions':
+        raise ValueError('cuRobo 当前仅支持肘腕位置任务')
     return deepcopy(result)
 
 

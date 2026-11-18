@@ -759,7 +759,8 @@ class RealRobotModesDialog(RealRobotDialog):
         super()._connect()
 
     def _process_backend(self):
-        return self._shared_mode() and self.ik_backend_combo.currentData() == 'process'
+        return self._shared_mode() and (self.ik_backend_combo.currentData() == 'process'
+            or self._task_config()['solver_mode'] == 'curobo')
 
     def _process_initial_ready(self, prepared):
         self.process_start.ready(prepared)
