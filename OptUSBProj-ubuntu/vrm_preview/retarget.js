@@ -8,6 +8,11 @@ for (const side of ['left', 'right']) {
   })) binding[`${side}_${part}`] = side + bone;
 }
 
+function palmFrame(dorsal, along) {
+  const side = new Vector3().crossVectors(dorsal, along);
+  return new Quaternion().setFromRotationMatrix(new Matrix4().makeBasis(dorsal, along, side));
+}
+
 export function createRetargeter(vrm) {
   const humanoid = vrm.humanoid;
   const root = humanoid.normalizedHumanBonesRoot;
@@ -28,6 +33,7 @@ export function createRetargeter(vrm) {
   const basis = new Quaternion().setFromRotationMatrix(new Matrix4().makeBasis(forward, left, up));
   const inverseBasis = basis.clone().invert();
 
+  const handReferences = new Map();
   for (const side of ['left', 'right']) {
     const upper = humanoid.getNormalizedBoneNode(side + 'UpperArm');
     const elbow = humanoid.getNormalizedBoneNode(side + 'LowerArm');
@@ -39,20 +45,23 @@ export function createRetargeter(vrm) {
     const parent = upper.parent.getWorldQuaternion(new Quaternion());
     upper.quaternion.premultiply(parent.clone().invert().multiply(swing).multiply(parent));
 
-    // If finger roots exist, point the thumb side forward in the arms-down reference.
-    const thumb = humanoid.getNormalizedBoneNode(side + 'ThumbMetacarpal');
+    const index = humanoid.getNormalizedBoneNode(side + 'IndexProximal');
     const little = humanoid.getNormalizedBoneNode(side + 'LittleProximal');
-    if (thumb && little) {
-      const palmAcross = thumb.getWorldPosition(new Vector3())
-        .sub(little.getWorldPosition(new Vector3())).projectOnPlane(down);
-      if (palmAcross.lengthSq() > 1e-8) {
-        palmAcross.normalize();
-        const angle = Math.atan2(down.dot(palmAcross.clone().cross(forward)), palmAcross.dot(forward));
-        const twist = new Quaternion().setFromAxisAngle(down, angle);
-        const wristParent = wrist.parent.getWorldQuaternion(new Quaternion());
-        wrist.quaternion.premultiply(wristParent.clone().invert().multiply(twist).multiply(wristParent));
-      }
-    }
+    if (!index || !little) continue;
+    const indexPosition = index.getWorldPosition(new Vector3());
+    const littlePosition = little.getWorldPosition(new Vector3());
+    const along = indexPosition.clone().lerp(littlePosition, 0.5)
+      .sub(wrist.getWorldPosition(new Vector3()));
+    const across = indexPosition.sub(littlePosition);
+    const dorsal = across.cross(along).multiplyScalar(side === 'left' ? 1 : -1);
+    if (along.lengthSq() < 1e-10 || dorsal.lengthSq() < 1e-12) continue;
+    const palm = palmFrame(dorsal.normalize(), along.normalize());
+    const wristWorld = wrist.getWorldQuaternion(new Quaternion());
+    const outward = left.clone().multiplyScalar(side === 'left' ? 1 : -1);
+    handReferences.set(wrist, {
+      forward: palmFrame(forward, down).multiply(palm.clone().invert()).multiply(wristWorld),
+      inward: palmFrame(outward, down).multiply(palm.clone().invert()).multiply(wristWorld),
+    });
   }
 
   // Cache the arms-down reference, including intermediate VRM bones.
@@ -68,12 +77,20 @@ export function createRetargeter(vrm) {
     bones.push(entry);
   });
   const delta = new Quaternion();
-  return (rotations) => {
+  const inverseParentReference = new Quaternion();
+  return (rotations, handNeutral = 'forward') => {
     for (const { node, parent, local, reference, world, part } of bones) {
       const value = rotations[part];
-      if (value) {
-        delta.fromArray(value).premultiply(basis).multiply(inverseBasis);
-        world.copy(delta).multiply(reference);
+      const handReference = handReferences.get(node)?.[handNeutral];
+      if (value || handReference) {
+        world.copy(handReference ?? reference);
+        if (value) {
+          delta.fromArray(value).premultiply(basis).multiply(inverseBasis);
+          world.premultiply(delta);
+        } else if (parent) {
+          // With no tracked hand, apply the same reference offset relative to its parent.
+          world.premultiply(inverseParentReference.copy(parent.reference).invert()).premultiply(parent.world);
+        }
         if (parent) node.quaternion.copy(parent.world).invert().multiply(world);
         else node.quaternion.copy(world);
       } else {

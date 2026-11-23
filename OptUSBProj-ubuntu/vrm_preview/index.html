@@ -12,7 +12,7 @@ header { position: fixed; top: 12px; left: 12px; right: 12px; display: flex;
   flex-wrap: wrap; gap: 8px; align-items: center; pointer-events: none; }
 header > * { border: 1px solid #536074; border-radius: 6px; background: #202733;
   color: inherit; padding: 6px 10px; }
-button { cursor: pointer; pointer-events: auto; font: inherit; }
+button, select { cursor: pointer; pointer-events: auto; font: inherit; }
 </style>
 <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
 <script defer src="dist/viewer.js"></script>
@@ -21,6 +21,12 @@ button { cursor: pointer; pointer-events: auto; font: inherit; }
 <canvas id="stage" aria-label="VRM 人物预览"></canvas>
 <header>
   <button id="reset" type="button">正面视角</button>
+  <label>手掌零位
+    <select id="hand-neutral" title="与实际采集的手背 IMU 参考保持一致">
+      <option value="forward">手背朝前</option>
+      <option value="inward">掌心朝内</option>
+    </select>
+  </label>
   <span id="model" role="status">正在连接姿态源…</span>
   <span id="pose" role="status"></span>
 </header>

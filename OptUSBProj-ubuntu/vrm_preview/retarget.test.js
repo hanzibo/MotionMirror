@@ -23,7 +23,9 @@ for (const version of ['0', '1']) {
       const shoulder = add(side + 'Shoulder', chest, x * .12, 0, 0);
       const upper = add(side + 'UpperArm', shoulder, x * .06, 0, 0);
       const forearm = add(side + 'LowerArm', upper, x * .25, 0, 0);
-      add(side + 'Hand', forearm, x * .22, 0, 0);
+      const hand = add(side + 'Hand', forearm, x * .22, 0, 0);
+      add(side + 'IndexProximal', hand, x * .08, -.03, .02);
+      add(side + 'LittleProximal', hand, x * .06, .02, -.02);
       const thigh = add(side + 'UpperLeg', hips, x * .1, 0, 0);
       const calf = add(side + 'LowerLeg', thigh, 0, -.4, 0);
       add(side + 'Foot', calf, 0, -.4, 0);
@@ -43,6 +45,37 @@ for (const version of ['0', '1']) {
     apply({});
     assert.ok(direction('leftUpperArm', 'leftLowerArm').distanceTo(down) < 1e-6);
     assert.ok(direction('rightUpperArm', 'rightLowerArm').distanceTo(down) < 1e-6);
+
+    const pos = (name) => bones[name].getWorldPosition(new Vector3());
+    function palm(side) {
+      const index = pos(side + 'IndexProximal');
+      const little = pos(side + 'LittleProximal');
+      const along = index.clone().lerp(little, 0.5).sub(pos(side + 'Hand')).normalize();
+      const dorsal = index.sub(little).cross(along).normalize().multiplyScalar(side === 'left' ? 1 : -1);
+      return { along, dorsal };
+    }
+    for (const side of ['left', 'right']) {
+      assert.ok(palm(side).along.distanceTo(down) < 1e-6);
+      assert.ok(palm(side).dorsal.distanceTo(forward) < 1e-6);
+    }
+    apply({}, 'inward');
+    assert.ok(palm('left').dorsal.distanceTo(new Vector3(facing, 0, 0)) < 1e-6);
+    assert.ok(palm('right').dorsal.distanceTo(new Vector3(-facing, 0, 0)) < 1e-6);
+
+    // The hand IMU is an absolute delta, even when the SAM forearm rotates separately.
+    for (const [axis, targetAxis] of [
+      [new Vector3(0, 1, 0), new Vector3(facing, 0, 0)],
+      [new Vector3(1, 0, 0), forward],
+      [new Vector3(0, 0, 1), new Vector3(0, 1, 0)],
+    ]) {
+      const wristMotion = new Quaternion().setFromAxisAngle(axis, 0.55).toArray();
+      apply({ left_upper_arm: frontRaise, left_forearm: frontRaise, left_hand: wristMotion,
+        right_forearm: frontRaise, right_hand: wristMotion });
+      for (const side of ['left', 'right']) {
+        assert.ok(palm(side).along.distanceTo(down.clone().applyAxisAngle(targetAxis, 0.55)) < 1e-6);
+        assert.ok(palm(side).dorsal.distanceTo(forward.clone().applyAxisAngle(targetAxis, 0.55)) < 1e-6);
+      }
+    }
 
     apply({ torso: frontRaise, left_upper_arm: frontRaise, left_forearm: neutral,
       right_upper_arm: neutral, right_forearm: neutral });

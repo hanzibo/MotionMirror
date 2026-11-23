@@ -55,6 +55,9 @@ function start(bridge) {
   loader.register((parser) => new VRMLoaderPlugin(parser, { springBonePlugin: { name: 'VRMSpringBoneLoaderPlugin', afterRoot() {} } }));
   let avatar;
   let retarget;
+  let rotations = {};
+  const neutral = document.getElementById('hand-neutral');
+  neutral.onchange = () => retarget?.(rotations, neutral.value);
   let loadId = 0;
   let sequence = -1;
   let inFlight = false;
@@ -86,6 +89,7 @@ function start(bridge) {
       scene.add(vrm.scene);
       avatar = vrm;
       retarget = apply;
+      retarget(rotations, neutral.value);
       sequence = -1;
       reset(Math.max(0.5, height));
       // Skinned meshes use their rest-pose bounds, which can clip moved limbs.
@@ -112,7 +116,10 @@ function start(bridge) {
         if (!raw) return;
         const frame = JSON.parse(raw);
         sequence = frame.seq;
-        if (frame.rotations) retarget(frame.rotations);
+        if (frame.rotations) {
+          rotations = frame.rotations;
+          retarget(rotations, neutral.value);
+        }
         poseStatus.textContent = [frame.source, frame.status].filter(Boolean).join(' · ');
       });
     }
