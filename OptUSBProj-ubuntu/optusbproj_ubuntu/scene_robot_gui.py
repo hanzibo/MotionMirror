@@ -9,7 +9,7 @@ from .scene_environment import DEFAULT_INSTALL,DEFAULT_SCENE,EnvironmentAction,l
 from .scene_hand import HandMailbox
 from .scene_robot_runtime import SceneRuntime
 # Compatibility exports for existing callers and tests.
-from .sam_pose_runtime import selected_sample
+from .sam_pose_runtime import SamFrameUnavailable, SamObservationStale, selected_sample
 from .scene_robot_state import (
     Mailbox, dispatch_reason, joint_step, joint_steps, cycle_wait_ms,
     StaleImuInput, temporary_imu_gap, pose_sample,
@@ -158,10 +158,13 @@ class SceneRobotDialog(QtWidgets.QDialog):
         hand_stop=QtWidgets.QPushButton('停止左右手指输出（保持当前位置）')
         hand_stop.clicked.connect(self.stop_hands);layout.addWidget(hand_stop)
         self.start=QtWidgets.QPushButton('启动所选手臂跟随');self.start.setEnabled(False)
+        self.demo_hold=QtWidgets.QCheckBox('演示模式：SAM 断流减速保持／手背 IMU 断流保持掌向')
+        self.demo_hold.setToolTip('适用于纯 SAM 和 SAM＋手背 IMU。Fast SAM 重新确认单人后可自动恢复；'
+                                  '缺少单人确认的方案需手动重启随动。混合模式请让原佩戴者留在画面内。')
         self.stop=QtWidgets.QPushButton('停止双臂发送 · 保持角度（手指独立）')
         self.export=QtWidgets.QPushButton('导出本次运动学配置与参考（诊断 JSON）')
         self.export.setEnabled(False)
-        for w in (self.connect_button,self.start,self.stop):layout.addWidget(w)
+        for w in (self.connect_button,self.demo_hold,self.start,self.stop):layout.addWidget(w)
         diagnostic_layout.addWidget(self.export)
         self.status=QtWidgets.QLabel('未连接。启动后可能逐步移向人体姿态；本版无碰撞保护。')
         self.status.setWordWrap(True);layout.addWidget(self.status)
@@ -247,7 +250,7 @@ class SceneRobotDialog(QtWidgets.QDialog):
         for widgets in self.palm_offset_controls.values():
             for w in widgets:w.setEnabled(not running)
         for w in (self.left,self.right,self.lhand,self.rhand,self.manual,self.task,self.scale,self.solver_mode,
-                  self.segment_orientation,self.segment_weight):w.setEnabled(not running)
+                  self.segment_orientation,self.segment_weight,self.demo_hold):w.setEnabled(not running)
         self.start.setEnabled(self.connected and not running)
 
     def show_hand_config(self):
@@ -339,6 +342,11 @@ class SceneRobotDialog(QtWidgets.QDialog):
         return {s:{'enabled':widgets[0].isChecked(),'axis':widgets[1].currentText(),'degrees':widgets[2].value()}
                 for s,widgets in getattr(self,'palm_offset_controls',{}).items()}
 
+    def visual_demo_enabled(self):
+        option = getattr(self, 'demo_hold', None)
+        return (option is not None and option.isChecked()
+                and getattr(self.viewer, 'motion_source', 'imu') in ('sam', 'sam_hand_imu'))
+
     def begin(self):
         from .imu_configuration import pending_setting_reason
         if reason := pending_setting_reason(self.viewer):
@@ -350,8 +358,12 @@ class SceneRobotDialog(QtWidgets.QDialog):
                     or (getattr(physical, 'busy', False) and physical._shared_mode())):
                 raise ValueError('真机同源控制占用仿真；请先停止同源控制并关闭镜像')
             sides,hands=self.selected()
-            data,self.signature=selected_sample(self.viewer,sides,hands,self.manual.isChecked())
-            data.update(task=self.task.currentData(),scale=self.scale.currentData(),
+            demo = self.visual_demo_enabled()
+            data,self.signature=selected_sample(self.viewer,sides,hands,self.manual.isChecked(),
+                                                hold_stale_hands=demo, demo_visual_hold=demo)
+            if demo:
+                import ruckig  # Validate the opt-in trajectory dependency before enabling output.
+            data.update(visual_demo=demo, task=self.task.currentData(),scale=self.scale.currentData(),
                         solver_mode=self.solver_mode.currentData(),
                         palm_offsets=self.palm_offsets(),
                         segment_orientation=self.segment_orientation.isChecked() and self.segment_weight.value()>0,
@@ -359,7 +371,11 @@ class SceneRobotDialog(QtWidgets.QDialog):
             self.mailbox.resume(data);self.controls(True);self.timer.start()
             self.last_sample_at=data['at']
             self.input_gap=False
-            self.status.setText('跟随中；输入超过 250 ms 保持，1 s 内恢复可自动继续；持续断流或标定变化需重新启动')
+            if demo:
+                self.status.setText('演示随动中；SAM 断流时减速保持。' +
+                    ('确认单人后自动恢复。' if data.get('sam_single_person') else '恢复画面后请手动重启随动。'))
+            else:
+                self.status.setText('跟随中；输入超过 250 ms 保持，1 s 内恢复可自动继续；持续断流或标定变化需重新启动')
         except Exception as exc:self.status.setText(str(exc))
 
     def on_visual_pose(self):
@@ -367,14 +383,23 @@ class SceneRobotDialog(QtWidgets.QDialog):
         if self.timer.isActive() and self.viewer.motion_source in ('sam', 'sam_hand_imu'):
             self.sample()
 
+    def on_sam_frame_unavailable(self, reason, *, invalid_frame_ns=None):
+        if self.timer.isActive() and self.visual_demo_enabled():
+            entering = self.mailbox.read()[3] is None
+            self.mailbox.hold_visual(reason, invalid_frame_ns)
+            if entering:
+                self.status.setText('SAM 观测中断，进入保持：'+reason)
+
     def sample(self):
+        demo = SceneRobotDialog.visual_demo_enabled(self)
         try:
             sides,hands=self.selected()
-            data,signature=selected_sample(self.viewer,sides,hands,self.manual.isChecked())
+            data,signature=selected_sample(self.viewer,sides,hands,self.manual.isChecked(),
+                                           hold_stale_hands=demo, demo_visual_hold=demo)
             if signature!=self.signature:raise ValueError('设备分配、姿态模式或标定已改变，请重新启动')
             data['gui_interval_ms']=(data['at']-self.last_sample_at)*1000
             self.last_sample_at=data['at']
-            data.update(task=self.task.currentData(),scale=self.scale.currentData(),
+            data.update(visual_demo=demo, task=self.task.currentData(),scale=self.scale.currentData(),
                         solver_mode=self.solver_mode.currentData() if hasattr(self,'solver_mode') else 'staged',
                         palm_offsets=SceneRobotDialog.palm_offsets(self),
                         segment_orientation=self.segment_orientation.isChecked() and self.segment_weight.value()>0,
@@ -386,6 +411,10 @@ class SceneRobotDialog(QtWidgets.QDialog):
                 source=getattr(self.viewer,'source',None)
                 if hasattr(source,'diagnostic_event'):source.diagnostic_event('follow_input_resumed')
         except Exception as exc:
+            if demo and (isinstance(exc, SamFrameUnavailable)
+                         or (isinstance(exc, SamObservationStale) and exc.age > .25)):
+                self.on_sam_frame_unavailable(str(exc))
+                return
             if temporary_imu_gap(exc):
                 self.mailbox.set(True,None)
                 self.status.setText('短暂姿态断流：保持当前角度，等待自动恢复；'+str(exc))
@@ -417,6 +446,8 @@ class SceneRobotDialog(QtWidgets.QDialog):
                 for s,r in active.items():
                     if r['source']=='gesture':gesture.panels[s].scene_status.setText('CoppeliaSim 已回读该侧十五关节；按配置端点过渡中')
         if 'diagnostic' in data:self.diagnostic.setText('时序诊断：'+data['diagnostic'])
+        if 'visual_demo_status' in data and self.timer.isActive() and not self.mailbox.blocked:
+            self.status.setText(data['visual_demo_status'])
         if data.get('recovering'):
             self.stop_hands()
             self.connected=False;self.halt(reason='通信超时，正在恢复连接')

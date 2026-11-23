@@ -12,6 +12,7 @@ from .real_robot_arm_worker import ArmIKWorker
 from .real_robot_protocol import ARM_LIMITS, decode
 from .scene_robot_state import pose_sample, StaleImuInput
 from .real_robot_source import read_visual_sample, input_deadline, source_timing
+from .sam_pose_runtime import SamFrameUnavailable
 from .real_robot_start_diagnostics import snapshot as start_snapshot, delta_text
 from .real_robot_timing import observe as observe_input_timing
 from .real_robot_shared import SharedArmIK, SharedArmControl
@@ -227,7 +228,9 @@ class RealRobotModesDialog(RealRobotDialog):
         if getattr(self.viewer, 'motion_source', 'imu') in ('sam', 'sam_hand_imu'):
             if not self._shared_mode():
                 raise ValueError('视觉／混合姿态请使用左臂或双臂仿真同源 IK 模式')
-            sample, signature = read_visual_sample(self.viewer, sides, self._task_config())
+            sample, signature = read_visual_sample(
+                self.viewer, sides, self._task_config(),
+                hold_stale_hands=self.task_widgets['hold_stale_hands'].isChecked())
         else:
             sample, signature = pose_sample(self.viewer.engine, sides, sides, self.manual.isChecked())
         payload = sample['sides'] if self._bilateral_mode() else sample['sides']['left']
@@ -445,6 +448,9 @@ class RealRobotModesDialog(RealRobotDialog):
         for widget in (*self.task_widgets.values(), self.shared_palm, self.shared_offset, self.shared_offset_axis,
                        self.shared_offset_angle, self.shared_offset_copy, self.mirror_check):
             widget.setEnabled(not self.busy and self.ik_worker is None)
+        hold = self.task_widgets.get('hold_stale_hands')
+        if hold is not None:
+            hold.setEnabled(hold.isEnabled() and getattr(self.viewer, 'motion_source', None) == 'sam_hand_imu')
         self.follow_button.setEnabled(self.busy and self.shared_phase == 'await_confirmation'
                                       and self.shared_control_mode == 'active'
                                       and self.arm_capture is not None and self.safety.isChecked())
@@ -559,9 +565,11 @@ class RealRobotModesDialog(RealRobotDialog):
                 self.arm_history.popleft()
             visual_age = self.input_timing.get('visual_age_ms')
             imu_age = max(sample['device_ages_ms'].values(), default=0.)
+            held = '、'.join('左手背' if side == 'left' else '右手背' for side in sample.get('held_hands', ()))
+            hold_text = f'；{held}断流，保持最后姿态' if held else ''
             self.input_label.setText(
                 (f"{sample.get('source_kind')} · 图像年龄 {visual_age:.0f} ms · " if visual_age is not None else '') +
-                f'{len(sample["device_ages_ms"])} 台 IMU，最大年龄 {imu_age:.0f} ms；掌向参与各侧 5/6')
+                f'{len(sample["device_ages_ms"])} 台 IMU，最大年龄 {imu_age:.0f} ms；掌向参与各侧 5/6{hold_text}')
             if self.busy and self.arm_capture is not None and signature == self.arm_capture[2] and self.ik_worker is not None:
                 self._submit_arm_sample(side, deadline)
             self._arm_event('arm_input_timing', valid=True, deadline=deadline, **self.input_timing)
@@ -576,7 +584,9 @@ class RealRobotModesDialog(RealRobotDialog):
             self.arm_sample = None
             self.arm_history.clear()
             self.input_label.setText(f'姿态输入无效：{exc}')
-            if self.busy and not (isinstance(exc, StaleImuInput) and .25 < exc.age):
+            if isinstance(exc, SamFrameUnavailable):
+                self.on_sam_frame_unavailable(str(exc))
+            elif self.busy and not (isinstance(exc, StaleImuInput) and .25 < exc.age):
                 self._pause(str(exc))
         if self.auto_start is not None:
             self.auto_start.tick()
@@ -585,7 +595,18 @@ class RealRobotModesDialog(RealRobotDialog):
     def _submit_arm_sample(self, side, deadline):
         if self._shared_mode() and self.shared_phase != 'following':
             self._pose_guard(self.arm_capture[0], side, '过渡期间人体超差')
+        if (self.task_widgets['hold_stale_hands'].isChecked()
+                and self.input_timing.get('sam_single_person')
+                and self.input_timing.get('source_kind') == 'sam_hand_imu'):
+            self.worker.note_visual_ready(self.input_timing['source_frame_ns'])
         self.ik_worker.submit(side, deadline, self.input_timing)
+
+    def on_sam_frame_unavailable(self, reason, *, invalid_frame_ns=None):
+        if (self.busy and self.worker is not None and self.arm_capture is not None
+                and self.viewer.motion_source == 'sam_hand_imu'
+                and self.task_widgets['hold_stale_hands'].isChecked()
+                and (self.auto_start is None or not self.auto_start.pending)):
+            self.worker.request_visual_hold(reason, invalid_frame_ns=invalid_frame_ns)
 
     def _capture(self):
         if self.end_session is not None and self.end_session.await_home:
@@ -714,15 +735,20 @@ class RealRobotModesDialog(RealRobotDialog):
             worker.failed.connect(self._ik_failed)
             worker.finished.connect(self._ik_finished)
             self.arm_configuration = limits
+            visual_demo_hold = (self.task_widgets['hold_stale_hands'].isChecked()
+                                and self.input_timing.get('source_kind') == 'sam_hand_imu'
+                                and self.input_timing.get('sam_single_person') is True)
             self.worker.recorder.record('arm_model', provenance=solver.provenance,
                                         mapping='protocol = 90 + sign * degrees(scene_q)', measured=False,
                                         task_mode='simulation_shared' if self._shared_mode() else 'relative',
                                         source_kind=getattr(self.viewer, 'motion_source', 'imu'),
+                                        visual_demo_hold=visual_demo_hold,
                                         task_config=self._task_config() if self._shared_mode() else None,
                                         palm= self.shared_palm.isChecked() if self._shared_mode() else True,
                                         palm_offset=({'left':self._palm_offset(),'right':self._right_offset()}
                                                      if self._bilateral_mode() else self._palm_offset()) if self._shared_mode() else None)
-            self.worker.begin_control(control, control.q0.tolist(), self.arm_sample[1])
+            self.worker.begin_control(control, control.q0.tolist(), self.arm_sample[1],
+                                      **({'visual_demo_hold': True} if visual_demo_hold else {}))
             self.ik_worker = worker
             self.busy = True
             worker.start()
@@ -784,6 +810,9 @@ class RealRobotModesDialog(RealRobotDialog):
             if signature != self.arm_capture[2]:
                 raise ValueError('设备分配 / 归零 / 穿戴映射已变化')
         except Exception as exc:
+            if isinstance(exc, SamFrameUnavailable):
+                self.on_sam_frame_unavailable(str(exc))
+                return
             if isinstance(exc, StaleImuInput) and .25 < exc.age:
                 self._arm_event('arm_ik_gui_discard', reason='current_input_stale',
                                 deadline=result['deadline'], timing=result.get('timing'))
@@ -856,12 +885,16 @@ class RealRobotModesDialog(RealRobotDialog):
             self.origin = self.last_frame
             self.arm_capture = None
             self.safety.setChecked(False)
-        if not self._display_due('progress', (state['mode'], self.shared_phase)):
+        if not self._display_due('progress', (state['mode'], self.shared_phase, state.get('visual_stopped'))):
             self._controls()
             return
-        self.status.setText({'active':'勾选轴随动（指令，不是实际角度）', 'braking':'参与轴统一指令侧减速',
-                             'gap':'输入短暂中断：减速等待有效新解（最多额外 250 ms）',
-                             'paused':'已暂停；重新确认安全并采集参考'}[state['mode']]+ '\n' +
+        status = {'active':'勾选轴随动（指令，不是实际角度）', 'braking':'参与轴统一指令侧减速',
+                  'gap':'输入短暂中断：减速等待有效新解（最多额外 250 ms）',
+                  'paused':'已暂停；重新确认安全并采集参考'}[state['mode']]
+        if state.get('visual_hold'):
+            status = ('已保持停止指令角，等待有效单人姿态与新 IK' if state['visual_stopped']
+                      else 'SAM 观测中断，按随动限加速度减速')
+        self.status.setText(status + '\n' +
             '\n'.join(f'{name}: {state["command"][i]:.2f}° → {state["target"][i]:.2f}°；'
                       f'v={state["velocity"][i]:.1f}，a={state["acceleration"][i]:.1f}；'
                       + ('允许输出' if state['enabled'][i] else '冻结') for i,name in enumerate(state.get('names', ('L1','L2','L3','L4','L5','L6')))) + '\n'+state.get('reason',''))

@@ -4,7 +4,7 @@ Snapshot creation runs on the GUI thread; published arrays are copied.
 """
 import threading
 import time
-from typing import NotRequired, TypedDict
+from typing import NamedTuple, NotRequired, TypedDict
 import numpy as np
 from .skeleton import PART_BY_KEY
 from .core.contracts import (DirectionVector, PointMeters, RotationMatrix,
@@ -49,6 +49,11 @@ def cycle_wait_ms(start,now):
     return max(0,int((NOMINAL_TICK_S-(now-start))*1000))
 
 
+class VisualHold(NamedTuple):
+    after_frame_ns: int
+    reason: str
+
+
 class Mailbox:
     def __init__(self):
         self.lock=threading.Lock()
@@ -59,11 +64,14 @@ class Mailbox:
         self.generation=0
         self.blocked=False
         self.stop_reason='尚未启动'
+        self.visual_hold=None
     def set(self,enabled,sample: SceneSnapshot | None=None,reason=None):
         with self.lock:
             if enabled and self.blocked:return
             if self.enabled != enabled:
                 self.generation+=1
+            if not enabled:
+                self.visual_hold=None
             self.enabled=enabled
             self.sample=self._stamp(sample)
             if reason is not None:self.stop_reason=reason
@@ -71,11 +79,35 @@ class Mailbox:
     def pause(self):
         with self.lock:
             self.blocked=True;self.enabled=False;self.sample=None;self.generation+=1
+            self.visual_hold=None
             self._notify()
     def resume(self,sample):
         with self.lock:
             self.blocked=False;self.enabled=True;self.sample=self._stamp(sample);self.generation+=1
+            self.visual_hold=None
             self._notify()
+    def hold_visual(self, reason, invalid_frame_ns=None):
+        with self.lock:
+            if not self.enabled or self.blocked:
+                return
+            if self.visual_hold is None or self.sample is not None:
+                # Invalidate any solve already in flight when vision drops.
+                self.generation+=1
+            cutoff = time.monotonic_ns() if self.visual_hold is None else self.visual_hold.after_frame_ns
+            if invalid_frame_ns is not None:
+                cutoff = max(cutoff, invalid_frame_ns)
+            self.visual_hold = VisualHold(cutoff, reason)
+            self.sample=None
+            self._notify()
+    def finish_visual_hold(self, generation):
+        with self.lock:
+            if self.generation != generation:
+                return False
+            self.visual_hold=None
+            return True
+    def read(self):
+        with self.lock:
+            return self.enabled,self.sample,self.generation,self.visual_hold
     def _notify(self):
         self.revision+=1
         self.changed.notify_all()

@@ -20,6 +20,7 @@ from optusbproj_ubuntu.real_robot_protocol import encode, decode
 from optusbproj_ubuntu.real_robot_transport import ElbowSerialWorker
 from optusbproj_ubuntu.real_robot_recording import Recorder
 from optusbproj_ubuntu.scene_robot_state import StaleImuInput
+from optusbproj_ubuntu.sam_pose_runtime import SamFrameUnavailable
 
 APP = QApplication.instance() or QApplication([])
 BASE = encode([90.]*15,[0]*10)
@@ -85,6 +86,32 @@ class VisualPhysicalTests(unittest.TestCase):
             with self.assertRaises(ValueError):input_deadline(dict(sample,device_ages_ms={'H':bad}),10)
         with self.assertRaises(ValueError):input_deadline(dict(sample,at=float('nan')),10)
 
+    def test_demo_hold_keeps_the_last_palm_and_only_the_camera_deadline(self):
+        d = self.dialog
+        hold = d.task_widgets['hold_stale_hands']
+        self.assertFalse(hold.isChecked())
+        self.refresh()
+        before, strict_signature, _ = d._read_arm_sample()
+        self.engine.received_at['right'] -= 60
+        with self.assertRaises(StaleImuInput):
+            d._read_arm_sample()
+
+        hold.setChecked(True)
+        held, demo_signature, _ = d._read_arm_sample()
+        self.assertNotEqual(strict_signature, demo_signature)
+        self.assertEqual(held['held_hands'], ['right'])
+        self.assertGreater(held['device_ages_ms']['right_hand'], 60_000)
+        np.testing.assert_allclose(held['sides']['right']['hand'], before['sides']['right']['hand'])
+        self.assertAlmostEqual(input_deadline(held), held['at'] + .25)
+
+        self.refresh()
+        recovered, recovered_signature, _ = d._read_arm_sample()
+        self.assertEqual(demo_signature, recovered_signature)
+        self.assertEqual(recovered['held_hands'], [])
+        self.e.captured_mono_ns -= 1_000_000_000
+        with self.assertRaises(StaleImuInput):
+            d._read_arm_sample()
+
     def test_reference_and_configuration_changes_invalidate_signature(self):
         d=self.dialog;_,sig,_=d._read_arm_sample()
         self.refresh();self.assertEqual(sig,d._read_arm_sample()[1])
@@ -94,6 +121,23 @@ class VisualPhysicalTests(unittest.TestCase):
         self.assertNotEqual(sig,d._read_arm_sample()[1])
         self.engine.epochs['left']='changed'
         with self.assertRaisesRegex(ValueError,'参考'):d._read_arm_sample()
+
+    def test_demo_rejects_invalid_fast_frame_before_the_old_frame_expires(self):
+        d = self.dialog
+        d.task_widgets['hold_stale_hands'].setChecked(True)
+        self.e.diagnostics['sam_single_person'] = True
+        self.refresh()
+        invalid_ns = self.e.captured_mono_ns + 1
+        self.assertTrue(self.visual.note_unavailable(self.visual.epoch, invalid_ns, '多人'))
+        with self.assertRaisesRegex(SamFrameUnavailable, '多人'):
+            d._read_arm_sample()
+        self.refresh()
+        self.assertFalse(self.visual.note_unavailable(self.visual.epoch, invalid_ns, '迟到的多人结果'))
+        sample, _, _ = d._read_arm_sample()
+        self.assertTrue(sample['sam_single_person'])
+        self.e.captured_mono_ns -= 500_000_000
+        with self.assertRaisesRegex(SamFrameUnavailable, '过期'):
+            d._read_arm_sample()
 
     def test_same_scene_objective_and_seed_gives_same_command(self):
         d=self.dialog;sample,_,_=d._read_arm_sample()
@@ -175,7 +219,15 @@ class VisualPhysicalTests(unittest.TestCase):
             d.worker=None;d.connected=False
 
     def test_virtual_uart_hybrid_follow_and_visual_loss_brakes_despite_fresh_imus(self):
+        self._virtual_uart_visual_loss(demo=False)
+
+    def test_virtual_uart_demo_holds_then_recovers_single_person(self):
+        self._virtual_uart_visual_loss(demo=True)
+
+    def _virtual_uart_visual_loss(self, *, demo):
         d=self.dialog;master,slave=pty.openpty()
+        self.e.diagnostics['sam_single_person'] = True
+        d.task_widgets['hold_stale_hands'].setChecked(demo)
         updater=__import__('PySide6.QtCore',fromlist=['QTimer']).QTimer()
         updater.setInterval(20);updater.timeout.connect(self.refresh)
         try:
@@ -200,6 +252,20 @@ class VisualPhysicalTests(unittest.TestCase):
                 # Keep high-frequency hands fresh while freezing camera capture time.
                 updater.timeout.disconnect(self.refresh)
                 updater.timeout.connect(lambda:[self.engine.received_at.__setitem__(s,time.monotonic()) for s in ('left','right')])
+                if demo:
+                    self.assertTrue(self.visual.note_unavailable(self.visual.epoch, time.monotonic_ns(), '多人'))
+                    d.on_sam_frame_unavailable('多人')
+                    wait_for(lambda:bool(w.last_state and w.last_state.get('visual_stopped')))
+                    held_frame = writes[-1]
+                    until = time.monotonic() + .65
+                    first_hold_frame = len(writes)
+                    wait_for(lambda:time.monotonic() >= until)
+                    self.assertTrue(d.busy and d.safety.isChecked(), (w.input_snapshot(), d.status.text()))
+                    self.assertGreater(len(writes), first_hold_frame)
+                    self.assertTrue(all(frame == held_frame for frame in writes[first_hold_frame:]))
+                    updater.timeout.connect(self.refresh)
+                    wait_for(lambda:w.input_snapshot()['mode'] == 'active')
+                    d._pause('用户暂停')
                 wait_for(lambda:not d.busy and d.ik_worker is None)
                 self.assertFalse(d.safety.isChecked())
                 for frame in writes:
@@ -209,7 +275,12 @@ class VisualPhysicalTests(unittest.TestCase):
                 d._disconnect();wait_for(lambda:d.worker is None)
                 rows=[json.loads(line) for line in (Path(tmp)/'control.jsonl').read_text().splitlines()]
                 self.assertTrue(any(r['event']=='arm_ik' and r['timing']['input_timing']['source_kind']=='sam_hand_imu' for r in rows))
-                self.assertTrue(any(r['event']=='input_timeout' for r in rows))
+                events = {r['event'] for r in rows}
+                if demo:
+                    self.assertTrue({'visual_hold_started', 'visual_hold_recovered'} <= events)
+                    self.assertNotIn('input_timeout', events)
+                else:
+                    self.assertIn('input_timeout', events)
                 self.assertTrue(any(r['event']=='paused' for r in rows))
         finally:
             updater.stop();d.timer.stop();d._disconnect()

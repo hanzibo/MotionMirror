@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 import numpy as np
 import test_sam_visual_preview as visual_fixture
-from optusbproj_ubuntu.sam_pose_runtime import SamPoseRuntime, selected_sample
+from optusbproj_ubuntu.sam_pose_runtime import SamFrameUnavailable, SamObservationStale, SamPoseRuntime, selected_sample
 from optusbproj_ubuntu.sam_visual_preview import JOINTS
 from optusbproj_ubuntu.scene_robot_state import StaleImuInput, sides_from_transforms
 from optusbproj_ubuntu.pose import PoseEngine
@@ -27,6 +27,19 @@ def prepared():
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_visual_demo_distinguishes_capture_timeout_and_fast_invalid_frame(self):
+        runtime, estimate = prepared()
+        captured = estimate.captured_mono_ns
+        with self.assertRaises(SamObservationStale) as stale:
+            runtime.sample(['left'], [], now=captured / 1e9 + 1.038, demo_hold=True)
+        self.assertAlmostEqual(stale.exception.age, 1.038)
+
+        estimate.diagnostics['sam_single_person'] = True
+        runtime.note_unavailable(runtime.epoch, captured + 1, '检测到多人')
+        viewer = SimpleNamespace(motion_source='sam', sam_pose_runtime=runtime)
+        with self.assertRaisesRegex(SamFrameUnavailable, '检测到多人'):
+            selected_sample(viewer, ['left'], [], demo_visual_hold=True)
+
     def test_same_pose_contract_without_imus_and_no_timestamp_renewal(self):
         r,e=prepared()
         viewer=SimpleNamespace(motion_source='sam',replay_mode=False,sam_pose_runtime=r)

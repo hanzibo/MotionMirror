@@ -9,6 +9,7 @@ from .scene_robot_state import dispatch_reason, cycle_wait_ms
 from .scene_robot_solver import SceneSolver
 from .scene_robot_session import SceneSession
 from .scene_robot_log import SceneLog, SceneDiagnostics
+from .scene_demo_motion import SceneDemoMotion
 from .wrist_diagnostics import WristDiagnostics
 from .x1_live import MAX_JOINT_STEP_DEG, MAX_JOINT_SPEED_DEG_S, NOMINAL_TICK_S
 
@@ -41,6 +42,7 @@ class SceneRuntime:
                     'preview_limits':{s:[m.lower.tolist(),m.upper.tolist()] for s,m in models.items()},
                     'speed_deg_s':self.speed,'wrist_speed_deg_s':self.wrist_speed,
                     'joint_speed_limits_deg_s':[self.speed]*4+[self.wrist_speed]*2,
+                    'demo_acceleration_deg_s2':[2*self.speed]*4+[2*self.wrist_speed]*2,
                     'joint_step_caps_deg':[MAX_JOINT_STEP_DEG]*4+
                         [MAX_JOINT_STEP_DEG*self.wrist_speed/MAX_JOINT_SPEED_DEG_S]*2,
                     'scheduling':{'snapshot':'visual_result_and_50ms_timer',
@@ -54,6 +56,10 @@ class SceneRuntime:
             last=self.clock(); last_read=last
             last_send=None
             ik_lead=0.
+            demo_motion = None
+            demo_single_person = False
+            motion_generation = None
+            hold_notice = None
             wrist_tracker=WristDiagnostics()
             diagnose = SceneDiagnostics(self.report, log, clock=self.clock).emit
             while not self.interrupted():
@@ -69,8 +75,51 @@ class SceneRuntime:
                 now=self.clock(); dt=max(.001,now-last);last=now
                 if last_send is not None:
                     dt=max(.001,max(now,last_send+NOMINAL_TICK_S)-last_send)
-                enabled,sample,generation=self.mailbox.get()
-                if enabled and sample and now-sample['at']<.25:
+                enabled,sample,generation,hold=self.mailbox.read()
+                if not enabled or (hold is None and generation != motion_generation):
+                    demo_motion = None
+                    demo_single_person = False
+                motion_generation = generation
+                braking = hold is not None and demo_motion is not None and demo_motion.moving()
+                fresh = enabled and sample is not None and now-sample['at'] < .25
+                if hold is not None:
+                    fresh = (fresh and sample.get('sam_single_person') is True
+                             and sample.get('source_kind') in ('sam', 'sam_hand_imu')
+                             and sample.get('source_frame_ns', 0) > hold.after_frame_ns)
+                    notice = (generation, braking)
+                    if notice != hold_notice:
+                        hold_notice = notice
+                        if braking:
+                            message = 'SAM 观测中断：按仿真加速度减速'
+                        elif demo_single_person:
+                            message = '已保持当前关节角，等待有效单人姿态与新 IK'
+                        else:
+                            message = '已保持当前关节角；当前方案缺少单人确认，画面恢复后请停止并重新启动随动'
+                        self.report({'visual_demo_status':message})
+                        diagnose('visual_hold_braking' if braking else 'visual_hold_stopped', message, reason=hold.reason)
+                if braking:
+                    ik_lead = 0.
+                    if last_send is not None and now < last_send+NOMINAL_TICK_S:
+                        self.sleep_ms(max(1, int((last_send+NOMINAL_TICK_S-now)*1000+.999)))
+                    trajectory = demo_motion.step(previous, {s:previous[s] for s in demo_motion.velocity},
+                                                  braking=True)
+                    if not self.interrupted() and self.mailbox.get()[2] == generation:
+                        last_send = self.clock()
+                        sent_this_cycle = True
+                        actual = session.exchange(trajectory[0])
+                        if actual is None:break
+                        if self.mailbox.blocked:
+                            previous = actual
+                            continue
+                        if any(np.max(np.abs(actual[s]-q))>1e-5 for s,q in trajectory[0].items()):
+                            raise ValueError('场景未应用减速目标角度')
+                        demo_motion.commit(trajectory)
+                        previous = actual
+                        self.report({'angles':previous,'following':False})
+                elif fresh:
+                    if demo_motion is None and sample.get('visual_demo'):
+                        demo_motion = SceneDemoMotion(models, self.speed, self.wrist_speed)
+                        demo_single_person = sample.get('sam_single_person') is True
                     solve_start=self.clock()
                     if sample.get('solver_mode') == 'curobo' and getattr(solver, 'curobo_adapter', None) is None:
                         self.report({'diagnostic':'正在后台加载并预热 cuRobo；预热期间不发送运动目标'})
@@ -105,12 +154,21 @@ class SceneRuntime:
                                    source_frame_ns=sample.get('source_frame_ns'),
                                    outcome=reason or 'ready_to_send', pipeline=pipeline, timing=timing))
                     if reason is None:
+                        trajectory = demo_motion.step(previous, targets) if demo_motion is not None else None
+                        if trajectory is not None:
+                            targets = trajectory[0]
+                            # Planning can overlap a new hold or a user stop.
+                            active, newest, current_generation = self.mailbox.get()
+                            if dispatch_reason(active, generation, current_generation, newest, sample, self.clock()):
+                                continue
                         rpc_start=self.clock()
                         sent_this_cycle=True
                         last_send=rpc_start
                         actual=session.exchange(targets)
                         timing['rpc_ms']=(self.clock()-rpc_start)*1000
                         if actual is None:break
+                        if trajectory is not None and not self.mailbox.blocked:
+                            demo_motion.commit(trajectory)
                         if self.mailbox.get()[2]!=generation:
                             previous=actual
                             wrist_tracker.reset()
@@ -122,6 +180,10 @@ class SceneRuntime:
                             models[side].tool_frame(actual[side])[:3,:3],actual[side],previous[side],step,
                             models[side].lower,models[side].upper,relative_targets[side]) for side in targets}
                         previous=actual
+                        if hold is not None and self.mailbox.finish_visual_hold(generation):
+                            hold_notice = None
+                            self.report({'visual_demo_status':'单人姿态已恢复，按仿真限速和限加速度继续随动'})
+                            diagnose('visual_hold_recovered', '新鲜单人 IK 已发送', source_frame_ns=sample['source_frame_ns'])
                         log.write({'mono_s':readback_at,'input_mono_s':sample['at'],
                             'source_kind':sample.get('source_kind','imu'),
                             'forearm_twist_enabled':sample.get('forearm_twist_enabled',False),
@@ -166,6 +228,8 @@ class SceneRuntime:
                         self.report({'angles':previous,'following':False})
                     if not enabled:
                         diagnose('sending_stopped','发送已停止：'+self.mailbox.stop_reason)
+                    elif hold is not None:
+                        diagnose('visual_hold_waiting','保持当前关节角，等待新鲜单人姿态与新 IK')
                     elif sample is None:
                         diagnose('missing_snapshot','没有 GUI 快照：保持当前角度')
                     else:

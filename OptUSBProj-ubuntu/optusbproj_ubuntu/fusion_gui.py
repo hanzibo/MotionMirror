@@ -865,8 +865,21 @@ class FusionWindow(BodyWindow):
             worker = SAM3DWorker(*args,settings=self.sam_settings,**kwargs)
             worker.mesh_sink = self.mesh_client.submit if self.mesh_client is not None else None
             worker.diagnostic_sink = self._sam_diagnostic
+            worker.frame_unavailable.connect(self._sam_frame_unavailable)
             return worker
         return RGBDPoseWorker(*args,**kwargs)
+
+    @QtCore.Slot(object)
+    def _sam_frame_unavailable(self, frame):
+        epoch, captured_ns, reason = frame
+        if self.sender() is self.pose_worker and epoch == self.vision_epoch and self.rgbd_pose_enabled.isChecked():
+            if self.sam_pose_runtime.note_unavailable(epoch, captured_ns, reason):
+                dialog = self.real_robot_dialog
+                if dialog is not None:
+                    dialog.on_sam_frame_unavailable(reason, invalid_frame_ns=captured_ns)
+                scene = self.scene_robot_dialog
+                if scene is not None:
+                    scene.on_sam_frame_unavailable(reason, invalid_frame_ns=captured_ns)
 
     def _sam_diagnostic(self, event):
         trace = getattr(self, '_calibration_trace', None)

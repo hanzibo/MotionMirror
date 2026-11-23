@@ -37,6 +37,11 @@ class ElbowSerialWorker(QThread):
         self.target_received_at = None
         self.gap_deadline = None
         self.gap_generation = 0
+        self.visual_demo_hold = False
+        self.visual_hold_after_ns = None
+        self.visual_hold_request = None
+        self.visual_recovery_until = None
+        self.visual_target_ready = False
         self.input_control = None
         self.hands = HandBank()
         self.authorized_hands = {}
@@ -153,6 +158,11 @@ class ElbowSerialWorker(QThread):
         self.target_received_at = None
         self.gap_deadline = None
         self.gap_generation = 0
+        self.visual_demo_hold = False
+        self.visual_hold_after_ns = None
+        self.visual_hold_request = None
+        self.visual_recovery_until = None
+        self.visual_target_ready = False
         self.input_control = control
 
     def begin_finger_return(self):
@@ -177,6 +187,9 @@ class ElbowSerialWorker(QThread):
         """
         if reason:
             control.brake(reason)
+            return
+        if self.visual_hold_after_ns is not None:
+            self._visual_hold_guard(control, now, deadline)
             return
         if self.gap_deadline is not None and now > self.gap_deadline:
             if control.mode == 'gap':
@@ -212,18 +225,69 @@ class ElbowSerialWorker(QThread):
         if control.mode == 'active':
             control.set_target(self.latest[0])
 
+    def request_visual_hold(self, reason, *, invalid_frame_ns=None):
+        with self.lock:
+            control = self.input_control
+            now = time.monotonic()
+            if (not self.visual_demo_hold or not self.active or self.task != 'follow'
+                    or self.pause_reason or self.quit_requested or self.recorder.error
+                    or getattr(control, 'phase', None) != 'following' or control.mode not in ('active', 'gap')):
+                return False
+            if self.visual_hold_after_ns is None:
+                hard_deadline = self.gap_deadline if self.gap_deadline is not None else self.latest[1] + .25
+                if now > hard_deadline:
+                    return False
+                self.visual_hold_request = reason
+                self.gap_deadline = None
+                self.visual_hold_after_ns = time.monotonic_ns()
+                self.recorder.record('visual_hold_started', task_id=self.task_id, reason=reason)
+            elif invalid_frame_ns is not None:
+                self.visual_hold_after_ns = max(self.visual_hold_after_ns, invalid_frame_ns)
+            self.visual_recovery_until = None
+            self.visual_target_ready = False
+            return True
+
+    def note_visual_ready(self, frame_ns):
+        with self.lock:
+            if (self.visual_hold_after_ns is not None and frame_ns > self.visual_hold_after_ns
+                    and self.visual_recovery_until is None):
+                self.visual_recovery_until = time.monotonic() + .5
+
+    def _visual_hold_guard(self, control, now, deadline):
+        if self.visual_hold_request is not None and control.mode in ('active', 'gap'):
+            # Plan braking on the writer thread, where planner faults stop the UART task.
+            control.brake('SAM 暂无有效单人观测：'+self.visual_hold_request)
+            control.mode = 'gap'
+            self.hands.stop('SAM 观测中断；手指减速停止')
+            self.visual_hold_request = None
+        if control.mode != 'gap':
+            return
+        fresh_target = self.visual_target_ready and now <= deadline
+        if fresh_target:
+            # Resume from a complete command-side stop, using the normal planner.
+            if control.at_rest():
+                control.mode, control.reason = 'active', ''
+                control.set_target(self.latest[0])
+                self.visual_hold_after_ns = self.visual_recovery_until = None
+                self.recorder.record('visual_hold_recovered', task_id=self.task_id, timing=self.target_timing)
+            else:
+                self.visual_recovery_until = now + .5
+        elif self.visual_recovery_until is not None and now > self.visual_recovery_until:
+            control.brake('SAM 观测已恢复，但 IK 目标超时；制动后需重新接管')
+            self.recorder.record('visual_hold_ik_timeout', task_id=self.task_id)
+
     def confirm_follow(self):
         with self.lock:
             if not self.active or self.task != 'follow':
                 raise ValueError('没有正在运行的同源控制任务')
-            if self.gap_deadline is not None:
+            if self.gap_deadline is not None or self.visual_hold_after_ns is not None:
                 raise ValueError('输入恢复后再确认开始跟随')
             self.follow_requested = True
 
     def begin(self, baseline, theta, limits, valid_until):
         self.begin_control(ElbowControl(baseline, theta, limits), theta, valid_until)
 
-    def begin_control(self, control, target, valid_until):
+    def begin_control(self, control, target, valid_until, *, visual_demo_hold=False):
         """Accept an already validated command planner; never open a port here."""
         with self.lock:
             if not math.isfinite(valid_until):
@@ -236,6 +300,7 @@ class ElbowSerialWorker(QThread):
             if getattr(control,'task','follow') != 'follow':
                 raise ValueError('回位须使用独立入口')
             self._reserve(control, target, valid_until)
+            self.visual_demo_hold = visual_demo_hold
             self.task = 'follow'
             self.authorized_limits = control.limits
 
@@ -258,12 +323,25 @@ class ElbowSerialWorker(QThread):
                 return False
             if self.task != 'follow' or not self.active:
                 return
+            now = time.monotonic()
             if (len(target) != getattr(self, 'arm_target_size', 6) or not all(math.isfinite(x) for x in target)
                     or not math.isfinite(valid_until)):
                 self.pause_reason = '六轴目标或有效期无效'
                 return
+            if self.visual_hold_after_ns is not None:
+                input_timing = (diagnostic or {}).get('input_timing') or {}
+                frame_ns = input_timing.get('source_frame_ns')
+                if (self.pause_reason or self.quit_requested or self.recorder.error
+                        or self.input_control.mode != 'gap'
+                        or self.visual_recovery_until is None or now > self.visual_recovery_until
+                        or input_timing.get('sam_single_person') is not True
+                        or input_timing.get('source_kind') != 'sam_hand_imu'
+                        or not isinstance(frame_ns, int) or frame_ns <= self.visual_hold_after_ns
+                        or not -.1 <= now-frame_ns/1e9 <= .25 or now > valid_until):
+                    return False
             self.latest = (list(target), valid_until)
-            now = time.monotonic()
+            if self.visual_hold_after_ns is not None:
+                self.visual_target_ready = True
             self.target_timing = dict(diagnostic or {})
             self.target_timing.update(transport_received_at=now,
                 transport_lock_wait_ms=(now-requested_at)*1000,
@@ -375,7 +453,10 @@ class ElbowSerialWorker(QThread):
                                     self.recorder.record('end_gesture_triggered', frame_hex=frame.hex(),
                                                          kind=gesture.config.kind, indices=gesture.config.indices,
                                                          reason=self.pause_reason)
-                            self.last_state = control.status()
+                            state = control.status()
+                            if control.mode == 'gap' and self.visual_hold_after_ns is not None:
+                                state.update(visual_hold=True, visual_stopped=control.at_rest())
+                            self.last_state = state
                             if control.mode == 'paused' and not self.hands.stopped:
                                 self.last_state = {**self.last_state, 'mode':'braking',
                                                    'reason':'臂已暂停，等待手指指令侧减速结束'}
@@ -383,7 +464,7 @@ class ElbowSerialWorker(QThread):
                                                  target_timing=self.target_timing,
                                                  input_age_ms=age * 1000,
                                                  gap_ms=None if previous_write is None else (before-previous_write)*1000,
-                                                 write_ms=(after-before)*1000, hands=self.hands.status(), **control.status())
+                                                 write_ms=(after-before)*1000, hands=self.hands.status(), **state)
                             previous_write = before
                             self.sent.emit(frame)
                             self.progress.emit(self.last_state)

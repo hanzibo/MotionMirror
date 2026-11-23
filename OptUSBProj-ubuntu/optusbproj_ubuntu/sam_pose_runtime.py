@@ -3,6 +3,14 @@ import time
 from .scene_robot_state import sides_from_transforms, StaleImuInput
 
 
+class SamFrameUnavailable(ValueError):
+    """A missing observation within the same live Fast SAM session."""
+
+
+class SamObservationStale(StaleImuInput):
+    """A SAM capture timestamp outside the permitted freshness window."""
+
+
 class SamPoseRuntime:
     def __init__(self):
         self.context_check = None
@@ -15,6 +23,7 @@ class SamPoseRuntime:
         self.mapping_timing = {}
         self.matrices = None
         self.estimate = None
+        self.unavailable_frame = None
         self.error = '请打开纯 SAM 预览并倒计时采集视觉参考'
 
     def reset(self):
@@ -23,17 +32,33 @@ class SamPoseRuntime:
 
     def invalidate(self, reason):
         self.ref = None
+        self.unavailable_frame = None
         self.reset()
         self.error = reason
 
     def bind(self, estimate):
         from .sam_visual_preview import reference
         self.ref = reference(estimate)
-        self.epoch = estimate.diagnostics.get('vision_epoch')
+        epoch = estimate.diagnostics.get('vision_epoch')
+        if epoch != self.epoch:
+            self.unavailable_frame = None
+        self.epoch = epoch
         self.reset()
+
+    def note_unavailable(self, epoch, captured_ns, reason):
+        if epoch != self.epoch:
+            return False
+        if self.estimate is not None and captured_ns <= self.estimate.captured_mono_ns:
+            return False
+        if self.unavailable_frame is not None and captured_ns <= self.unavailable_frame[0]:
+            return False
+        self.unavailable_frame = (captured_ns, reason)
+        return True
 
     def update(self, estimate):
         from .sam_visual_preview import transforms
+        if self.unavailable_frame is not None and estimate.captured_mono_ns > self.unavailable_frame[0]:
+            self.unavailable_frame = None
         self.estimate = estimate
         try:
             if self.ref is None: raise ValueError('尚未采集纯 SAM 视觉参考')
@@ -51,7 +76,7 @@ class SamPoseRuntime:
             self.error = str(exc)
         return self.matrices
 
-    def sample(self, sides, hands, *, now=None, max_age_s=.25):
+    def sample(self, sides, hands, *, now=None, max_age_s=.25, demo_hold=False):
         if self.context_check is not None:
             reason = self.context_check()
             if reason: raise ValueError(reason)
@@ -63,9 +88,17 @@ class SamPoseRuntime:
         now = time.monotonic() if now is None else now
         at = self.estimate.captured_mono_ns / 1e9
         age = now-at
-        if not -.1 <= age <= max_age_s: raise StaleImuInput('SAM', '图像采集', age, source='视觉', max_age_s=max_age_s)
+        single_person = self.estimate.diagnostics.get('sam_single_person') is True
+        if demo_hold and single_person:
+            if self.unavailable_frame is not None:
+                raise SamFrameUnavailable(self.unavailable_frame[1])
+            if age > max_age_s:
+                raise SamFrameUnavailable(f'SAM 观测已过期（{age*1000:.0f} ms）')
+        if not -.1 <= age <= max_age_s:
+            raise SamObservationStale('SAM', '图像采集', age, source='视觉', max_age_s=max_age_s)
         sample = dict(at=at, sides=sides_from_transforms(self.matrices, sides, hands),
                       source_kind='sam', source_age_ms=age*1000,
+                      sam_single_person=single_person,
                       source_frame_ns=self.estimate.captured_mono_ns,
                       device_ages_ms={})
         from .scene_pipeline import visual_pipeline
@@ -73,12 +106,17 @@ class SamPoseRuntime:
         return sample, ('sam', self.epoch, self.revision)
 
 
-def selected_sample(viewer, sides, hands, manual=False):
+def selected_sample(viewer, sides, hands, manual=False, *, hold_stale_hands=False, demo_visual_hold=False):
     if getattr(viewer, 'motion_source', 'imu') in ('sam', 'sam_hand_imu'):
         if getattr(viewer, 'replay_mode', False):
             raise ValueError('回放姿态仅用于显示，不能驱动机器人')
         from .sam_hand_imu import selected_runtime
-        return selected_runtime(viewer).sample(sides, hands)
+        runtime = selected_runtime(viewer)
+        if hold_stale_hands and viewer.motion_source == 'sam_hand_imu':
+            return runtime.sample(sides, hands, hold_stale_hands=True)
+        if demo_visual_hold and viewer.motion_source == 'sam':
+            return runtime.sample(sides, hands, demo_hold=True)
+        return runtime.sample(sides, hands)
     from .scene_robot_state import pose_sample
     sample, signature = pose_sample(viewer.engine, sides, hands, manual)
     return sample, signature

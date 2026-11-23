@@ -15,6 +15,7 @@ BASE = encode([90.]*15, [0]*10)
 
 
 class Events:
+    error = None
     def __init__(self): self.rows = []
     def record(self, event, **data): self.rows.append((event, data))
 
@@ -151,6 +152,71 @@ class GapTests(unittest.TestCase):
         w.latest = ([100.]*6, 10.7)
         w._input_guard(c, 10.3, 10.7, None)
         np.testing.assert_allclose(c.target, c.initial_target)
+
+    def test_sam_demo_hold_waits_for_stop_and_new_single_person_ik(self):
+        w, c, target = self.setup_control('shared')
+        c.phase = 'following'
+        with patch('time.monotonic', return_value=10.1), patch('time.monotonic_ns', return_value=10_100_000_000):
+            self.assertFalse(w.request_visual_hold('多人'))
+            w.visual_demo_hold = True
+            self.assertTrue(w.request_visual_hold('多人'))
+        w._input_guard(c, 10.1, w.latest[1], None)
+        self.assertEqual(c.mode, 'gap')
+        self.assertFalse(c.at_rest())
+        timing = dict(source_kind='sam_hand_imu', sam_single_person=True)
+        with patch('time.monotonic', return_value=10.2):
+            w.note_visual_ready(10_150_000_000)
+            self.assertTrue(w.update_arm_target(target, 10.4,
+                {'input_timing': dict(timing, source_frame_ns=10_150_000_000)}))
+        w._input_guard(c, 10.2, w.latest[1], None)
+        self.assertEqual(c.mode, 'gap')
+        self.assertTrue(w.request_visual_hold('再次多人', invalid_frame_ns=10_200_000_000))
+        for _ in range(40):
+            w._input_guard(c, 12., w.latest[1], None)
+            c.step()
+        self.assertTrue(c.at_rest())
+        stopped = c.q.copy()
+        c.step()
+        np.testing.assert_allclose(c.q, stopped)
+        with patch('time.monotonic', return_value=12.15):
+            w.note_visual_ready(12_100_000_000)
+            for frame_ns in (10_000_000_000, 11_000_000_000):
+                self.assertFalse(w.update_arm_target(target, 12.35,
+                    {'input_timing': dict(timing, source_frame_ns=frame_ns)}))
+            self.assertFalse(w.update_arm_target(target, 12.35,
+                {'input_timing': dict(timing, source_frame_ns=12_100_000_000, sam_single_person=False)}))
+            self.assertTrue(w.update_arm_target(target, 12.35,
+                {'input_timing': dict(timing, source_frame_ns=12_100_000_000)}))
+        self.assertTrue(w.request_visual_hold('再次多人', invalid_frame_ns=12_120_000_000))
+        w._input_guard(c, 12.16, w.latest[1], None)
+        self.assertEqual(c.mode, 'gap')
+        with patch('time.monotonic', return_value=12.2):
+            w.note_visual_ready(12_150_000_000)
+            self.assertFalse(w.update_arm_target(target, 12.35,
+                {'input_timing': dict(timing, source_frame_ns=12_100_000_000)}))
+            self.assertTrue(w.update_arm_target([80.]*6, 12.4,
+                {'input_timing': dict(timing, source_frame_ns=12_150_000_000)}))
+        w._input_guard(c, 12.2, w.latest[1], None)
+        self.assertEqual(c.mode, 'active')
+        np.testing.assert_allclose(c.q, stopped)
+        c.step()
+        self.assertTrue(np.all(np.abs(c.v) <= np.array(c.limits.speed)))
+        self.assertTrue(np.all(np.abs(c.a) <= np.array(c.limits.acceleration)))
+
+    def test_sam_demo_hold_preserves_startup_manual_stop_and_ik_timeout(self):
+        for stop in ('用户暂停', None):
+            w, c, _ = self.setup_control('shared')
+            w.visual_demo_hold = True
+            with patch('time.monotonic', return_value=10.1), patch('time.monotonic_ns', return_value=10_100_000_000):
+                self.assertFalse(w.request_visual_hold('过渡时多人'))
+                c.phase = 'following'
+                self.assertTrue(w.request_visual_hold('多人'))
+            w._input_guard(c, 10.1, w.latest[1], None)
+            with patch('time.monotonic', return_value=12.):
+                w.note_visual_ready(12_000_000_000)
+            w._input_guard(c, 12.51, w.latest[1], stop)
+            self.assertEqual(c.mode, 'braking')
+            self.assertIn(stop or 'IK 目标超时', c.reason)
 
 
 if __name__ == '__main__': unittest.main()

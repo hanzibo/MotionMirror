@@ -112,13 +112,13 @@ class SamHandImuRuntime:
         self.generation += 1
         self._reset_twist()
 
-    def check_age(self, side, device, now):
-        age = now-self.engine.received_at.get(device, -1e9)
-        if not -.1 <= age <= .25:
+    def check_age(self, side, device, now, *, hold_stale_hands=False):
+        age = now-self.engine.received_at.get(device, -np.inf)
+        if not np.isfinite(age) or age < -.1 or (age > .25 and not hold_stale_hands):
             raise StaleImuInput(side+'_hand', device, age)
         return age
 
-    def compose(self, hands, now):
+    def compose(self, hands, now, *, hold_stale_hands=False):
         if self.visual.matrices is None: raise ValueError('尚无 SAM STL 姿态')
         matrices = [m.copy() for m in self.visual.matrices]
         reference = (id(self.visual.ref), self.visual.epoch)
@@ -131,17 +131,18 @@ class SamHandImuRuntime:
             sig, basis, neutral = self.references[side]
             if self.signature(side)[0] != sig:
                 raise ValueError(side+' 手背设备／算法／映射已变化，请重采参考')
-            ages[side+'_hand'] = self.check_age(side, sig[0], now)*1000
+            age = self.check_age(side, sig[0], now, hold_stale_hands=hold_stale_hands)
+            ages[side+'_hand'] = age*1000
             current = self.engine.current_for(sig[0], sig[2])
             if current is None: raise ValueError(side+' 缺少手背姿态')
             # STL standard neutral has identity global rotation. Never use SAM palm.
             matrices[PART_BY_KEY[side+'_hand']][:3, :3] = basis @ neutral.T @ current @ basis.T
             if self.twist_enabled:
-                self._apply_twist(side, matrices, sig, basis, neutral, now)
+                self._apply_twist(side, matrices, sig, basis, neutral, now, held=age > .25)
         self.last_ages = ages
         return matrices, ages
 
-    def _apply_twist(self, side, matrices, sig, basis, neutral, now):
+    def _apply_twist(self, side, matrices, sig, basis, neutral, now, *, held=False):
         started = time.perf_counter()
         stamp_ns = self.visual.estimate.captured_mono_ns
         at = stamp_ns/1e9
@@ -150,7 +151,9 @@ class SamHandImuRuntime:
         forearm = matrices[PART_BY_KEY[side+'_forearm']]
         offset = PARTS[PART_BY_KEY[side+'_hand']].offset
         valid_visual = not self.visual.error and self.visual.key is not None and -.1 <= now-at <= .25
-        if not valid_visual:
+        if held:
+            self.twist_diagnostics[side] = dict(status='手背 IMU 断流，保持补偿')
+        elif not valid_visual:
             self.twist_diagnostics[side] = dict(status='视觉无效／过期，保持补偿')
         elif self._twist_keys.get(side) != stamp_ns:
             # A stale/out-of-order frame must never advance the temporal estimator.
@@ -179,7 +182,7 @@ class SamHandImuRuntime:
         latest_at = self.engine.received_at[sig[0]]
         if self.twist_fast:
             angle = predictor.angle
-            if valid_visual and predictor.valid:
+            if not held and valid_visual and predictor.valid:
                 for received, modes in self.engine.orientation_history.get(sig[0], ()):
                     if predictor.at < received <= latest_at:
                         value = modes.get(sig[2])
@@ -202,7 +205,7 @@ class SamHandImuRuntime:
             upper = matrices[PART_BY_KEY[side+'_upper_arm']]
             upper_offset = PARTS[PART_BY_KEY[side+'_forearm']].offset
             sharing = self._upper_shares.setdefault(side, UpperArmShare())
-            if valid_visual and (not self.twist_fast or predictor.valid) and 'target_deg' in self.twist_diagnostics[side]:
+            if not held and valid_visual and (not self.twist_fast or predictor.valid) and 'target_deg' in self.twist_diagnostics[side]:
                 shared, share_diag = sharing.update(side,
                     upper[:3, :3] @ np.asarray(upper_offset),
                     forearm[:3, :3] @ np.asarray(offset),
@@ -230,15 +233,17 @@ class SamHandImuRuntime:
     def matrices(self):
         return self.compose(('left', 'right'), time.monotonic())[0]
 
-    def sample(self, sides, hands, *, now=None, max_age_s=.25):
+    def sample(self, sides, hands, *, now=None, max_age_s=.25, hold_stale_hands=False):
         now = time.monotonic() if now is None else now
-        sample, signature = self.visual.sample(sides, hands, now=now, max_age_s=max_age_s)
+        sample, signature = self.visual.sample(sides, hands, now=now, max_age_s=max_age_s, demo_hold=hold_stale_hands)
         imu_sides = list(sides) if self.twist_enabled else [s for s in hands if s in sides]
         began = time.monotonic_ns()
-        matrices, ages = self.compose(imu_sides, now)
+        matrices, ages = self.compose(imu_sides, now, hold_stale_hands=hold_stale_hands)
         sample['pipeline'].update(hybrid_started_mono_ns=began, hybrid_completed_mono_ns=time.monotonic_ns())
         sample.update(sides=sides_from_transforms(matrices, sides, hands),
                       source_kind=self.source_kind, device_ages_ms=ages,
+                      hold_stale_hands=hold_stale_hands,
+                      held_hands=[s for s in imu_sides if ages[s+'_hand'] > 250.],
                       forearm_twist_enabled=self.twist_enabled,
                       forearm_twist_strength=self.twist_strength,
                       upper_arm_share_config=asdict(self.upper_share_config),

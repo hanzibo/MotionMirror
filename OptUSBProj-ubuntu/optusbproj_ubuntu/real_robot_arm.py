@@ -104,6 +104,9 @@ class ArmControl:
         self.target = np.clip(target, self.limits.lower, self.limits.upper)
         self.mode, self.reason = 'braking', reason
 
+    def at_rest(self):
+        return bool(np.max(np.abs(self.v)) < 1e-8 and np.max(np.abs(self.q-self.target)) < 1e-8)
+
     def _plan(self, i):
         stop = stopping_boundary(self.q[i], self.v[i], self.a[i], self.target[i],
                                  self.limits.speed[i], self.limits.acceleration[i])
@@ -138,7 +141,7 @@ class ArmControl:
                 raise RuntimeError(f'{self.names[i]} 轨迹输出越界')
             # Remove only numerical epsilon at an endpoint (e.g. -1e-14 at 0°).
             self.q[i], self.v[i], self.a[i] = float(np.clip(q, self.limits.lower[i], self.limits.upper[i])), v, a
-        if self.mode == 'braking' and np.max(np.abs(self.v)) < 1e-8 and np.max(np.abs(self.q-self.target)) < 1e-8:
+        if self.mode == 'braking' and self.at_rest():
             self.mode = 'paused'
         angles = self.angles.copy()
         for i, q in zip(self.indices, self.q):

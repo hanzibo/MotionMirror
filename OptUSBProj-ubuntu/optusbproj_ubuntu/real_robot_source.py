@@ -8,23 +8,25 @@ def input_deadline(sample, now=None):
     now = time.monotonic() if now is None else now
     ages = list(sample.get('device_ages_ms', {}).values())
     visual = sample.get('source_kind') in ('sam', 'sam_hand_imu')
+    hold = sample.get('source_kind') == 'sam_hand_imu' and sample.get('hold_stale_hands') is True
     if not visual and not ages:
         raise ValueError('IMU 输入缺少时间信息')
-    if any(not math.isfinite(a) or not -100 <= a <= 250 for a in ages):
+    if any(not math.isfinite(a) or a < -100 or (a > 250 and not hold) for a in ages):
         raise ValueError('IMU 输入时间无效')
     at = sample['at']
     if not math.isfinite(at) or at > now + .1:
         raise ValueError('姿态输入时间无效')
     # IMU samples use host snapshot time; visual samples keep ORIGINAL capture time.
     deadlines = [at + .25]
-    deadlines.extend((now if visual else at) + .25 - age/1000 for age in ages)
+    if not hold:
+        deadlines.extend((now if visual else at) + .25 - age/1000 for age in ages)
     return min(deadlines)
 
 
-def read_visual_sample(viewer, sides, config):
+def read_visual_sample(viewer, sides, config, *, hold_stale_hands=False):
     from .sam_pose_runtime import selected_sample
-    sample, signature = selected_sample(viewer, sides, sides)
-    return sample, (signature, tuple(sorted(config.items())))
+    sample, signature = selected_sample(viewer, sides, sides, hold_stale_hands=hold_stale_hands)
+    return sample, (signature, tuple(sorted(config.items())), sample.get('hold_stale_hands', False))
 
 
 def source_timing(sample, now=None):
@@ -33,9 +35,10 @@ def source_timing(sample, now=None):
     return dict(source_kind=sample.get('source_kind', 'imu'),
                 visual_age_ms=(now-sample['at'])*1000 if visual else None,
                 source_frame_ns=sample.get('source_frame_ns'),
+                sam_single_person=sample.get('sam_single_person', False),
                 device_ages_ms=dict(sample.get('device_ages_ms', {})),
                 pipeline={**sample.get('pipeline', {}), 'snapshot_published_mono_ns': round(now*1e9)},
-                fusion={k:sample[k] for k in ('forearm_twist_enabled', 'forearm_twist_strength',
+                fusion={k:sample[k] for k in ('hold_stale_hands', 'held_hands', 'forearm_twist_enabled', 'forearm_twist_strength',
                     'upper_arm_share_config', 'forearm_twist_response', 'forearm_twist', 'hand_time_policy')
                     if k in sample})
 
@@ -79,6 +82,13 @@ def build_task_options(dialog, layout):
     dialog.task_widgets['backend'] = backend
     backend.currentIndexChanged.connect(dialog._invalidate_capture)
     form.addRow('IK 调度', backend)
+    hold = QtWidgets.QCheckBox('IMU 断流保持掌向／SAM 掉帧后自动恢复（演示）')
+    hold.setToolTip('仅用于 SAM＋手背 IMU。断流期间保持该侧最后手掌朝向与扭转补偿，'
+                    'SAM 仍驱动手臂。Fast SAM 无有效单人观测时，手臂减速保持。'
+                    '单人观测恢复后按随动限速和限加速度自动继续，请让原佩戴者留在画面内。')
+    dialog.task_widgets['hold_stale_hands'] = hold
+    hold.toggled.connect(dialog._invalidate_capture)
+    form.addRow(hold)
     layout.addWidget(group)
     copy_task_options(dialog)
 

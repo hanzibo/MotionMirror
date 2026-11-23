@@ -22,6 +22,7 @@ from .sam3d_config_probe import normalize_settings
 
 class SAM3DWorker(RGBDPoseWorker):
     result_ready = QtCore.Signal()
+    frame_unavailable = QtCore.Signal(object)
     def __init__(self, parent=None, *, settings, **kwargs):
         super().__init__(parent, **kwargs)
         self.settings = settings
@@ -185,6 +186,8 @@ class SAM3DWorker(RGBDPoseWorker):
                         previous_published_ns=None
                         self.trace('invalid', message=event.get('message','预测失败'))
                         self.status.emit('SAM 本帧无效：'+event.get('message','预测失败')+'；冻结纠偏')
+                        if event.get('backend_id') == 'fast':
+                            self.frame_unavailable.emit((epoch, frame.captured_mono_ns, event.get('message', '预测失败')))
                         continue
                     if 'runtime_status' in event:
                         self.runtime_info = dict(self.runtime_info,
@@ -198,6 +201,8 @@ class SAM3DWorker(RGBDPoseWorker):
                         pose={key:data[key].copy() for key in data.files if key!='faces' and key!='pred_vertices'}
                     self.trace('loaded', loaded_mono_ns=time.monotonic_ns())
                     result=observation_from_pose(pose,frame,metadata,event['inference_seconds']*1000,epoch)
+                    # Fast stream submits no ROI or mask and requires exactly one detection.
+                    result.diagnostics['sam_single_person'] = event.get('backend_id') == 'fast'
                     result.diagnostics['sam_runtime'] = self.runtime_info
                     # Overlay/replay uses the original captured RGB, not the undistorted inference grid.
                     from .rgbd_pose import INDICES
