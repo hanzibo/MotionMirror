@@ -56,13 +56,18 @@ class MotionLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(FusionWindow, 'start_camera'):
             window=FusionWindow(Source(),Path(folder)/'settings.json',{},{},camera_source='orbbec')
             try:
-                expected={'camera':window.camera_preview,'person':window.person_restore,
-                          'mesh':window.sam_mesh_fps,'model':window.sam_release_button,
-                          'details':window.depth_preview}
-                for key,control in expected.items():
-                    header,body=window.vision_sections[key]
-                    self.assertTrue(body.isAncestorOf(control),key)
-                    self.assertEqual(header.isChecked(),key=='camera')
+                expected = {
+                    'camera': [window.camera_preview, window.sam_config_button, window.sam_release_button],
+                    'person': [window.person_restore],
+                    'mesh': [window.sam_mesh_fps],
+                    'model': [window.sam_legacy_button],
+                    'details': [window.depth_preview],
+                }
+                for key, controls in expected.items():
+                    header, body = window.vision_sections[key]
+                    for control in controls:
+                        self.assertTrue(body.isAncestorOf(control), key)
+                    self.assertEqual(header.isChecked(), key == 'camera')
                 layout=window._camera_preview_layout
                 self.assertGreaterEqual(layout.indexOf(window.camera_preview_placeholder),0)
                 window._toggle_camera_preview_window()
