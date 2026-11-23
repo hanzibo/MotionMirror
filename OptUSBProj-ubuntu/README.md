@@ -76,6 +76,22 @@ conda run --no-capture-output -n OptUSBProj python -u OptUSBProj-ubuntu/run.py -
 
 新录制会在 CSV 旁保存同名 `.csv.config.json`（设备分配、轴映射、姿态算法快照）；回放会自动加载该快照。旧 CSV 没有快照时仍按当前本地配置回放。录制只保存 WT 原始数据和电脑接收时间，不包含机器人控制命令。
 
+## VRM 网页动捕预览
+
+首次使用时构建本地网页资源。安装依赖需要网络，构建完成后可离线预览。
+
+```bash
+cd OptUSBProj-ubuntu/vrm_preview
+npm ci
+npm run build
+```
+
+启动 RGB-D 联合采集，在「动捕预览 → 人体模型预览」点击「打开 VRM 动捕预览」。
+默认加载随项目提供的 VRM，也可以在窗口中选择其他 VRM 0.x 或 1.0 文件。
+窗口跟随主界面的姿态来源和参考设置。拖动旋转视角，滚轮缩放。
+目前支持全身 15 部位的旋转，人物根位置和手指保持模型参考姿态。
+预览使用 PySide6 的 Qt WebEngine 与 Qt WebChannel。
+
 ## 一台 IMU 控制一个 CoppeliaSim 关节
 
 这是独立的最小联调程序，不和人体 GUI 同时运行（两者都会监听 UDP 1399）。先在电脑桌面打开 CoppeliaSim，保持仿真**停止**，确保目标 WT901 已加入电脑热点并向本机 UDP 1399 发送数据，再从仓库根目录运行：

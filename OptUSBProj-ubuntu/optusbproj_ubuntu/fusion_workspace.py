@@ -346,9 +346,13 @@ def build_workspace(window, camera_layout, camera_sections):
     destinations['动捕预览'].addWidget(algorithms)
     # Category headers only hide presentation; collapsing never toggles output,
     # resets a reference or changes any filter/compensation setting.
+    from .vrm_preview import open_preview
+    vrm_button = QtWidgets.QPushButton('打开 VRM 动捕预览…')
+    vrm_button.clicked.connect(lambda: open_preview(window))
+    destinations['动捕预览'].addWidget(vrm_button)
     window.motion_sections = collect_motion_sections(destinations['动捕预览'], [
         ('source', '姿态来源与当前状态', [source, source_status], True),
-        ('preview', 'SAM / STL 模型预览与旋转防抖', [window.sam_preview_button, window.axes_checkbox], True),
+        ('preview', '人体模型预览', [vrm_button, window.sam_preview_button, window.axes_checkbox], True),
         ('reference', '参考采集与 IMU 中立位归零',
          [hand_reference, hand_hint, window.zero_delay, window.zero_countdown, direct_zero], True),
         ('forearm', '手背 IMU · 前臂扭转补偿',

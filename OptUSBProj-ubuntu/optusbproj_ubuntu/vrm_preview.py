@@ -1,0 +1,120 @@
+"""Read-only bridge from the motion preview to a local VRM canvas."""
+
+import json
+import time
+from pathlib import Path
+
+from PySide6 import QtCore, QtWidgets
+
+from .skeleton import PARTS
+
+PROJECT = Path(__file__).resolve().parents[1]
+WEB = PROJECT / "vrm_preview"
+MODELS = PROJECT.parent / "assets" / "3d_models_vrm"
+DEFAULT_MODEL = MODELS / "7441299522613423042.vrm"
+SOURCE_LABELS = {"imu": "IMU", "sam": "纯 SAM", "sam_hand_imu": "SAM + 手背 IMU"}
+
+
+class PoseBridge(QtCore.QObject):
+    modelChanged = QtCore.Signal(str)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.path = DEFAULT_MODEL
+        self.sequence = 0
+        self.source = "imu"
+        self.matrices = None
+        self.expires_at = None
+        self.status = "等待姿态"
+        self._payload = None
+
+    def publish(self, source, matrices, status="", expires_at=None):
+        if matrices is not None and expires_at is not None and time.monotonic() >= expires_at:
+            matrices, status, expires_at = None, "姿态已过期，保持最后画面", None
+        if (source == self.source and matrices is self.matrices
+                and status == self.status and expires_at == self.expires_at):
+            return
+        self.sequence += 1
+        self.source = source
+        self.matrices = matrices
+        self.expires_at = expires_at
+        self.status = status
+        self._payload = None
+
+    @QtCore.Slot(result=str)
+    def modelUrl(self):
+        return QtCore.QUrl.fromLocalFile(str(self.path)).toString() if self.path.is_file() else ""
+
+    @QtCore.Slot(int, result=str)
+    def latest(self, previous):
+        if not self.parent().isVisible():
+            return ""
+        if self.matrices is not None and self.expires_at is not None and time.monotonic() >= self.expires_at:
+            self.publish(self.source, None, "姿态已过期，保持最后画面")
+        if previous == self.sequence:
+            return ""
+        if self._payload is None:
+            packet = {"seq": self.sequence, "source": SOURCE_LABELS[self.source],
+                      "status": self.status}
+            if self.matrices is not None:
+                from scipy.spatial.transform import Rotation
+                quaternions = Rotation.from_matrix(
+                    [matrix[:3, :3] for matrix in self.matrices]
+                ).as_quat()
+                packet["rotations"] = {
+                    part.key: quat.tolist() for part, quat in zip(PARTS, quaternions)
+                }
+            self._payload = json.dumps(packet)
+        return self._payload
+
+
+class VrmPreview(QtWidgets.QDialog):
+    def __init__(self, parent):
+        from PySide6.QtWebChannel import QWebChannel
+        from PySide6.QtWebEngineWidgets import QWebEngineView
+
+        super().__init__(parent)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle("WT901 · VRM 动捕预览")
+        self.resize(850, 660)
+        self.bridge = PoseBridge(self)
+        layout = QtWidgets.QVBoxLayout(self)
+        choose = QtWidgets.QPushButton("选择 VRM 模型…")
+        choose.clicked.connect(self.choose_model)
+        layout.addWidget(choose, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
+        self.view = QWebEngineView(self)
+        self.channel = QWebChannel(self.view.page())
+        self.channel.registerObject("poseBridge", self.bridge)
+        self.view.page().setWebChannel(self.channel)
+        layout.addWidget(self.view, 1)
+        self.view.setUrl(QtCore.QUrl.fromLocalFile(str(WEB / "index.html")))
+
+    def choose_model(self):
+        file, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "选择 VRM 模型", str(self.bridge.path.parent), "VRM 模型 (*.vrm)"
+        )
+        if file:
+            self.bridge.path = Path(file)
+            self.bridge.modelChanged.emit(self.bridge.modelUrl())
+
+
+def open_preview(window):
+    current = getattr(window, "vrm_preview", None)
+    if current is None:
+        if not (WEB / "dist" / "viewer.js").is_file():
+            QtWidgets.QMessageBox.information(
+                window, "VRM 动捕预览",
+                f"首次使用需构建网页资源。请在 {WEB} 中运行 npm ci 和 npm run build。"
+            )
+            return
+        try:
+            current = VrmPreview(window)
+        except ImportError as exc:
+            QtWidgets.QMessageBox.warning(window, "VRM 动捕预览", f"Qt 网页组件不可用：{exc}")
+            return
+        window.vrm_preview = current
+        current.finished.connect(lambda _: setattr(window, "vrm_preview", None))
+    current.show()
+    current.raise_()
+    current.activateWindow()
+    window._render_dirty = True

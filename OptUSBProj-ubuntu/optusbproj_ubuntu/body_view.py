@@ -40,10 +40,11 @@ class BodyView:
         window.plotter.reset_camera()
 
 
-    def _render_pose(self) -> None:
+    def _render_pose(self, matrices=None) -> None:
         window = self.window
-        for actor, axis_actor, matrix in zip(
-                window.actors, window.axis_actors, window.engine.transforms()):
+        if matrices is None:
+            matrices = window.engine.transforms()
+        for actor, axis_actor, matrix in zip(window.actors, window.axis_actors, matrices):
             actor.user_matrix = matrix
             axis_actor.user_matrix = matrix
         window.plotter.render()

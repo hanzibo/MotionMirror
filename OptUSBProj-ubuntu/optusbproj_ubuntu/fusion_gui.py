@@ -588,20 +588,42 @@ class FusionWindow(BodyWindow):
         self.live_compare_labels[1].setText('右 · 陀螺＋加计＋RGB-D（非GT）\n'+'；'.join(fused))
 
     def _render_pose(self) -> None:
-        if getattr(self, 'motion_source', 'imu') in ('sam', 'sam_hand_imu'):
+        source = getattr(self, 'motion_source', 'imu')
+        preview = getattr(self, 'vrm_preview', None)
+        bridge = preview.bridge if preview is not None and preview.isVisible() else None
+        if source in ('sam', 'sam_hand_imu'):
             from .sam_hand_imu import selected_runtime
             runtime = selected_runtime(self)
             try:
                 matrices = runtime.matrices
             except ValueError as exc:
                 self.motion_source_status.setText(str(exc))
+                if bridge is not None:
+                    bridge.publish(source, None, str(exc))
                 return
+            if bridge is not None:
+                visual = self.sam_pose_runtime
+                status = visual.error or (visual.unavailable_frame[1] if visual.unavailable_frame else "")
+                if not self.rgbd_pose_enabled.isChecked():
+                    status = "视觉观测已暂停"
+                estimate = visual.estimate
+                expires = estimate.captured_mono_ns / 1e9 + .5 if estimate is not None else None
+                if matrices is None:
+                    status = status or "等待有效 SAM 姿态"
+                bridge.publish(source, None if status else matrices, status, expires)
             if matrices is not None:
                 for actor, axis, matrix in zip(self.actors, self.axis_actors, matrices):
                     actor.user_matrix=matrix; axis.user_matrix=matrix
                 self.plotter.render()
             self._render_dirty=False; self._last_render=time.monotonic()
             return
+        imu_matrices = None
+        if bridge is not None:
+            imu_matrices = self.engine.transforms()
+            seen = [self.engine.received_at[device] for device in self.engine.assignments.values()
+                    if device in self.engine.received_at and device in self.engine.neutral]
+            bridge.publish(source, imu_matrices, "" if seen else "等待 IMU 归零与数据",
+                           max(seen) + 3.0 if seen else None)
         if getattr(self, '_live_compare_enabled', False):
             for actors, axes, mode, y in (
                     (self.actors, self.axis_actors, GYRO_TILT, -1.),
@@ -617,7 +639,10 @@ class FusionWindow(BodyWindow):
             self._last_render = time.monotonic()
             return
         if getattr(self, "candidate_engine", None) is None:
-            super()._render_pose()
+            if imu_matrices is None:
+                super()._render_pose()
+            else:
+                self._body_view._render_pose(imu_matrices)
             return
         spacing = 1.0 if self.visual_wearing_candidates else .8
         for actors, axis_actors, engine, offset_y in (
@@ -1368,6 +1393,8 @@ class FusionWindow(BodyWindow):
         for dialog in dialogs:
             dialog.shutdown()
         self._cancel_record_schedule()
+        if getattr(self, 'vrm_preview', None) is not None:
+            self.vrm_preview.close()
         if getattr(self,'sam_stl_window',None) is not None:self.sam_stl_window.close()
         self.sam_mesh_enabled.setChecked(False)
         if self.mesh_client is not None and not self.mesh_client.wait(2000):
