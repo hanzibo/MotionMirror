@@ -5,14 +5,17 @@ import os
 from pathlib import Path
 import subprocess
 
+from .sam3d_studio_layout import studio_module_name
+
 
 OPTIMIZATION_FLAGS = ('BODYSTUDIO_FEEDBACK_CACHE', 'BODYSTUDIO_KEYPOINT_PATH',
                       'BODYSTUDIO_FINAL_REPLAY', 'BODYSTUDIO_BODY_IO')
-STUDIO_SOURCES = ('fast_worker.py', 'resident_worker.py', 'fast_feedback.py',
-                  'fast_keypoints.py', 'fast_execution.py', 'stream_protocol.py',
-                  'studio_paths.py', 'launch_config.py', 'backends.py',
-                  'pose_data.py', 'mhr_filter.py', 'camera_intrinsics.py',
-                  'embedl_backbone.py')
+STUDIO_MODULES = ('studio.body.fast_worker', 'studio.body.resident_worker',
+                  'studio.body.fast_feedback', 'studio.body.fast_keypoints',
+                  'studio.body.fast_execution', 'studio.body.pose_data',
+                  'studio.body.mhr_filter', 'studio.body.embedl_backbone',
+                  'studio.core.stream_protocol', 'studio.core.launch_config',
+                  'studio.core.backends', 'studio.cameras.camera_intrinsics')
 
 
 def backbone_identity(state):
@@ -38,10 +41,12 @@ def implementation_fingerprint(studio, env=None):
     Call again after ready to detect source edits during model loading.
     """
     root = Path(studio).resolve()
+    sources = ['studio_paths.py', *(studio_module_name(root, name).replace('.', '/') + '.py'
+                                  for name in STUDIO_MODULES)]
     files = {name: hashlib.sha256((root/name).read_bytes()).hexdigest()
-             for name in STUDIO_SOURCES if (root/name).is_file()}
+             for name in sources if (root/name).is_file()}
     for name in ('sam3d_bridge_entry.py', 'sam3d_transport.py', 'sam3d_worker.py',
-                 'sam3d_runtime_info.py'):
+                 'sam3d_runtime_info.py', 'sam3d_studio_layout.py'):
         files['wt901/'+name] = hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
     try:
         head = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'],

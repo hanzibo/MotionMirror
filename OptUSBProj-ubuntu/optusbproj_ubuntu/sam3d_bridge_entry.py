@@ -3,11 +3,17 @@
 Bootstrap through Studio's own interpreter/environment resolver; preserve its GPU
 lease, configuration validation, model loader, filtering and output protocol.
 """
+from importlib import import_module
 import os
 from pathlib import Path
 import runpy
 import sys
 import time
+
+if __package__:
+    from .sam3d_studio_layout import studio_module_name
+else:
+    from sam3d_studio_layout import studio_module_name
 
 
 def main():
@@ -24,7 +30,7 @@ def main():
                   environment(backend))
     if sys.argv[1] != '--run':
         raise ValueError('Unknown bridge mode')
-    import stream_protocol
+    stream_protocol = import_module(studio_module_name(studio, 'studio.core.stream_protocol'))
     from sam3d_transport import read_slot
     original = stream_protocol.read_image
     worker_timing = {}
@@ -47,9 +53,14 @@ def main():
         return original_emit_mesh(command, person, faces, seconds, camera_info, began, measured_emit, *args, **kwargs)
     if original_emit_mesh is not None:
         stream_protocol.emit_mesh = emit_mesh
-    script = 'fast_worker.py' if backend == 'fast' else 'resident_worker.py'
-    sys.argv = [str(studio / script)]
-    runpy.run_path(str(studio / script), run_name='__main__')
+    worker = 'fast_worker' if backend == 'fast' else 'resident_worker'
+    module = studio_module_name(studio, f'studio.body.{worker}')
+    entry = studio / (module.replace('.', '/') + '.py')
+    sys.argv = [str(entry)]
+    if module == worker:
+        runpy.run_path(str(entry), run_name='__main__')
+    else:
+        runpy.run_module(module, run_name='__main__', alter_sys=True)
 
 
 if __name__ == '__main__':

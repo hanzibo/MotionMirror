@@ -23,6 +23,7 @@ import numpy as np
 from optusbproj_ubuntu.sam3d_transport import ImageSlot, Undistorter
 from optusbproj_ubuntu.rgbd_pose import camera_matrix, distortion_coefficients
 from optusbproj_ubuntu.sam3d_runtime_info import implementation_fingerprint
+from optusbproj_ubuntu.sam3d_studio_layout import load_launch_config
 
 
 def main():
@@ -40,7 +41,7 @@ def main():
     if any(args.output.iterdir()):
         parser.error('output must be empty; never silently mix prediction caches')
     sys.path.insert(0, str(args.studio.resolve()))
-    from launch_config import LaunchConfig
+    LaunchConfig = load_launch_config(args.studio)
     config = (LaunchConfig.from_dict(json.loads(args.config.read_text()))
               if args.config else LaunchConfig())
     config.validate()

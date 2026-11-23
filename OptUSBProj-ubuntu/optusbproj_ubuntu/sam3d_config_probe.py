@@ -16,13 +16,15 @@ def normalize_settings(settings):
     return dict(settings,**json.loads(result.stdout))
 
 if __name__ == '__main__':
+    from importlib import import_module
+    from sam3d_studio_layout import load_launch_config, studio_module_name
+
     root = Path(sys.argv[1]).expanduser().resolve()
     sys.path.insert(0, str(root))
-    from launch_config import LaunchConfig
-    from backends import missing_resources, BACKENDS
-    config = LaunchConfig.from_dict(json.loads(sys.argv[2]))
-    missing = missing_resources(config.backend, config)
+    backends = import_module(studio_module_name(root, 'studio.core.backends'))
+    config = load_launch_config(root).from_dict(json.loads(sys.argv[2]))
+    missing = backends.missing_resources(config.backend, config)
     if missing:
         raise ValueError('缺少资源：' + ', '.join(missing))
     print(json.dumps(dict(config=config.to_dict(), signature=config.config_id,
-                         launcher=str(BACKENDS[config.backend]['launcher']))))
+                         launcher=str(backends.BACKENDS[config.backend]['launcher']))))

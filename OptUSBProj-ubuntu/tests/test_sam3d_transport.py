@@ -81,28 +81,40 @@ class TransportTests(unittest.TestCase):
                 finally:slot.close()
 
     def test_full_bridge_result_timestamps_and_shutdown(self):
+        for packaged in (True, False):
+            with self.subTest(packaged=packaged):
+                self.run_full_bridge(packaged=packaged)
+
+    def run_full_bridge(self, *, packaged):
         from optusbproj_ubuntu.sam3d_worker import SAM3DWorker
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
-            (root/'launch_config.py').write_text(
+            core = root/'studio/core' if packaged else root
+            body = root/'studio/body' if packaged else root
+            if packaged:
+                for package in (core, body):
+                    package.mkdir(parents=True)
+                    (package/'__init__.py').touch()
+                (root/'studio/__init__.py').touch()
+            (core/'launch_config.py').write_text(
                 'class LaunchConfig:\n'
                 ' config_id="test"\n'
                 ' @classmethod\n'
                 ' def from_dict(cls,data):\n'
                 '  obj=cls();obj.backend=data["backend"];obj.data=dict(data,backbone_precision="fp16");return obj\n'
                 ' def to_dict(self):return self.data\n')
-            (root/'backends.py').write_text(
+            (core/'backends.py').write_text(
                 'BACKENDS={"fast":{"launcher":"unused"}}\n'
                 'def missing_resources(*args):return []\n')
             (root/'studio_paths.py').write_text(
                 'import os,sys\nfrom pathlib import Path\n'
                 'def path(key):return Path(sys.executable)\n'
                 'def environment(kind):return dict(os.environ)\n')
-            (root/'stream_protocol.py').write_text('def read_image(command):raise ValueError("raw required")\n')
-            (root/'fast_worker.py').write_text('''import json,os,sys
+            (core/'stream_protocol.py').write_text('def read_image(command):raise ValueError("raw required")\n')
+            protocol = 'studio.core.stream_protocol' if packaged else 'stream_protocol'
+            (body/'fast_worker.py').write_text(f'from {protocol} import read_image\n' + '''import json,os,sys
 from pathlib import Path
 import numpy as np
-from stream_protocol import read_image
 config=json.loads(Path(os.environ['BODYSTUDIO_CONFIG']).read_text())
 assert config['backbone_precision']=='fp16'
 def emit(kind,**kw):
@@ -147,7 +159,8 @@ for line in sys.stdin:
             self.assertTrue(runtime['ready_status']['feedback_cache']['enabled'])
             self.assertEqual(runtime['frame_status']['feedback_cache']['last'],dict(computations=3,hits=2))
             self.assertEqual(runtime['status_frame_index'],1)
-            self.assertIn('fast_worker.py',runtime['implementation']['files'])
+            self.assertIn(str((body/'fast_worker.py').relative_to(root)),runtime['implementation']['files'])
+            self.assertIn(str((core/'stream_protocol.py').relative_to(root)),runtime['implementation']['files'])
             self.assertNotIn('sam_runtime',result.diagnostics['sam_transport'])
             self.assertIsNone(worker.process)
 

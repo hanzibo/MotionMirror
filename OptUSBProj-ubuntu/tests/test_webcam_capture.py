@@ -22,7 +22,13 @@ class WebcamCaptureTests(unittest.TestCase):
             self.assertIs(Undistorter().apply(rgb,np.eye(3),np.zeros(8)),rgb)
             remap.assert_not_called()
 
-    def _capture(self, folder, *, mismatch=False):
+    def _capture(self, folder, *, mismatch=False, packaged=False):
+        module = 'webcam_camera_worker'
+        if packaged:
+            package = Path(folder)/'studio'
+            package.mkdir()
+            (package/'__init__.py').touch()
+            module = 'studio.cameras.webcam_camera_worker'
         intrinsic=dict(width=4,height=3,fx=10.,fy=11.,cx=2.,cy=1.)
         original=dict(color_intrinsic=intrinsic,color_distortion=dict(model='BROWN_CONRADY',k1=.1),device='/dev/fake')
         camera=Mock();camera.get.return_value=30.
@@ -39,7 +45,7 @@ class WebcamCaptureTests(unittest.TestCase):
             return poll.pop(0)
         with patch.dict('sys.modules',{
                 'studio_paths':NS(path=lambda key:Path(folder)/'calibration.json'),
-                'webcam_camera_worker':NS(load_calibration=lambda path:(original,np.array([[10,0,2],[0,11,1],[0,0,1]],float),np.zeros(8),'digest'))}), \
+                module:NS(load_calibration=lambda path:(original,np.array([[10,0,2],[0,11,1],[0,0,1]],float),np.zeros(8),'digest'))}), \
                 patch.object(capture.cv2,'VideoCapture',return_value=camera), \
                 patch.object(capture.signal,'signal'), \
                 patch.object(capture.select,'select',side_effect=after_read), \
@@ -70,6 +76,12 @@ class WebcamCaptureTests(unittest.TestCase):
     def test_resolution_mismatch_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
             with self.assertRaisesRegex(ValueError,'分辨率'):self._capture(folder,mismatch=True)
+
+    def test_packaged_studio_delivers_frames_using_its_calibration_loader(self):
+        with tempfile.TemporaryDirectory() as folder:
+            _,events,pixels,_=self._capture(folder,packaged=True)
+            self.assertEqual(events[0]['calibration']['calibration_sha256'],'digest')
+            self.assertEqual(len(pixels),2)
 
     def test_record_replay_retains_identity_timing_and_no_depth(self):
         with tempfile.TemporaryDirectory() as folder:

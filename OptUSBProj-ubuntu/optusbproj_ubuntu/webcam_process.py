@@ -6,6 +6,7 @@ No JPEG IPC, mirroring, crop, depth, or inferred camera intrinsics.
 from __future__ import annotations
 import argparse
 from collections import deque
+from importlib import import_module
 from pathlib import Path
 import select
 import signal
@@ -17,16 +18,19 @@ import numpy as np
 
 if __package__:
     from .orbbec_process import send, PhaseRateLimiter
+    from .sam3d_studio_layout import studio_module_name
 else:
     from orbbec_process import send, PhaseRateLimiter
+    from sam3d_studio_layout import studio_module_name
 
 
 def run(args):
-    sys.path.insert(0, str(Path(args.studio).resolve()))
+    studio = Path(args.studio).resolve()
+    sys.path.insert(0, str(studio))
     from studio_paths import path
-    from webcam_camera_worker import load_calibration
+    module = studio_module_name(studio, 'studio.cameras.webcam_camera_worker')
     calibration_path = path('webcam_calibration')
-    original, k, d, digest = load_calibration(calibration_path)
+    original, k, d, digest = import_module(module).load_calibration(calibration_path)
     intrinsic = original['color_intrinsic']
     width, height = intrinsic['width'], intrinsic['height']
     cap = cv2.VideoCapture(original['device'], cv2.CAP_V4L2)

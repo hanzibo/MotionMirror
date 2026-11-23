@@ -27,6 +27,7 @@ from optusbproj_ubuntu.curobo_experiment import CuroboOfflineIK, export_robot, S
 from optusbproj_ubuntu.sam3d_transport import ImageSlot, Undistorter
 from optusbproj_ubuntu.rgbd_pose import camera_matrix, distortion_coefficients
 from optusbproj_ubuntu.sam3d_runtime_info import implementation_fingerprint
+from optusbproj_ubuntu.sam3d_studio_layout import load_launch_config
 
 
 def distribution(values):
@@ -187,8 +188,8 @@ def run(args):
     intrinsic = calibration['color_intrinsics']
     undistorter = Undistorter()
     k, distortion = camera_matrix(intrinsic), distortion_coefficients(calibration['color_distortion'])
-    sys.path.insert(0, str(args.studio))
-    from launch_config import LaunchConfig
+    sys.path.insert(0, str(args.studio.resolve()))
+    LaunchConfig = load_launch_config(args.studio)
     config = LaunchConfig.from_dict(json.loads(args.config.read_text())) if args.config else LaunchConfig()
     config.validate()
     models, axes = models_and_axes()
