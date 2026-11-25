@@ -1,7 +1,10 @@
 """Read-only bridge from the motion preview to a local VRM canvas."""
 
+import csv
 import json
 import time
+from collections import deque
+from itertools import islice
 from pathlib import Path
 
 from PySide6 import QtCore, QtWidgets
@@ -26,6 +29,7 @@ class PoseBridge(QtCore.QObject):
     modelChanged = QtCore.Signal(str)
     sceneChanged = QtCore.Signal(str)
     replayChanged = QtCore.Signal(str)
+    liveChanged = QtCore.Signal(str)
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -37,6 +41,19 @@ class PoseBridge(QtCore.QObject):
         self.expires_at = None
         self.status = "等待姿态"
         self._payload = None
+        self.live_enabled = False
+        self.live_tracker = None
+        self.live_context = None
+        self.live_seq = 0
+        self.live_packet = {}
+        self.live_trace = deque(maxlen=18000)
+        self.live_sample = None
+        self.live_in_flight = None
+        self.live_sent = 0
+        self.live_timing_at = 0
+        self.live_watchdog = QtCore.QTimer(self)
+        self.live_watchdog.setInterval(100)
+        self.live_watchdog.timeout.connect(self._watch_live)
 
     def publish(self, source, matrices, status="", expires_at=None):
         if matrices is not None and expires_at is not None and time.monotonic() >= expires_at:
@@ -82,6 +99,186 @@ class PoseBridge(QtCore.QObject):
                 }
             self._payload = json.dumps(packet)
         return self._payload
+
+    def _live_owner_context(self):
+        window = self.parent().parentWidget()
+        if window is None or getattr(window, "replay_mode", True):
+            return None, "实时移动需要主窗口的 Gemini RGB-D 与 Fast SAM"
+        if window.camera_source != "orbbec" or window.camera_capture_mode.currentData() != "rgbd":
+            return None, "请选择 Gemini 336L 和 RGB-D 采集模式"
+        if window.camera_worker is None or not window.rgbd_pose_enabled.isChecked():
+            return None, "请启动相机并开启 Fast SAM 视觉观测"
+        return (window.vision_epoch, window.camera_worker.capture_epoch), ""
+
+    def _publish_live(self, status, frame=None, sample=None):
+        packet = dict(status=status, frame=frame)
+        if frame is None and all(self.live_packet.get(key) == val for key, val in packet.items()):
+            return
+        self.live_seq += 1
+        self.live_packet = {**packet, "seq": self.live_seq}
+        self.live_sample = sample
+        self._send_live()
+
+    def _send_live(self):
+        # Keep only the latest pending packet while the web view consumes one.
+        if not self.live_enabled or self.live_in_flight is not None or self.live_sent == self.live_seq:
+            return
+        if self.live_sample is not None and time.monotonic_ns() - self.live_sample[0] > 500_000_000:
+            self.interrupt_live("视觉暂时中断 · 保持画面")
+            return
+        self.live_sent = self.live_seq
+        self.live_in_flight = (self.live_sent, self.live_sample, time.monotonic_ns())
+        self.liveChanged.emit(json.dumps(self.live_packet, allow_nan=False, separators=(",", ":")))
+
+    @QtCore.Slot(bool)
+    def setLiveEnabled(self, enabled):
+        if self.live_enabled == enabled:
+            return
+        self.live_enabled = enabled
+        self.live_tracker = None
+        self.live_context = None
+        self.live_floor = None
+        self.live_in_flight = None
+        if enabled:
+            self.live_sent = 0
+            self.live_watchdog.start()
+        else:
+            self.live_watchdog.stop()
+        self._publish_live("点击「校准并跟随」，先让全身与脚边地面入镜")
+        if enabled:
+            self._send_live()
+
+    @QtCore.Slot()
+    def calibrateLive(self):
+        if not self.live_enabled:
+            return
+        from .vrm_live import LiveVrmMotion
+
+        context, status = self._live_owner_context()
+        self.live_context = context
+        self.live_tracker = LiveVrmMotion() if context else None
+        self.live_floor = None
+        self.live_floor_attempt = 0
+        self.live_last_capture = None
+        self.live_begin = time.monotonic_ns() + 3_000_000_000
+        self.live_trace.clear()
+        self.live_timing_at = 0
+        self.live_in_flight = None
+        self._publish_live(status or "3 秒后采集 · 请正对相机、双臂自然下垂")
+
+    def interrupt_live(self, status, capture_ns=None):
+        if self.live_tracker is not None:
+            if capture_ns is not None and self.live_tracker.stamp is not None and capture_ns <= self.live_tracker.stamp:
+                return
+            self.live_tracker.interrupt()
+        self._publish_live(status)
+
+    def _check_live_context(self):
+        context, status = self._live_owner_context()
+        if context != self.live_context and self.live_context is not None:
+            self.live_tracker = None
+            self.live_context = None
+            self._publish_live(status or "视觉会话已变更 · 请重新校准")
+        elif status:
+            self._publish_live(status)
+        return context
+
+    def update_live(self, estimate, observation):
+        if not self._check_live_context() or self.live_tracker is None:
+            return
+        now = time.monotonic_ns()
+        if estimate.captured_mono_ns < self.live_begin:
+            seconds = max(0., (self.live_begin - now) / 1e9)
+            status = f"准备校准 · 余 {seconds:.1f} 秒" if seconds else "等待倒计时后的第一帧"
+            self._publish_live(status)
+            return
+        diagnostics = estimate.diagnostics
+        if (diagnostics.get("vision_epoch") != self.live_context[0]
+                or diagnostics.get("observation_source") != "sam3d"
+                or not diagnostics.get("sam_single_person")):
+            self.interrupt_live("需要 Fast SAM 的单人结果 · 保持画面")
+            return
+        if not 0 <= now - estimate.captured_mono_ns <= 500_000_000:
+            self.interrupt_live("姿态过期 · 保持画面")
+            return
+        self.live_last_capture = estimate.captured_mono_ns
+        from .vrm_live import camera_floor
+        import numpy as np
+
+        try:
+            height, width = estimate.frame_rgb.shape[:2]
+            foot = np.asarray(diagnostics["vrm_foot_pixels"])
+            if (foot.shape != (8, 2) or not np.isfinite(foot).all()
+                    or (foot < 4).any() or (foot > [width - 4, height - 4]).any()):
+                raise ValueError("双脚需要完整入镜")
+            if self.live_floor is None:
+                if (observation is None or observation.rgbd is None
+                        or not 0 <= now - observation.captured_mono_ns < 500_000_000):
+                    raise ValueError("等待有效 RGB-D 地面深度")
+                if now - self.live_floor_attempt < 350_000_000:
+                    return
+                self.live_floor_attempt = now
+                self.live_floor = camera_floor(observation)
+            frame, status = self.live_tracker.update(estimate, self.live_floor)
+        except (KeyError, ValueError, TypeError, np.linalg.LinAlgError) as exc:
+            if self.live_tracker.basis is None:
+                self.live_floor = None
+            self.interrupt_live(f"{exc} · 保持画面")
+            return
+        ready = time.monotonic_ns()
+        sample = None if frame is None else (estimate.captured_mono_ns, estimate.completed_mono_ns,
+                                             ready, frame["support"], frame["resumed"])
+        self._publish_live(status, frame, sample)
+
+    def _watch_live(self):
+        if not self.live_enabled or not self.parent().isVisible():
+            return
+        self._check_live_context()
+        if (self.live_packet.get("frame") is not None
+                and time.monotonic_ns() - self.live_last_capture > 500_000_000):
+            self.interrupt_live("视觉暂时中断 · 保持画面")
+
+    @QtCore.Slot(int, bool, result=str)
+    def liveConsumed(self, sequence, rendered):
+        pending = self.live_in_flight
+        if not self.live_enabled or pending is None or sequence != pending[0]:
+            return ""
+        self.live_in_flight = None
+        _, sample, sent = pending
+        submitted = time.monotonic_ns()
+        self._send_live()
+        if sample is None or not rendered:
+            return ""
+        captured, completed, ready, support, resumed = sample
+        self.live_trace.append((sequence, captured, completed, ready, submitted,
+                                (submitted - captured) / 1e6, *support, resumed, sent))
+        if submitted - self.live_timing_at < 750_000_000:
+            return ""
+        self.live_timing_at = submitted
+        samples = list(islice(reversed(self.live_trace), 32))
+        recent = sorted(row[5] for row in samples)
+        span = samples[0][1] - samples[-1][1]
+        rate = f" · 姿态送达 {(len(samples) - 1) * 1e9 / span:.1f} Hz" if span > 0 else ""
+        return f"帧龄 {recent[len(recent) // 2]:.0f} ms P50 / {recent[int(.95 * (len(recent) - 1))]:.0f} ms P95{rate}"
+
+    @QtCore.Slot(result=str)
+    def saveLiveTrace(self):
+        if not self.live_trace:
+            return "尚无实时渲染记录"
+        folder = PROJECT / "recordings" / "vrm_live"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1_000_000:06d}.csv"
+            with path.open("x", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(("sequence", "capture_host_ns", "sam_ready_ns", "pose_ready_ns",
+                                 "render_ack_ns", "age_ms", "left_support", "right_support", "resumed",
+                                 "qt_sent_ns"))
+                writer.writerows(self.live_trace)
+        except OSError as exc:
+            return f"保存失败：{exc}"
+        return f"诊断已保存到 {path.relative_to(PROJECT)}"
+
 
 class VrmPreview(QtWidgets.QDialog):
     def __init__(self, parent):

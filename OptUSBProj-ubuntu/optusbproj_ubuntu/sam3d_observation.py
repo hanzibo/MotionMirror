@@ -26,8 +26,10 @@ def observation_from_pose(pose, observation, metadata, elapsed, epoch, *, source
         raw_mhr127=np.asarray(pose['pred_joint_coords']).tolist(),
         reject_reason=('InstantHMR 骨架预览' if source == 'instanthmr'
                        else 'SAM 模型骨架直接参考实验') + '；非深度测量')
-    if source == 'instanthmr':
-        diagnostics['pred_cam_t'] = pose['pred_cam_t'].tolist()
+    if 'pred_cam_t' in pose:
+        diagnostics['pred_cam_t'] = np.asarray(pose['pred_cam_t']).tolist()
+    if source == 'sam3d':
+        diagnostics['vrm_foot_pixels'] = np.asarray(pose['pred_keypoints_2d'])[13:21].tolist()
     return RGBDPoseEstimate(observation.captured_mono_ns, xy, np.zeros(133), points,
         np.ones(8, bool), [f'{model} 模型预测']*8, np.full((8,2),np.nan),
         np.zeros(8), np.full(8,np.nan), lengths, elapsed, time.monotonic_ns(),

@@ -946,6 +946,9 @@ class FusionWindow(BodyWindow):
     def _sam_frame_unavailable(self, frame):
         epoch, captured_ns, reason = frame
         if self.sender() is self.pose_worker and epoch == self.vision_epoch and self.rgbd_pose_enabled.isChecked():
+            vrm = getattr(self, 'vrm_preview', None)
+            if vrm is not None and vrm.bridge.live_enabled:
+                vrm.bridge.interrupt_live("SAM 本帧无效 · 保持画面", captured_ns)
             if self.sam_pose_runtime.note_unavailable(epoch, captured_ns, reason):
                 self._render_dirty = True
                 dialog = self.real_robot_dialog
@@ -1067,6 +1070,9 @@ class FusionWindow(BodyWindow):
         if timing is not None:
             timing['gui_consumed_mono_ns']=time.monotonic_ns()
         self.last_pose_estimate = estimate
+        vrm = getattr(self, 'vrm_preview', None)
+        if vrm is not None and vrm.isVisible() and vrm.bridge.live_enabled:
+            vrm.bridge.update_live(estimate, self.last_rgbd_observation)
         preview=getattr(self,'sam_stl_window',None)
         if estimate.diagnostics.get('vision_epoch') == self.vision_epoch:
             self.sam_pose_runtime.update(estimate)

@@ -107,3 +107,25 @@ export function createFootLock(humanoid, actor, retarget, replay) {
     }
   };
 }
+
+export function createLiveFootLock(humanoid) {
+  const legs = ['left', 'right'].map((side) => {
+    const bone = (name) => humanoid.getNormalizedBoneNode(side + name);
+    const ankle = bone('Foot');
+    return { hip: bone('UpperLeg'), knee: bone('LowerLeg'), ankle,
+      contact: bone('Toes') ?? ankle, anchor: null, weight: 0 };
+  });
+  return (supported, dt, reset) => {
+    for (const [i, leg] of legs.entries()) {
+      if (reset) {
+        leg.anchor = null;
+        leg.weight = 0;
+      }
+      if (supported[i] && leg.anchor === null) leg.anchor = leg.contact.getWorldPosition(new Vector3());
+      const step = Math.min(1, dt / 0.12);
+      leg.weight = supported[i] ? Math.min(1, leg.weight + step) : Math.max(0, leg.weight - step);
+      if (leg.weight > 0 && leg.anchor) solveLeg(leg, leg.anchor, smoothstep(leg.weight));
+      if (leg.weight === 0 && !supported[i]) leg.anchor = null;
+    }
+  };
+}

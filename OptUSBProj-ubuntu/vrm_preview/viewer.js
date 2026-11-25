@@ -5,7 +5,8 @@ import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { createRetargeter } from './retarget.js';
 import { createStageMotion, readStage } from './stage.js';
 import { parseReplay, replaySampler } from './replay.js';
-import { createFootLock } from './foot_lock.js';
+import { createFootLock, createLiveFootLock } from './foot_lock.js';
+import { createLiveMotion } from './live_motion.js';
 
 const modelStatus = document.getElementById('model');
 const poseStatus = document.getElementById('pose');
@@ -121,9 +122,24 @@ function start(bridge) {
   const portraitButton = document.getElementById('portrait');
   const smileButton = document.getElementById('smile');
   const springs = document.getElementById('springs');
+  const liveControls = document.getElementById('live-controls');
+  const liveTiming = document.getElementById('live-timing');
+  const liveFps = document.getElementById('live-fps');
+  const liveSaveStatus = document.getElementById('live-save-status');
+  const liveLock = document.getElementById('live-lock');
+  const liveMotion = createLiveMotion();
+  let liveFootLock;
+  let liveMode = false;
+  let liveGeneration = 0;
+  let livePending;
+  let liveScale = 0.8;
+  let fpsStart = 0;
+  let fpsFrames = 0;
+  let fpsBalance = 0;
   const neutral = document.getElementById('hand-neutral');
   const isDemo = () => mode.value !== 'tracking';
-  const isRoom = () => mode.value === 'room';
+  const isLive = () => mode.value === 'live';
+  const isRoom = () => mode.value === 'room' || isLive();
   const roomLoader = new GLTFLoader();
   const defaultRoom = new URL('scenes/afternoon-studio.glb', document.baseURI).href;
   let room;
@@ -150,8 +166,8 @@ function start(bridge) {
   function updateReplayUI() {
     const active = replayActive();
     replayControls.hidden = !active;
-    document.getElementById('walking-help').hidden = active;
-    home.hidden = active;
+    document.getElementById('walking-help').hidden = active || isLive();
+    home.hidden = active || isLive();
     if (!active) pauseReplay();
     if (!active && replay) {
       poseStatus.textContent = '';
@@ -216,6 +232,7 @@ function start(bridge) {
     home.disabled = !active;
     controls.enablePan = !active;
     movement.use(active ? room.options : undefined);
+    if (avatar) liveFootLock = createLiveFootLock(avatar.humanoid);
     reset();
   }
 
@@ -250,8 +267,23 @@ function start(bridge) {
   }
 
   home.onclick = () => { movement.reset(); reset(); canvas.focus(); };
+  document.getElementById('live-calibrate').onclick = () => {
+    ++liveGeneration;
+    livePending = undefined;
+    liveTiming.textContent = '';
+    liveSaveStatus.hidden = true;
+    liveMotion.reset();
+    bridge.calibrateLive();
+  };
+  document.getElementById('live-save').onclick = () => bridge.saveLiveTrace((status) => {
+    liveSaveStatus.textContent = status;
+    liveSaveStatus.hidden = false;
+  });
+  liveLock.onchange = () => {
+    if (avatar) liveFootLock = createLiveFootLock(avatar.humanoid);
+  };
   bridge.sceneChanged.connect((url) => {
-    mode.value = 'room';
+    if (!isLive()) mode.value = 'room';
     loadRoom(url);
     updateMode();
   });
@@ -278,13 +310,26 @@ function start(bridge) {
 
   function updateMode() {
     const demo = isDemo();
+    if (liveMode !== isLive()) {
+      liveMode = isLive();
+      ++liveGeneration;
+      sequence = -1;
+      livePending = undefined;
+      liveMotion.reset();
+      liveTiming.textContent = '';
+      liveFps.textContent = '';
+      liveScale = 0.8;
+      fpsStart = fpsFrames = fpsBalance = 0;
+      bridge.setLiveEnabled(liveMode);
+    }
     demoControls.hidden = !demo;
     roomControls.hidden = !isRoom();
+    liveControls.hidden = !liveMode;
     updateReplayUI();
     scene.background = new Color(isRoom() ? 0x343c45 : demo ? 0x393044 : 0x171b23);
     comparisonLight.visible = grid.visible = !demo;
     studioLights.visible = demo;
-    renderer.setPixelRatio(demo ? Math.min(window.devicePixelRatio || 1, 1.5) : 1);
+    renderer.setPixelRatio(isLive() ? liveScale : demo ? Math.min(window.devicePixelRatio || 1, 1.5) : 1);
     if (!demo) {
       portrait = false;
       portraitButton.setAttribute('aria-pressed', 'false');
@@ -352,6 +397,7 @@ function start(bridge) {
       VRMUtils.rotateVRM0(vrm);
       actor.add(vrm.scene);
       avatar = vrm;
+      liveFootLock = createLiveFootLock(vrm.humanoid);
       springBones = vrm.springBoneManager;
       springs.disabled = !springBones?.joints.size;
       const expressions = vrm.expressionManager;
@@ -380,6 +426,54 @@ function start(bridge) {
   bridge.modelUrl(load);
   bridge.replayChanged.connect(loadReplay);
   bridge.replayUrl(loadReplay);
+  function acknowledgeLive(seq, rendered) {
+    if (livePending !== seq) return;
+    livePending = undefined;
+    const generation = liveGeneration;
+    bridge.liveConsumed(seq, rendered, (message) => {
+      if (message && generation === liveGeneration) liveTiming.textContent = message;
+    });
+  }
+  bridge.liveChanged.connect((raw) => {
+    if (!isLive()) return;
+    const packet = JSON.parse(raw);
+    livePending = packet.seq;
+    liveMotion.receive(packet);
+    const supported = packet.frame?.support.map((locked, side) => locked ? (side === 0 ? '左' : '右') : '').filter(Boolean);
+    const status = packet.status || (liveLock.checked && supported?.length
+      ? `实时跟随 · 锁定${supported.join('、')}脚` : '实时跟随');
+    if (poseStatus.textContent !== status) poseStatus.textContent = status;
+    if (!packet.frame || document.hidden || !room || !avatar) acknowledgeLive(packet.seq, false);
+  });
+  document.addEventListener('visibilitychange', () => {
+    fpsStart = fpsFrames = fpsBalance = 0;
+    if (document.hidden && livePending !== undefined) acknowledgeLive(livePending, false);
+  });
+
+  function updateLiveFps(now) {
+    if (!fpsStart) {
+      fpsStart = now;
+      return;
+    }
+    fpsFrames++;
+    const interval = now - fpsStart;
+    if (interval < 1000) return;
+    const fps = 1000 * fpsFrames / interval;
+    fpsStart = now;
+    fpsFrames = 0;
+    if (fps < 48) fpsBalance = Math.min(0, fpsBalance) - 1;
+    else if (fps > 56) fpsBalance = Math.max(0, fpsBalance) + 1;
+    else fpsBalance = 0;
+    const previous = liveScale;
+    if (fpsBalance <= -2) liveScale = Math.max(0.65, liveScale - 0.1);
+    if (fpsBalance >= 4) liveScale = Math.min(1, liveScale + 0.1);
+    if (Math.abs(previous - liveScale) > 0.001) {
+      renderer.setPixelRatio(liveScale);
+      fpsBalance = 0;
+    }
+    liveFps.textContent = `画面 ${Math.round(fps)} FPS · 渲染比例 ${Math.round(liveScale * 100)}%`;
+  }
+
   function render() {
     if (!isRoom() || !room) {
       renderer.render(scene, camera);
@@ -405,12 +499,13 @@ function start(bridge) {
     if (document.hidden || (!isRoom() && now - lastPaint < 32)) return;
     const dt = Math.min(0.1, (now - lastPaint) / 1000);
     lastPaint = now;
-    if (retarget && !inFlight && now - lastPoll >= 32) {
+    if (!isLive() && retarget && !inFlight && now - lastPoll >= 32) {
       lastPoll = now;
       inFlight = true;
+      const generation = liveGeneration;
       const receive = (raw) => {
         inFlight = false;
-        if (!raw) return;
+        if (!raw || generation !== liveGeneration) return;
         const frame = JSON.parse(raw);
         sequence = frame.seq;
         if (frame.rotations) {
@@ -421,9 +516,13 @@ function start(bridge) {
       };
       bridge.latest(sequence, receive);
     }
+    let renderedSequence;
     if (isRoom()) {
       let frame;
-      if (replayActive()) {
+      if (isLive()) {
+        if (room && avatar) renderedSequence = liveMotion.update(dt);
+        frame = liveMotion.frame;
+      } else if (replayActive()) {
         if (replayPlaying && room && avatar) {
           replayTime = Math.min(replay.duration, replayTime + dt);
           if (replayTime >= replay.duration) pauseReplay();
@@ -436,7 +535,10 @@ function start(bridge) {
       movement.update(dt, height, portrait, frame);
       const sample = frame?.rotations ?? movement.samplePose(rotations);
       if (sample !== rotations || sample !== roomPose) retarget?.(sample, neutral.value);
-      if (frame && room && !frame.held && replayLock.checked) {
+      if (isLive() && room) {
+        if (liveLock.checked) liveFootLock?.(frame.support, liveMotion.tracking ? dt : 0, frame.resetContact);
+        frame.resetContact = false;
+      } else if (frame && room && !frame.held && replayLock.checked) {
         footLock?.(replayTime, frame, neutral.value);
       }
       roomPose = sample;
@@ -449,6 +551,8 @@ function start(bridge) {
     animateExpression(now, dt);
     avatar?.update(dt);
     render();
+    if (isLive() && room && avatar) updateLiveFps(now);
+    if (renderedSequence !== undefined) acknowledgeLive(renderedSequence, true);
   }
   requestAnimationFrame(tick);
 }

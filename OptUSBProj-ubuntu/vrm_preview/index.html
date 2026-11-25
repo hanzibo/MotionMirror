@@ -21,7 +21,7 @@ button[aria-pressed="true"] { background: #423759; border-color: #9c86c2; }
 [hidden] { display: none !important; }
 #pose:empty { display: none; }
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-#room-controls, #replay-controls { flex-basis: 100%; }
+#room-controls, #replay-controls, #live-controls { flex-basis: 100%; }
 #replay-time { flex: 1; min-width: 120px; }
 </style>
 <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
@@ -41,6 +41,7 @@ button[aria-pressed="true"] { background: #423759; border-color: #9c86c2; }
       <option value="tracking">动捕对照</option>
       <option value="demo">角色演示</option>
       <option value="room">场景漫游</option>
+      <option value="live">相机实时移动</option>
     </select>
   </label>
   <div id="demo-controls" class="controls" hidden>
@@ -62,6 +63,14 @@ button[aria-pressed="true"] { background: #423759; border-color: #9c86c2; }
     <output id="replay-clock" for="replay-time"></output>
     <label id="replay-support"><input id="replay-lock" type="checkbox" checked>支撑脚锁定</label>
     <button id="replay-close" type="button">退出回放</button>
+  </div>
+  <div id="live-controls" class="controls" hidden>
+    <button id="live-calibrate" type="button">校准并跟随</button>
+    <label><input id="live-lock" type="checkbox" checked>支撑脚锁定</label>
+    <button id="live-save" type="button">保存时序诊断</button>
+    <span id="live-timing" role="status"></span>
+    <span id="live-fps" role="status"></span>
+    <span id="live-save-status" role="status" hidden></span>
   </div>
 </header>
 <canvas id="stage" tabindex="0" aria-label="VRM 人物预览"></canvas>
