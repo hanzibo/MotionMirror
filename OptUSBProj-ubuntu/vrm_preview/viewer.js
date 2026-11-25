@@ -1,22 +1,42 @@
-import { Color, GridHelper, HemisphereLight, PerspectiveCamera, Scene, Vector3, WebGLRenderer } from 'three';
+import { CanvasTexture, Color, DirectionalLight, GridHelper, Group, HemisphereLight, Mesh, MeshBasicMaterial, PerspectiveCamera, PlaneGeometry, Scene, Vector3, WebGLRenderer } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { createRetargeter } from './retarget.js';
+import { createStageMotion, readStage } from './stage.js';
+import { parseReplay, replaySampler } from './replay.js';
+import { createFootLock } from './foot_lock.js';
 
 const modelStatus = document.getElementById('model');
 const poseStatus = document.getElementById('pose');
 
-function readModel(url) {
+function readAsset(url) {
   return new Promise((resolve, reject) => {
     // Qt WebEngine supports local-file XHR. Chromium fetch rejects file: URLs.
     const request = new XMLHttpRequest();
     request.open('GET', url);
     request.responseType = 'arraybuffer';
     request.onload = () => request.response?.byteLength ? resolve(request.response) : reject(new Error('文件为空'));
-    request.onerror = () => reject(new Error('无法读取模型文件'));
+    request.onerror = () => reject(new Error('无法读取文件'));
     request.send();
   });
+}
+
+function makeContactShadow() {
+  const image = document.createElement('canvas');
+  image.width = image.height = 64;
+  const ctx = image.getContext('2d');
+  const fade = ctx.createRadialGradient(32, 32, 3, 32, 32, 32);
+  fade.addColorStop(0, 'rgba(30,21,30,0.40)');
+  fade.addColorStop(1, 'rgba(30,21,30,0)');
+  ctx.fillStyle = fade;
+  ctx.fillRect(0, 0, 64, 64);
+  const shadow = new Mesh(new PlaneGeometry(1.04, 0.85), new MeshBasicMaterial({
+    map: new CanvasTexture(image), transparent: true, depthWrite: false, polygonOffset: true,
+    polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+  }));
+  shadow.rotation.x = -Math.PI / 2;
+  return shadow;
 }
 
 function start(bridge) {
@@ -24,21 +44,46 @@ function start(bridge) {
   const renderer = new WebGLRenderer({ canvas, antialias: true });
   renderer.setPixelRatio(1);
   const scene = new Scene();
-  scene.background = new Color(0x171b23);
-  scene.add(new HemisphereLight(0xfff9ed, 0x74819d, 2.4));
-  scene.add(new GridHelper(5, 20, 0x455064, 0x2d3544));
-  const camera = new PerspectiveCamera(34, 1, 0.05, 30);
+  const comparisonLight = new HemisphereLight(0xfff9ed, 0x74819d, 2.4);
+  const grid = new GridHelper(5, 20, 0x455064, 0x2d3544);
+  const actor = new Group();
+  const studioLights = new Group();
+  studioLights.add(new HemisphereLight(0xfffaf5, 0xbfb0ba, 1.85));
+  for (const [color, intensity, position] of [
+    [0xfff3e9, 0.95, [-1.3, 0.8, 3]],
+    [0xfff8f5, 0.62, [0.8, -0.6, 3]],
+    [0xc8d7ff, 0.30, [1.5, 1, -2]],
+  ]) {
+    const light = new DirectionalLight(color, intensity);
+    light.position.set(...position);
+    studioLights.add(light, light.target);
+  }
+  actor.add(studioLights);
+  const contact = makeContactShadow();
+  contact.layers.set(1);
+  const roomLighting = new Group();
+  const windowLight = new DirectionalLight(0xffe8cf, 1.05);
+  windowLight.position.set(-2, 5, 4);
+  roomLighting.add(windowLight, new HemisphereLight(0xfff3e2, 0x847487, 1.55));
+  roomLighting.traverse((node) => node.layers.set(1));
+  scene.add(comparisonLight, roomLighting, contact, actor, grid);
+  const camera = new PerspectiveCamera(34, 1, 0.05, 100);
   const controls = new OrbitControls(camera, canvas);
   controls.minDistance = 0.5;
   controls.maxDistance = 10;
-  function reset(height = 1.7) {
-    controls.target.set(0, height / 2, 0);
-    camera.position.set(0, height / 2, height * 2.25);
-    controls.update();
-  }
+  controls.maxPolarAngle = Math.PI * 0.49;
+  const movement = createStageMotion(canvas, actor, camera, controls);
   let height = 1.7;
+  let portrait = false;
+  function reset() {
+    movement.placeView(height, portrait);
+  }
   reset();
-  document.getElementById('reset').onclick = () => reset(height);
+  document.getElementById('reset').onclick = () => {
+    portrait = false;
+    portraitButton.setAttribute('aria-pressed', 'false');
+    reset();
+  };
   function resize() {
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
@@ -47,19 +92,238 @@ function start(bridge) {
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
   }
-  window.addEventListener('resize', resize);
+  new ResizeObserver(resize).observe(canvas);
   resize();
 
   const loader = new GLTFLoader();
-  // Secondary hair/accessory physics is unnecessary for the motion comparison.
-  loader.register((parser) => new VRMLoaderPlugin(parser, { springBonePlugin: { name: 'VRMSpringBoneLoaderPlugin', afterRoot() {} } }));
+  loader.register((parser) => new VRMLoaderPlugin(parser));
   let avatar;
+  let springBones;
+  let blinkNames = [];
+  let smileName;
+  let blinkAt = Infinity;
+  let smiling = false;
+  let smileWeight = 0;
   let retarget;
   let rotations = {};
+  let sequence = -1;
+  const mode = document.getElementById('mode');
+  const demoControls = document.getElementById('demo-controls');
+  const roomControls = document.getElementById('room-controls');
+  const sceneStatus = document.getElementById('scene-status');
+  const home = document.getElementById('home');
+  const replayControls = document.getElementById('replay-controls');
+  const replaySlider = document.getElementById('replay-time');
+  const replayPlay = document.getElementById('replay-play');
+  const replayClock = document.getElementById('replay-clock');
+  const replayError = document.getElementById('replay-error');
+  const replayLock = document.getElementById('replay-lock');
+  const portraitButton = document.getElementById('portrait');
+  const smileButton = document.getElementById('smile');
+  const springs = document.getElementById('springs');
   const neutral = document.getElementById('hand-neutral');
+  const isDemo = () => mode.value !== 'tracking';
+  const isRoom = () => mode.value === 'room';
+  const roomLoader = new GLTFLoader();
+  const defaultRoom = new URL('scenes/afternoon-studio.glb', document.baseURI).href;
+  let room;
+  let roomRequest = 0;
+  let loadingRoom = false;
+  let replay;
+  let replayRequest = 0;
+  let replayTime = 0;
+  let replayPlaying = false;
+  let footLock;
+  const replayActive = () => mode.value === 'room' && Boolean(replay);
+
+  function updateFootLock() {
+    const hasSupport = replay && Object.values(replay.support).some((spans) => spans.length > 0);
+    footLock = hasSupport && avatar ? createFootLock(avatar.humanoid, actor, retarget, replay) : undefined;
+    document.getElementById('replay-support').hidden = !hasSupport;
+  }
+
+  function pauseReplay() {
+    replayPlaying = false;
+    replayPlay.textContent = '播放';
+  }
+
+  function updateReplayUI() {
+    const active = replayActive();
+    replayControls.hidden = !active;
+    document.getElementById('walking-help').hidden = active;
+    home.hidden = active;
+    if (!active) pauseReplay();
+    if (!active && replay) {
+      poseStatus.textContent = '';
+      sequence = -1;
+    }
+  }
+
+  async function loadReplay(url) {
+    if (!url) return;
+    const request = ++replayRequest;
+    replayError.hidden = true;
+    try {
+      const bytes = await readAsset(url);
+      if (request !== replayRequest) return;
+      if (bytes.byteLength > 32 * 1024 * 1024) throw new Error('回放文件超过 32 MiB');
+      const data = parseReplay(JSON.parse(new TextDecoder().decode(bytes)));
+      replay = { ...data, sample: replaySampler(data) };
+      updateFootLock();
+      replayTime = 0;
+      pauseReplay();
+      replaySlider.max = String(data.duration);
+      replaySlider.step = 'any';
+      mode.value = 'room';
+      updateMode();
+    } catch (error) {
+      if (request !== replayRequest) return;
+      replayError.textContent = `回放打开失败：${error.message}`;
+      replayError.hidden = false;
+    }
+  }
+
+  replayPlay.onclick = () => {
+    if (replayPlaying) {
+      pauseReplay();
+    } else {
+      if (replayTime >= replay.duration) replayTime = 0;
+      replayPlaying = true;
+      replayPlay.textContent = '暂停';
+    }
+  };
+  replaySlider.oninput = () => {
+    pauseReplay();
+    replayTime = Number(replaySlider.value);
+  };
+  document.getElementById('replay-close').onclick = () => {
+    ++replayRequest;
+    replayError.hidden = true;
+    replay = undefined;
+    updateFootLock();
+    movement.reset();
+    sequence = -1;
+    poseStatus.textContent = '';
+    updateReplayUI();
+    reset();
+  };
+
+  function showRoom() {
+    const active = isRoom() && Boolean(room);
+    if (room) room.root.visible = active;
+    contact.visible = active && Boolean(avatar);
+    roomLighting.visible = active;
+    home.disabled = !active;
+    controls.enablePan = !active;
+    movement.use(active ? room.options : undefined);
+    reset();
+  }
+
+  async function loadRoom(url) {
+    const id = ++roomRequest;
+    loadingRoom = true;
+    sceneStatus.textContent = '正在加载布景…';
+    let gltf;
+    try {
+      const bytes = await readAsset(url);
+      if (id !== roomRequest) return;
+      gltf = await roomLoader.parseAsync(bytes, new URL('.', url).href);
+      if (id !== roomRequest) {
+        VRMUtils.deepDispose(gltf.scene);
+        return;
+      }
+      const options = readStage(gltf.scene);
+      if (room) {
+        room.root.removeFromParent();
+        VRMUtils.deepDispose(room.root);
+      }
+      room = { root: gltf.scene, options };
+      scene.add(room.root);
+      showRoom();
+      sceneStatus.textContent = url === defaultRoom ? '午后工作室' : decodeURIComponent(new URL(url).pathname.split('/').pop());
+    } catch (error) {
+      if (gltf && room?.root !== gltf.scene) VRMUtils.deepDispose(gltf.scene);
+      if (id === roomRequest) sceneStatus.textContent = `布景加载失败：${error.message}`;
+    } finally {
+      if (id === roomRequest) loadingRoom = false;
+    }
+  }
+
+  home.onclick = () => { movement.reset(); reset(); canvas.focus(); };
+  bridge.sceneChanged.connect((url) => {
+    mode.value = 'room';
+    loadRoom(url);
+    updateMode();
+  });
+
+  function updateSpringBones() {
+    if (!avatar || !springBones) return;
+    const active = isDemo() && springs.checked;
+    if (active === Boolean(avatar.springBoneManager)) return;
+    avatar.scene.updateMatrixWorld(true);
+    springBones.reset();
+    // Keep the normal VRM update path for expressions, materials and constraints.
+    avatar.springBoneManager = active ? springBones : undefined;
+  }
+
+  function resetExpression() {
+    smiling = false;
+    smileWeight = 0;
+    smileButton.setAttribute('aria-pressed', 'false');
+    blinkAt = performance.now() + 1600;
+    const expressions = avatar?.expressionManager;
+    if (smileName) expressions.setValue(smileName, 0);
+    for (const name of blinkNames) expressions.setValue(name, 0);
+  }
+
+  function updateMode() {
+    const demo = isDemo();
+    demoControls.hidden = !demo;
+    roomControls.hidden = !isRoom();
+    updateReplayUI();
+    scene.background = new Color(isRoom() ? 0x343c45 : demo ? 0x393044 : 0x171b23);
+    comparisonLight.visible = grid.visible = !demo;
+    studioLights.visible = demo;
+    renderer.setPixelRatio(demo ? Math.min(window.devicePixelRatio || 1, 1.5) : 1);
+    if (!demo) {
+      portrait = false;
+      portraitButton.setAttribute('aria-pressed', 'false');
+    }
+    showRoom();
+    if (isRoom() && !room && !loadingRoom) loadRoom(defaultRoom);
+    retarget?.(rotations, neutral.value);
+    resetExpression();
+    updateSpringBones();
+  }
+  mode.onchange = updateMode;
+  springs.onchange = updateSpringBones;
+  smileButton.onclick = () => {
+    smiling = !smiling;
+    smileButton.setAttribute('aria-pressed', String(smiling));
+  };
+  portraitButton.onclick = () => {
+    portrait = !portrait;
+    portraitButton.setAttribute('aria-pressed', String(portrait));
+    reset();
+  };
+  smileButton.disabled = springs.disabled = true;
+  updateMode();
+
+  function animateExpression(now, dt) {
+    if (!isDemo() || !avatar?.expressionManager) return;
+    const expressions = avatar.expressionManager;
+    const elapsed = now - blinkAt;
+    if (elapsed >= 180) blinkAt = now + 2600 + Math.random() * 2400;
+    const blink = elapsed > 0 && elapsed < 180 ? Math.sin(Math.PI * elapsed / 180) : 0;
+    for (const name of blinkNames) expressions.setValue(name, blink);
+    if (smileName) {
+      smileWeight += ((smiling ? 0.75 : 0) - smileWeight) * (1 - Math.exp(-12 * dt));
+      expressions.setValue(smileName, smileWeight);
+    }
+  }
+
   neutral.onchange = () => retarget?.(rotations, neutral.value);
   let loadId = 0;
-  let sequence = -1;
   let inFlight = false;
   async function load(url) {
     const id = ++loadId;
@@ -70,7 +334,7 @@ function start(bridge) {
     modelStatus.textContent = '正在加载 VRM…';
     let gltf;
     try {
-      const bytes = await readModel(url);
+      const bytes = await readAsset(url);
       if (id !== loadId) return;
       gltf = await loader.parseAsync(bytes, new URL('.', url).href);
       if (id !== loadId) {
@@ -80,18 +344,29 @@ function start(bridge) {
       const vrm = gltf.userData.vrm;
       if (!vrm) throw new Error('文件缺少 VRM 人体定义');
       const apply = createRetargeter(vrm);
-      height = vrm.humanoid.getRawBoneNode('head').getWorldPosition(new Vector3()).y * 1.12;
+      height = Math.max(0.5, vrm.humanoid.getRawBoneNode('head').getWorldPosition(new Vector3()).y * 1.12);
       if (avatar) {
-        scene.remove(avatar.scene);
+        avatar.scene.removeFromParent();
         VRMUtils.deepDispose(avatar.scene);
       }
       VRMUtils.rotateVRM0(vrm);
-      scene.add(vrm.scene);
+      actor.add(vrm.scene);
       avatar = vrm;
+      springBones = vrm.springBoneManager;
+      springs.disabled = !springBones?.joints.size;
+      const expressions = vrm.expressionManager;
+      blinkNames = expressions?.getExpression('blink') ? ['blink'] :
+        ['blinkLeft', 'blinkRight'].filter((name) => expressions?.getExpression(name));
+      smileName = expressions?.getExpression('happy') ? 'happy' : null;
+      smileButton.disabled = !smileName;
+      resetExpression();
+      updateSpringBones();
       retarget = apply;
+      updateFootLock();
       retarget(rotations, neutral.value);
       sequence = -1;
-      reset(Math.max(0.5, height));
+      reset();
+      contact.visible = isRoom() && Boolean(room);
       // Skinned meshes use their rest-pose bounds, which can clip moved limbs.
       avatar.scene.traverse((object) => { if (object.isSkinnedMesh) object.frustumCulled = false; });
       modelStatus.textContent = 'VRM 已加载';
@@ -103,28 +378,77 @@ function start(bridge) {
 
   bridge.modelChanged.connect(load);
   bridge.modelUrl(load);
+  bridge.replayChanged.connect(loadReplay);
+  bridge.replayUrl(loadReplay);
+  function render() {
+    if (!isRoom() || !room) {
+      renderer.render(scene, camera);
+      return;
+    }
+    // Retain the room depth when drawing the avatar, but use its own portrait lighting.
+    camera.layers.set(1);
+    renderer.render(scene, camera);
+    const background = scene.background;
+    scene.background = null;
+    renderer.autoClear = false;
+    camera.layers.set(0);
+    renderer.render(scene, camera);
+    renderer.autoClear = true;
+    scene.background = background;
+  }
+
   let lastPaint = 0;
+  let lastPoll = 0;
+  let roomPose;
   function tick(now) {
     requestAnimationFrame(tick);
-    if (document.hidden || now - lastPaint < 32) return;
+    if (document.hidden || (!isRoom() && now - lastPaint < 32)) return;
     const dt = Math.min(0.1, (now - lastPaint) / 1000);
     lastPaint = now;
-    if (retarget && !inFlight) {
+    if (retarget && !inFlight && now - lastPoll >= 32) {
+      lastPoll = now;
       inFlight = true;
-      bridge.latest(sequence, (raw) => {
+      const receive = (raw) => {
         inFlight = false;
         if (!raw) return;
         const frame = JSON.parse(raw);
         sequence = frame.seq;
         if (frame.rotations) {
           rotations = frame.rotations;
-          retarget(rotations, neutral.value);
+          if (!isRoom()) retarget(rotations, neutral.value);
         }
-        poseStatus.textContent = [frame.source, frame.status].filter(Boolean).join(' · ');
-      });
+        if (!replayActive()) poseStatus.textContent = [frame.source, frame.status].filter(Boolean).join(' · ');
+      };
+      bridge.latest(sequence, receive);
     }
+    if (isRoom()) {
+      let frame;
+      if (replayActive()) {
+        if (replayPlaying && room && avatar) {
+          replayTime = Math.min(replay.duration, replayTime + dt);
+          if (replayTime >= replay.duration) pauseReplay();
+        }
+        replaySlider.value = replayTime;
+        replayClock.textContent = `${replayTime.toFixed(2)} / ${replay.duration.toFixed(2)} 秒`;
+        frame = replay.sample(replayTime);
+        poseStatus.textContent = `${replay.name}${frame.held ? ' · 缺帧，保持姿态' : ''}`;
+      }
+      movement.update(dt, height, portrait, frame);
+      const sample = frame?.rotations ?? movement.samplePose(rotations);
+      if (sample !== rotations || sample !== roomPose) retarget?.(sample, neutral.value);
+      if (frame && room && !frame.held && replayLock.checked) {
+        footLock?.(replayTime, frame, neutral.value);
+      }
+      roomPose = sample;
+      contact.position.copy(actor.position);
+      contact.position.y += 0.026;
+    } else {
+      roomPose = undefined;
+      controls.update();
+    }
+    animateExpression(now, dt);
     avatar?.update(dt);
-    renderer.render(scene, camera);
+    render();
   }
   requestAnimationFrame(tick);
 }

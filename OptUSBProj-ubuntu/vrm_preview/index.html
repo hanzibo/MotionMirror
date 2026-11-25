@@ -6,19 +6,28 @@
 <title>WT901 · VRM 动捕预览</title>
 <style>
 :root { color-scheme: dark; font: 14px system-ui, sans-serif; }
-body { margin: 0; background: #171b23; color: #ebeff5; }
-canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
-header { position: fixed; top: 12px; left: 12px; right: 12px; display: flex;
-  flex-wrap: wrap; gap: 8px; align-items: center; pointer-events: none; }
-header > * { border: 1px solid #536074; border-radius: 6px; background: #202733;
+body { margin: 0; height: 100vh; display: flex; flex-direction: column;
+  background: #171b23; color: #ebeff5; }
+canvas { display: block; flex: 1; min-height: 0; width: 100%; touch-action: none; }
+canvas:focus-visible { outline: 2px solid #9c86c2; outline-offset: -2px; }
+header { display: flex; padding: 10px 12px; border-bottom: 1px solid #333d4c;
+  flex-wrap: wrap; gap: 8px; align-items: center; }
+header > :not(.controls), .controls > * {
+  border: 1px solid #536074; border-radius: 6px; background: #202733;
   color: inherit; padding: 6px 10px; }
-button, select { cursor: pointer; pointer-events: auto; font: inherit; }
+button, select, input { cursor: pointer; font: inherit; }
+button:disabled, select:disabled { cursor: default; }
+button[aria-pressed="true"] { background: #423759; border-color: #9c86c2; }
+[hidden] { display: none !important; }
+#pose:empty { display: none; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#room-controls, #replay-controls { flex-basis: 100%; }
+#replay-time { flex: 1; min-width: 120px; }
 </style>
 <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
 <script defer src="dist/viewer.js"></script>
 </head>
 <body>
-<canvas id="stage" aria-label="VRM 人物预览"></canvas>
 <header>
   <button id="reset" type="button">正面视角</button>
   <label>手掌零位
@@ -27,8 +36,34 @@ button, select { cursor: pointer; pointer-events: auto; font: inherit; }
       <option value="inward">掌心朝内</option>
     </select>
   </label>
+  <label>模式
+    <select id="mode">
+      <option value="tracking">动捕对照</option>
+      <option value="demo">角色演示</option>
+      <option value="room">场景漫游</option>
+    </select>
+  </label>
+  <div id="demo-controls" class="controls" hidden>
+    <button id="portrait" type="button" aria-pressed="false">半身特写</button>
+    <button id="smile" type="button" aria-pressed="false" title="需要模型支持笑容表情">微笑</button>
+    <label title="需要模型自带头发或饰品的弹簧骨骼"><input id="springs" type="checkbox">头发与饰品摆动</label>
+  </div>
   <span id="model" role="status">正在连接姿态源…</span>
   <span id="pose" role="status"></span>
+  <span id="replay-error" role="status" hidden></span>
+  <div id="room-controls" class="controls" hidden>
+    <button id="home" type="button" disabled>角色归位</button>
+    <span id="scene-status" role="status"></span>
+    <span id="walking-help">点击画面后用 WASD / 方向键移动，拖动切换视角</span>
+  </div>
+  <div id="replay-controls" class="controls" hidden>
+    <button id="replay-play" type="button">播放</button>
+    <input id="replay-time" type="range" min="0" max="0" step="0.01" value="0" aria-label="回放进度">
+    <output id="replay-clock" for="replay-time"></output>
+    <label id="replay-support"><input id="replay-lock" type="checkbox" checked>支撑脚锁定</label>
+    <button id="replay-close" type="button">退出回放</button>
+  </div>
 </header>
+<canvas id="stage" tabindex="0" aria-label="VRM 人物预览"></canvas>
 </body>
 </html>
