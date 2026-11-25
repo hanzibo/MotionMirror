@@ -592,6 +592,19 @@ class FusionWindow(BodyWindow):
         self.live_compare_labels[0].setText('左 · 陀螺＋加计（不使用视觉修正）\n'+('；'.join(raw) or '四臂段实时传播'))
         self.live_compare_labels[1].setText('右 · 陀螺＋加计＋RGB-D（非GT）\n'+'；'.join(fused))
 
+    def _vrm_visual_status(self):
+        if not self.rgbd_pose_enabled.isChecked():
+            return "视觉观测已暂停 · 保持末次姿态"
+        reference = getattr(self, 'sam_stl_window', None)
+        if reference is not None and reference.capture_deadline is not None:
+            return "采集参考中 · 请保持自然下垂"
+        visual = self.sam_pose_runtime
+        if visual.unavailable_frame is not None:
+            return visual.unavailable_frame[1] + " · 保持末次姿态"
+        if visual.ref is None or visual.epoch != self.vision_epoch:
+            return "请在「视觉全身 → STL 预览」采集下垂参考"
+        return visual.error or ""
+
     def _render_pose(self) -> None:
         source = getattr(self, 'motion_source', 'imu')
         preview = getattr(self, 'vrm_preview', None)
@@ -599,23 +612,24 @@ class FusionWindow(BodyWindow):
         if source in ('sam', 'sam_hand_imu'):
             from .sam_hand_imu import selected_runtime
             runtime = selected_runtime(self)
+            vrm_source = source
+            if self._using_instanthmr():
+                vrm_source = 'instanthmr_hand_imu' if source == 'sam_hand_imu' else 'instanthmr'
             try:
                 matrices = runtime.matrices
             except ValueError as exc:
                 self.motion_source_status.setText(str(exc))
                 if bridge is not None:
-                    bridge.publish(source, None, str(exc))
+                    bridge.publish(vrm_source, None, self._vrm_visual_status() or str(exc))
                 return
             if bridge is not None:
                 visual = self.sam_pose_runtime
-                status = visual.error or (visual.unavailable_frame[1] if visual.unavailable_frame else "")
-                if not self.rgbd_pose_enabled.isChecked():
-                    status = "视觉观测已暂停"
+                status = self._vrm_visual_status()
                 estimate = visual.estimate
                 expires = estimate.captured_mono_ns / 1e9 + .5 if estimate is not None else None
                 if matrices is None:
-                    status = status or "等待有效 SAM 姿态"
-                bridge.publish(source, None if status else matrices, status, expires)
+                    status = status or "等待有效视觉姿态"
+                bridge.publish(vrm_source, None if status else matrices, status, expires)
             if matrices is not None:
                 for actor, axis, matrix in zip(self.actors, self.axis_actors, matrices):
                     actor.user_matrix=matrix; axis.user_matrix=matrix
@@ -741,6 +755,7 @@ class FusionWindow(BodyWindow):
         return self._camera_controller._change_camera_source()
 
     def _set_rgbd_pose(self, enabled):
+        self._render_dirty = True
         return self._camera_controller._set_rgbd_pose(enabled)
 
     def _pose_change_error(self):
@@ -851,6 +866,7 @@ class FusionWindow(BodyWindow):
         return self._vision_controller._change_pose_config(_index, model=model)
 
     def _on_pose_error(self, message):
+        self._render_dirty = True
         return self._camera_controller._on_pose_error(message)
 
     def _on_pose_finished(self):
@@ -918,7 +934,8 @@ class FusionWindow(BodyWindow):
         if estimate is not None and estimate.captured_mono_ns > captured_ns:
             return
         self.last_pose_estimate = None
-        self.sam_pose_runtime.note_unavailable(epoch, captured_ns, reason)
+        if self.sam_pose_runtime.note_unavailable(epoch, captured_ns, reason):
+            self._render_dirty = True
         self.pose_status.setText('InstantHMR 本帧无效：' + reason)
         if self.pose_dialog is not None:
             self.pose_dialog.canvas.estimate = None
@@ -930,6 +947,7 @@ class FusionWindow(BodyWindow):
         epoch, captured_ns, reason = frame
         if self.sender() is self.pose_worker and epoch == self.vision_epoch and self.rgbd_pose_enabled.isChecked():
             if self.sam_pose_runtime.note_unavailable(epoch, captured_ns, reason):
+                self._render_dirty = True
                 dialog = self.real_robot_dialog
                 if dialog is not None:
                     dialog.on_sam_frame_unavailable(reason, invalid_frame_ns=captured_ns)

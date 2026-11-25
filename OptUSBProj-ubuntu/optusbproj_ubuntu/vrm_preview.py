@@ -12,7 +12,13 @@ PROJECT = Path(__file__).resolve().parents[1]
 WEB = PROJECT / "vrm_preview"
 MODELS = PROJECT.parent / "assets" / "3d_models_vrm"
 DEFAULT_MODEL = MODELS / "7441299522613423042.vrm"
-SOURCE_LABELS = {"imu": "IMU", "sam": "纯 SAM", "sam_hand_imu": "SAM + 手背 IMU"}
+SOURCE_LABELS = {
+    "imu": "IMU",
+    "sam": "SAM 3D Body",
+    "sam_hand_imu": "SAM 3D Body + 手背 IMU",
+    "instanthmr": "InstantHMR",
+    "instanthmr_hand_imu": "InstantHMR + 手背 IMU",
+}
 
 
 class PoseBridge(QtCore.QObject):

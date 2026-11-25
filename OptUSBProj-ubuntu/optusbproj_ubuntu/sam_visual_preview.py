@@ -213,10 +213,12 @@ class Preview(QtWidgets.QDialog):
         self.capture_deadline=time.monotonic_ns()+int(self.capture_delay.value()*1e9)
         self.capture_epoch=getattr(self.owner.last_pose_estimate,'diagnostics',{}).get('vision_epoch')
         self.capture_button.setEnabled(False);self.capture_delay.setEnabled(False);self.cancel_button.setEnabled(True)
+        self.owner._render_dirty = True
         self.check_age()
     def cancel_capture(self):
         self.capture_deadline=None
         self.capture_button.setEnabled(True);self.capture_delay.setEnabled(True);self.cancel_button.setEnabled(False)
+        self.owner._render_dirty = True
         self.status.setText('采集已取消；原视觉参考保留')
     def capture(self):
         try:
