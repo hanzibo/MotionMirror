@@ -69,6 +69,8 @@ def add_visual_controls(window, layout):
     window.motion_source = "imu"
     def check_context():
         if window.replay_mode: return '回放不能驱动机器人'
+        if window.vision_metadata.get('backend') == 'instanthmr':
+            return 'InstantHMR 当前仅用于人体预览'
         if window.motion_source not in ('sam', 'sam_hand_imu'): return '姿态来源已切换'
         if not window.rgbd_pose_enabled.isChecked(): return '视觉观测已暂停'
         if window.sam_pose_runtime.epoch != window.vision_epoch: return '视觉会话变化，请重新采集参考'
@@ -96,7 +98,7 @@ def add_visual_controls(window, layout):
             window.statusBar().showMessage('航偏参数已应用；积分与标定保持不变')
         except (OSError,ValueError) as exc:QtWidgets.QMessageBox.warning(window,'纠偏参数',str(exc))
     apply.clicked.connect(change)
-    button=QtWidgets.QPushButton('纯 SAM 全身 → STL 预览／视觉参考配置')
+    button=QtWidgets.QPushButton('视觉全身 → STL 预览／视觉参考配置')
     window.sam_preview_button = button
     layout.addWidget(button);window.sam_stl_window=None
     def show():
@@ -114,13 +116,13 @@ class Preview(QtWidgets.QDialog):
             owner.sam_pose_runtime=SamPoseRuntime()
         self.runtime=owner.sam_pose_runtime;self.ref=None;self.stamp=None;self.capture_deadline=None
         self.rotation_filter=None
-        self.setWindowTitle('纯 SAM 全身 · 固定尺寸 STL · 原地预览');self.resize(850,850)
+        self.setWindowTitle('视觉全身 · 固定尺寸 STL · 原地预览');self.resize(850,850)
         layout=QtWidgets.QVBoxLayout(self)
         self.status=QtWidgets.QLabel('站直、面向相机、双腿伸直、双臂自然下垂后采集参考；腿部默认关闭，启用前请全身入镜。骨盆位置固定，无需 IMU。');self.status.setWordWrap(True);layout.addWidget(self.status)
         row=QtWidgets.QHBoxLayout();layout.addLayout(row)
         self.capture_delay=QtWidgets.QDoubleSpinBox();self.capture_delay.setRange(0,60);self.capture_delay.setValue(3);self.capture_delay.setSuffix(' 秒准备时间')
         row.addWidget(self.capture_delay)
-        self.capture_button=QtWidgets.QPushButton('倒计时采集 SAM 自然下垂参考');row.addWidget(self.capture_button);self.capture_button.clicked.connect(self.start_capture)
+        self.capture_button=QtWidgets.QPushButton('倒计时采集自然下垂参考');row.addWidget(self.capture_button);self.capture_button.clicked.connect(self.start_capture)
         self.cancel_button=QtWidgets.QPushButton('取消采集');row.addWidget(self.cancel_button);self.cancel_button.setEnabled(False);self.cancel_button.clicked.connect(self.cancel_capture)
         filter_row=QtWidgets.QHBoxLayout();layout.addLayout(filter_row)
         self.filter_enabled=QtWidgets.QCheckBox('旋转 One Euro 防抖');self.filter_enabled.setChecked(True);filter_row.addWidget(self.filter_enabled)
@@ -219,7 +221,7 @@ class Preview(QtWidgets.QDialog):
     def capture(self):
         try:
             e=self.owner.last_pose_estimate
-            if e is None or (not self.owner.replay_mode and time.monotonic_ns()-e.captured_mono_ns>1e9):raise ValueError('等待新鲜 SAM 结果')
+            if e is None or (not self.owner.replay_mode and time.monotonic_ns()-e.captured_mono_ns>1e9):raise ValueError('等待新鲜视觉结果')
             self.runtime.bind(e);self.runtime.active=self.enabled_parts();self.epoch=self.runtime.epoch;self.reset_filter();self.consume(e)
         except (KeyError,ValueError,TypeError) as exc:self.status.setText(str(exc))
     def consume(self,e):
@@ -228,7 +230,7 @@ class Preview(QtWidgets.QDialog):
         try:
             if e.diagnostics.get('vision_epoch')!=self.epoch:
                 self.reset_filter();raise ValueError('模型会话变化，请重新采集视觉参考')
-            if not self.owner.replay_mode and time.monotonic_ns()-e.captured_mono_ns>1e9:raise ValueError('SAM 结果过期，保持末次姿态')
+            if not self.owner.replay_mode and time.monotonic_ns()-e.captured_mono_ns>1e9:raise ValueError('视觉结果过期，保持末次姿态')
             began=time.perf_counter()
             matrices=self.runtime.update(e)
             if self.runtime.error: raise ValueError(self.runtime.error)
@@ -241,7 +243,8 @@ class Preview(QtWidgets.QDialog):
             for actor,axis,matrix in zip(self.actors,self.axis_actors,matrices):
                 actor.user_matrix=matrix;axis.user_matrix=matrix
             self.plotter.render();self.stamp=e.captured_mono_ns
-            if self.capture_deadline is None:self.status.setText('纯 SAM 全身，启用 '+str(len(self.enabled_parts()))+'/15 部位；骨盆原地、固定骨长；'+('One Euro 防抖' if self.rotation_filter is not None else '原始旋转')+'；未连接真机')
+            model = 'InstantHMR' if e.diagnostics.get('observation_source') == 'instanthmr' else '纯 SAM'
+            if self.capture_deadline is None:self.status.setText(model+' 全身，启用 '+str(len(self.enabled_parts()))+'/15 部位；骨盆原地、固定骨长；'+('One Euro 防抖' if self.rotation_filter is not None else '原始旋转')+'；未连接真机')
         except (KeyError,ValueError,TypeError) as exc:self.status.setText(str(exc))
     def check_age(self):
         if self.capture_deadline is not None:
@@ -256,8 +259,8 @@ class Preview(QtWidgets.QDialog):
             if e is not None and (self.owner.replay_mode or e.captured_mono_ns>=self.capture_deadline):
                 self.cancel_capture();self.capture();return
             if remaining < -3:
-                self.cancel_capture();self.status.setText('倒计时后3秒内无新 SAM 帧，未更改参考，请重试');return
-            self.status.setText('倒计时结束，等待新 SAM 帧；请保持站立中立位');return
+                self.cancel_capture();self.status.setText('倒计时后 3 秒内无新视觉帧，未更改参考，请重试');return
+            self.status.setText('倒计时结束，等待新视觉帧；请保持站立中立位');return
         if self.isVisible() and self.stamp and not self.owner.replay_mode and time.monotonic_ns()-self.stamp>1e9:
             self.status.setText('视觉超过 1 秒无新结果：保持末次姿态（非当前有效姿态）')
     def closeEvent(self,event):

@@ -41,7 +41,9 @@ class RGBDPoseEstimate:
     diagnostics: dict = field(default_factory=dict)
 
     def to_record(self):
-        return {"format": "sam3d-bone-observation-v1" if self.diagnostics.get("observation_source")=="sam3d" else "rgbd-surface-joints-v1", "captured_mono_ns": self.captured_mono_ns,
+        source = self.diagnostics.get("observation_source")
+        model = {"sam3d": "SAM", "instanthmr": "InstantHMR"}.get(source)
+        return {"format": f"{source}-bone-observation-v1" if model else "rgbd-surface-joints-v1", "captured_mono_ns": self.captured_mono_ns,
                 "keypoints_xy": json_array(self.keypoints_xy), "confidence": json_array(self.confidence),
                 "joint_names": list(NAMES), "points_camera_m": json_array(self.points_camera_m),
                 "valid": self.valid.tolist(), "reasons": list(self.reasons),
@@ -49,12 +51,13 @@ class RGBDPoseEstimate:
                 "spread_mm": json_array(self.spread_mm), "bone_lengths_m": self.bone_lengths_m,
                 "inference_ms": self.inference_ms, "completed_mono_ns": self.completed_mono_ns,
                 "diagnostics": self.diagnostics,
-                "coordinate_frame": ("color_optical: X right, Y down, Z forward; model-scale metres" if self.diagnostics.get("observation_source")=="sam3d" else "color_optical: X right, Y down, Z forward; metres"),
-                "measurement_note": ("SAM model-scale skeleton prediction; not depth measurement" if self.diagnostics.get("observation_source")=="sam3d" else "surface depth at estimated pixels, NOT ground-truth skeletal joint centres")}
+                "coordinate_frame": ("color_optical: X right, Y down, Z forward; model-scale metres" if model else "color_optical: X right, Y down, Z forward; metres"),
+                "measurement_note": (f"{model} model-scale skeleton prediction; not depth measurement" if model else "surface depth at estimated pixels, NOT ground-truth skeletal joint centres")}
 
     @classmethod
     def from_record(cls, row, frame_rgb=None):
-        if row.get("format") not in ("rgbd-surface-joints-v1", "sam3d-bone-observation-v1") or row.get("joint_names") != list(NAMES):
+        if row.get("format") not in ("rgbd-surface-joints-v1", "sam3d-bone-observation-v1",
+                                     "instanthmr-bone-observation-v1") or row.get("joint_names") != list(NAMES):
             raise ValueError("无法识别 RGB-D 三维观测")
         return cls(int(row["captured_mono_ns"]), np.asarray(row["keypoints_xy"], float),
                    np.asarray(row["confidence"], float), np.asarray(row["points_camera_m"], float),

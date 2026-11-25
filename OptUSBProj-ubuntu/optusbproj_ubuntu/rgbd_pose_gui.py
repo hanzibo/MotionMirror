@@ -24,7 +24,8 @@ def draw_pose_rgb(estimate):
         if estimate.valid[a] and estimate.valid[b]:
             cv2.line(image, tuple(np.rint(xy[a]).astype(int)), tuple(np.rint(xy[b]).astype(int)), (70, 230, 120), 3)
     for i, point in enumerate(xy):
-        if np.isfinite(point).all() and (estimate.confidence[INDICES[i]] >= .5 or estimate.diagnostics.get('observation_source')=='sam3d'):
+        if np.isfinite(point).all() and (estimate.confidence[INDICES[i]] >= .5 or
+                estimate.diagnostics.get('observation_source') in ('sam3d', 'instanthmr')):
             cv2.circle(image, tuple(np.rint(point).astype(int)), 5,
                        (70, 230, 120) if estimate.valid[i] else (255, 160, 40), -1)
     return image

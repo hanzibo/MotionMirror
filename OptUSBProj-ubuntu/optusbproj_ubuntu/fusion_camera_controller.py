@@ -28,7 +28,7 @@ class FusionCameraController:
         if window.camera_worker is not None or window.replay_mode:
             return
         if window.camera_source == "calibrated_webcam":
-            settings = getattr(window, 'sam_settings', None) or {}
+            settings = getattr(window, 'vision_metadata', {}) or getattr(window, 'sam_settings', None) or {}
             options = dict(fps=window.rgbd_rate.value(), warmup=window.rgbd_warmup, parent=window)
             if settings.get('studio'):
                 options['studio'] = settings['studio']
@@ -115,10 +115,12 @@ class FusionCameraController:
         if not enabled:
             self._sync_pose_sink(False)
             keep_sam = window.sam_source.isChecked() and window.pose_worker is not None
+            backend = getattr(window, 'vision_metadata', {}).get('backend')
+            name = 'InstantHMR' if backend == 'instanthmr' else 'SAM'
             if window.pose_worker is not None and not keep_sam:
                 window.pose_worker.stop()
             window.pose_status.setText(
-                "三维观测已暂停；SAM 模型保留，重新勾选即可继续；相机继续采集"
+                f"三维观测已暂停；{name} 模型保留，重新勾选即可继续；相机继续采集"
                 if keep_sam else "视觉观测已关闭；相机继续采集")
             window.last_pose_estimate = None
             if window.pose_dialog is not None:
@@ -154,7 +156,7 @@ class FusionCameraController:
         self.releasing_pose = True
         self._sync_pose_sink(False)
         self._release_controls = []
-        for name in ('sam_config_button', 'sam_legacy_button',
+        for name in ('sam_config_button', 'instant_start_button', 'sam_legacy_button',
                      'sam_release_button', 'rgbd_pose_enabled'):
             control = getattr(window, name, None)
             if control is not None:
@@ -176,7 +178,7 @@ class FusionCameraController:
             control.setEnabled(enabled)
         self._release_controls = []
         self.window.pose_status.setText(
-            "视觉模型已释放；可点击“SAM 启动配置／应用并预热”重新加载。原始相机采集不受影响。")
+            "视觉模型已释放；可重新加载 SAM 或 InstantHMR。原始相机采集继续。")
 
 
     def _on_pose_error(self, message):

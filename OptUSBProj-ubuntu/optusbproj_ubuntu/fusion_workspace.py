@@ -364,7 +364,8 @@ def build_workspace(window, camera_layout, camera_sections):
     window.vision_sections = collect_motion_sections(destinations['视觉观测'], [
         ('camera', '相机与实时预览',
          [window.camera_source_combo, window.camera_capture_mode,
-          window.rgbd_pose_enabled, window.sam_config_button, window.sam_release_button, window.pose_status,
+          window.rgbd_pose_enabled, window.sam_config_button, window.instant_start_button,
+          window.sam_release_button, window.pose_status,
           window.camera_preview, window.camera_preview_placeholder,
           window.detach_camera_button, window.camera_status, window.start_camera_button], True),
         ('person', '人物选择与恢复纠偏',
