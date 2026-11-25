@@ -19,8 +19,10 @@ class FusionCameraController:
     def _sync_pose_sink(self, enabled):
         window = self.window
         camera = window.camera_worker
+        pose = window.pose_worker
+        if pose is not None and getattr(window, 'vision_metadata', {}).get('backend') == 'instanthmr':
+            pose.reset_input_stream()
         if camera is not None and hasattr(camera, 'set_pose_sink'):
-            pose = window.pose_worker
             camera.set_pose_sink(pose.submit if enabled and pose is not None else None)
 
     def start_camera(self) -> None:

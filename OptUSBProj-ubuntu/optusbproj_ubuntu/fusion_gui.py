@@ -59,6 +59,7 @@ class FusionWindow(BodyWindow):
         self.rgbd_fps, self.rgbd_warmup = rgbd_fps, rgbd_warmup
         self.last_rgbd_observation = None
         self.sam_settings = None
+        self.instant_settings = None
         self.pose_worker = None
         self.person_target=PersonTarget()
         self._person_candidates=[]
@@ -241,7 +242,7 @@ class FusionWindow(BodyWindow):
         self.sam_source=QtWidgets.QCheckBox('SAM 骨架直接参考实验（仅纠航偏）')
         self.sam_config_button=QtWidgets.QPushButton('SAM 启动配置／应用并预热…')
         self.sam_config_button.clicked.connect(self._configure_sam)
-        self.instant_start_button = QtWidgets.QPushButton('启动 InstantHMR 骨架预览…')
+        self.instant_start_button = QtWidgets.QPushButton('InstantHMR 启动配置／应用并预热…')
         self.instant_start_button.clicked.connect(self._configure_instanthmr)
         self.instant_start_button.setEnabled(not self.replay_mode)
         group_layout.addWidget(self.sam_source)
@@ -908,9 +909,9 @@ class FusionWindow(BodyWindow):
 
     @QtCore.Slot(object)
     def _instant_frame_unavailable(self, frame):
-        epoch, captured_ns, reason = frame
+        epoch, stream_id, captured_ns, reason = frame
         worker = self.sender()
-        if (worker is None or worker is not self.pose_worker or epoch != self.vision_epoch
+        if (worker is None or worker is not self.pose_worker or stream_id != worker.stream_id or epoch != self.vision_epoch
                 or not self.rgbd_pose_enabled.isChecked()):
             return
         estimate = self.last_pose_estimate
@@ -991,22 +992,19 @@ class FusionWindow(BodyWindow):
                 '请先结束录制、标定或跟随，并释放当前视觉模型。')
             return
         from .webcam_worker import DEFAULT_STUDIO
-        default = (self.sam_settings or {}).get('studio', DEFAULT_STUDIO)
+        from .instanthmr_dialog import InstantHMRDialog
+        default = (self.instant_settings or self.sam_settings or {}).get('studio', DEFAULT_STUDIO)
         if isinstance(self.camera_worker, WebcamWorker):
             default = self.camera_worker.studio
-        selected = QtWidgets.QFileDialog.getExistingDirectory(self, '选择 SAM 3D Body Studio 目录', str(default))
-        if not selected:
+        dialog = InstantHMRDialog(self, default, self.instant_settings)
+        if not dialog.exec():
             return
-        studio = Path(selected)
-        if not (studio / 'studio_paths.py').is_file():
-            QtWidgets.QMessageBox.information(self, 'InstantHMR', '所选目录缺少 studio_paths.py。')
-            return
+        studio = Path(dialog.settings['studio'])
         if isinstance(self.camera_worker, WebcamWorker) and studio != self.camera_worker.studio:
             QtWidgets.QMessageBox.information(self, 'InstantHMR', '更换 Studio 目录前请先停止前置摄像头。')
             return
-        metadata = dict(backend='instanthmr', studio=str(studio),
-                        signature='instanthmr-medium-288-fit2-tensorrt-mhr127-v1')
-        self._apply_visual_model(metadata, 'InstantHMR')
+        self.instant_settings = dialog.settings
+        self._apply_visual_model(self.instant_settings, 'InstantHMR')
 
     def _apply_visual_model(self, metadata, name):
         self.sam_source.setText('InstantHMR 骨架预览' if name == 'InstantHMR'
