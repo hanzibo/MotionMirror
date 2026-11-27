@@ -50,4 +50,9 @@ test('movement stops at furniture and blends the legs without replacing tracked 
   assert.equal(motion.samplePose(tracking), tracking);
   motion.reset();
   assert.ok(actor.position.distanceTo(new Vector3(0, 0, 0.9)) < 1e-5);
+  const frame = { x: 0.2, z: 0.3, yaw: 0.1 };
+  motion.update(1/60, 1.7, false, frame, -0.25);
+  assert.ok(actor.position.distanceTo(new Vector3(0.2, motion.floorY - 0.25, 1.2)) < 1e-5);
+  motion.update(1/60, 1.7, false, frame);
+  assert.equal(actor.position.y, motion.floorY);
 });

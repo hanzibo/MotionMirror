@@ -6,6 +6,7 @@ import { createRetargeter } from './retarget.js';
 import { createStageMotion, readStage } from './stage.js';
 import { parseReplay, replaySampler } from './replay.js';
 import { createFootLock, createLiveFootLock } from './foot_lock.js';
+import { createFootGrounding } from './foot_ground.js';
 import { createLiveMotion } from './live_motion.js';
 
 const modelStatus = document.getElementById('model');
@@ -129,6 +130,7 @@ function start(bridge) {
   const liveLock = document.getElementById('live-lock');
   const liveMotion = createLiveMotion();
   let liveFootLock;
+  let footGrounding;
   let liveMode = false;
   let liveGeneration = 0;
   let livePending;
@@ -232,7 +234,8 @@ function start(bridge) {
     home.disabled = !active;
     controls.enablePan = !active;
     movement.use(active ? room.options : undefined);
-    if (avatar) liveFootLock = createLiveFootLock(avatar.humanoid);
+    liveFootLock?.reset();
+    footGrounding?.reset();
     reset();
   }
 
@@ -280,7 +283,7 @@ function start(bridge) {
     liveSaveStatus.hidden = false;
   });
   liveLock.onchange = () => {
-    if (avatar) liveFootLock = createLiveFootLock(avatar.humanoid);
+    liveFootLock?.reset();
   };
   bridge.sceneChanged.connect((url) => {
     if (!isLive()) mode.value = 'room';
@@ -397,7 +400,8 @@ function start(bridge) {
       VRMUtils.rotateVRM0(vrm);
       actor.add(vrm.scene);
       avatar = vrm;
-      liveFootLock = createLiveFootLock(vrm.humanoid);
+      liveFootLock = createLiveFootLock(vrm.humanoid, actor);
+      footGrounding = createFootGrounding(vrm.scene, vrm.humanoid, actor);
       springBones = vrm.springBoneManager;
       springs.disabled = !springBones?.joints.size;
       const expressions = vrm.expressionManager;
@@ -532,18 +536,26 @@ function start(bridge) {
         frame = replay.sample(replayTime);
         poseStatus.textContent = `${replay.name}${frame.held ? ' · 缺帧，保持姿态' : ''}`;
       }
-      movement.update(dt, height, portrait, frame);
+      const verticalOffset = isLive() && liveFootLock ? frame.pelvisHeight * liveFootLock.standingHeight : 0;
+      movement.update(dt, height, portrait, frame, verticalOffset);
       const sample = frame?.rotations ?? movement.samplePose(rotations);
       if (sample !== rotations || sample !== roomPose) retarget?.(sample, neutral.value);
       if (isLive() && room) {
-        if (liveLock.checked) liveFootLock?.(frame.support, liveMotion.tracking ? dt : 0, frame.resetContact);
+        if (frame.resetContact) {
+          liveFootLock?.reset();
+          footGrounding?.reset();
+        }
+        const contactDt = liveMotion.tracking ? dt : 0;
+        const lockOffsets = liveLock.checked
+          ? liveFootLock?.targets(frame.support, contactDt, movement.floorY) : undefined;
+        footGrounding?.apply(movement.floorY, contactDt, lockOffsets, frame.support);
         frame.resetContact = false;
       } else if (frame && room && !frame.held && replayLock.checked) {
         footLock?.(replayTime, frame, neutral.value);
       }
       roomPose = sample;
       contact.position.copy(actor.position);
-      contact.position.y += 0.026;
+      contact.position.y = movement.floorY + 0.026;
     } else {
       roomPose = undefined;
       controls.update();

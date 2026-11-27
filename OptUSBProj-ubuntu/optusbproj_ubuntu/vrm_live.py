@@ -127,6 +127,10 @@ class LiveVrmMotion:
             self.basis = np.stack([np.cross(left, up), left, up])
             self.origin = np.median(hips, axis=0)
             self.toe_reference = np.median(feet, axis=0) @ up
+            self.standing_height = float(self.origin @ up - np.mean(self.toe_reference))
+            if not .25 <= self.standing_height <= 1.5:
+                self.reset()
+                raise ValueError("骨盆到脚尖的参考高度无效，请站直重新采集")
             self.rest = np.stack([Rotation.from_matrix(r).mean().as_matrix()
                                   for r in np.asarray(rests).transpose(1, 0, 2, 3)])
             self.samples.clear()
@@ -146,6 +150,8 @@ class LiveVrmMotion:
         self.path += change * min(1., 2.2 * dt / max(1e-9, np.linalg.norm(change)))
         turn = (yaw - self.yaw + pi) % (2 * pi) - pi
         self.yaw += float(np.clip(turn * blend, -5 * dt, 5 * dt))
+        # Keep this dimensionless so the avatar can scale it to its own legs.
+        pelvis_height = float((pelvis - self.origin) @ up / self.standing_height)
 
         if gap:
             self.filtered_toes = toes.copy()
@@ -165,5 +171,6 @@ class LiveVrmMotion:
         unturn = Rotation.from_rotvec([0, 0, -self.yaw]).as_matrix()
         quats = Rotation.from_matrix(unturn @ absolute).as_quat()
         return dict(x=float(self.path[0]), z=float(self.path[1]), yaw=self.yaw, resumed=gap,
+                    pelvis_height=float(np.clip(pelvis_height, -.85, .6)),
                     support=self.contact.tolist(),
                     rotations={part.key: quat.tolist() for part, quat in zip(PARTS, quats)}), ""

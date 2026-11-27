@@ -151,7 +151,7 @@ export function createStageMotion(canvas, actor, camera, controls) {
     weight = MathUtils.damp(weight, step > 0 ? MathUtils.clamp(distance / step, 0, 1) : 0, 11, dt);
   }
 
-  function update(dt, height, portrait, replay) {
+  function update(dt, height, portrait, replay, verticalOffset = 0) {
     if (!stage) return;
     if (viewClipped) {
       camera.position.sub(controls.target).setLength(viewRadius).add(controls.target);
@@ -161,6 +161,7 @@ export function createStageMotion(canvas, actor, camera, controls) {
       // Offline diagnosis displays recorded travel directly, including overlap with furniture.
       actor.position.copy(stage.spawn);
       actor.position.x += replay.x;
+      actor.position.y += verticalOffset;
       actor.position.z += replay.z;
       actor.rotation.y = replay.yaw;
       held.clear();
@@ -210,6 +211,7 @@ export function createStageMotion(canvas, actor, camera, controls) {
   }
 
   return {
+    get floorY() { return stage?.spawn.y ?? 0; },
     use(stageOptions) {
       if (stage === stageOptions) return;
       stage = stageOptions;

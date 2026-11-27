@@ -3,7 +3,7 @@ import { Quaternion } from 'three';
 export function createLiveMotion() {
   const from = new Quaternion();
   const to = new Quaternion();
-  const frame = { x: 0, z: 0, yaw: 0, rotations: {}, support: [false, false] };
+  const frame = { x: 0, z: 0, yaw: 0, pelvisHeight: 0, rotations: {}, support: [false, false] };
   let target;
   let acknowledged;
   let blendTime = 0.04;
@@ -23,6 +23,8 @@ export function createLiveMotion() {
         frame[key] += (target[key] - frame[key]) * (1 - Math.exp(-dt / 0.065));
       }
       const weight = 1 - Math.exp(-dt / blendTime);
+      // Use the same response as the leg rotations, including after a dropout.
+      frame.pelvisHeight += ((target.pelvis_height ?? 0) - frame.pelvisHeight) * weight;
       for (const [part, rotation] of Object.entries(target.rotations)) {
         const output = frame.rotations[part] ??= [0, 0, 0, 1];
         from.fromArray(output).slerp(to.fromArray(rotation), weight).normalize().toArray(output);
@@ -37,7 +39,7 @@ export function createLiveMotion() {
       target = undefined;
       acknowledged = undefined;
       blendTime = 0.04;
-      Object.assign(frame, { x: 0, z: 0, yaw: 0, rotations: {}, support: [false, false],
+      Object.assign(frame, { x: 0, z: 0, yaw: 0, pelvisHeight: 0, rotations: {}, support: [false, false],
         resetContact: true });
     },
   };
