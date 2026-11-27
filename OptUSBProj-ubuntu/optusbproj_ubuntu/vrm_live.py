@@ -79,6 +79,7 @@ class LiveVrmMotion:
         self.stamp = None
         self.contact = np.zeros(2, dtype=bool)
         self.still = np.zeros(2)
+        self.sliding = np.zeros(2)
         self.interrupted = False
 
     def interrupt(self):
@@ -157,13 +158,21 @@ class LiveVrmMotion:
             self.filtered_toes = toes.copy()
             self.contact[:] = False
             self.still[:] = 0
+            self.sliding[:] = 0
         else:
             previous = self.filtered_toes.copy()
             self.filtered_toes += (toes - previous) * (1 - exp(-dt / .065))
             speed = np.linalg.norm((self.filtered_toes - previous) @ self.basis[:2].T, axis=1) / dt
             height = np.abs(self.filtered_toes @ up - self.toe_reference)
-            enter = (speed < .15) & (height < .055)
-            leave = (speed > .28) | (height > .085)
+            rise = toes @ up - self.toe_reference
+            # A low step may never reach the old 8.5 cm release threshold.
+            # Release early when upward and horizontal motion agree.
+            lifted = (rise > .045) | ((rise > .025) & (speed > .28))
+            enter = (speed < .15) & (height < .055) & ~lifted
+            # A single lateral spike can be prediction noise. Clear vertical
+            # lift-off still releases support immediately.
+            self.sliding = np.where(speed > .28, self.sliding + dt, 0.)
+            leave = (self.sliding >= .10) | (height > .085) | lifted
             self.still = np.where(enter, self.still + dt, 0.)
             self.contact = (self.contact & ~leave) | (self.still >= .13)
 

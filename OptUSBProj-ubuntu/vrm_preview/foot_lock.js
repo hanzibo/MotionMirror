@@ -153,12 +153,14 @@ export function createLiveFootLock(humanoid, actor) {
     },
     targets(supported, dt, floorY) {
       return legs.map((leg, i) => {
-        const step = Math.min(1, dt / 0.12);
+        const step = Math.min(1, dt / (supported[i] ? 0.12 : 0.045));
         if (supported[i] && leg.anchor === null) leg.anchor = leg.contact.getWorldPosition(new Vector3());
         leg.weight = supported[i] ? Math.min(1, leg.weight + step) : Math.max(0, leg.weight - step);
         if (leg.weight > 0 && leg.anchor) {
           leg.anchor.y = floorY + leg.referenceY;
-          return contactOffset(leg, leg.anchor, smoothstep(leg.weight), true);
+          // During release only the horizontal correction fades. The planted
+          // height must not pull a confirmed swing foot back toward the floor.
+          return contactOffset(leg, leg.anchor, smoothstep(leg.weight), supported[i]);
         }
         if (leg.weight === 0 && !supported[i]) leg.anchor = null;
         return null;
