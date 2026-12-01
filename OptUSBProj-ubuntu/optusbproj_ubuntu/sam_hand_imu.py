@@ -231,7 +231,13 @@ class SamHandImuRuntime:
 
     @property
     def matrices(self):
-        return self.compose(('left', 'right'), time.monotonic())[0]
+        return self.preview_pose()[0]
+
+    def preview_pose(self):
+        """Use IMU for the captured sides and SAM for the rest of the preview."""
+        if not self.references:
+            raise ValueError('请倒计时采集所需侧的手背 IMU 参考')
+        return self.compose(tuple(self.references), time.monotonic())
 
     def sample(self, sides, hands, *, now=None, max_age_s=.25, hold_stale_hands=False):
         now = time.monotonic() if now is None else now

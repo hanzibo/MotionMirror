@@ -114,9 +114,13 @@ def build_workspace(window, camera_layout, camera_sections):
     source_status.setWordWrap(True)
     destinations['动捕预览'].insertWidget(1, source_status)
     window.motion_source_status = source_status
-    def change_source():
+    def physical_busy():
         physical = getattr(window, 'real_robot_dialog', None)
-        if physical is not None and (physical.busy or getattr(getattr(physical, 'auto_start', None), 'phase', 'idle') != 'idle'):
+        return physical is not None and (
+            physical.busy or getattr(getattr(physical, 'auto_start', None), 'phase', 'idle') != 'idle')
+
+    def change_source():
+        if physical_busy():
             with QtCore.QSignalBlocker(source):
                 source.setCurrentIndex(source.findData(window.motion_source))
             QtWidgets.QMessageBox.information(window, '姿态来源', '请先停止真机控制，再切换姿态来源。')
@@ -130,23 +134,42 @@ def build_workspace(window, camera_layout, camera_sections):
         window.live_compare_checkbox.setEnabled(window.motion_source not in ('sam', 'sam_hand_imu') and not window.replay_mode)
         window._render_dirty = True
     source.currentIndexChanged.connect(change_source)
-    hand_reference = QtWidgets.QPushButton('3 秒后采集双手背 IMU 标准参考（自然下垂，掌心朝内）')
-    hand_hint = QtWidgets.QLabel('混合源：先分配左右手背设备并检查轴映射，再采集参考；骨段方向来自 SAM，前臂可选扭转补偿。手掌采用最新 IMU，骨段位置保留视觉延迟。')
+    hand_reference = QtWidgets.QPushButton('3 秒后采集手背 IMU 参考')
+    hand_sides = QtWidgets.QComboBox()
+    hand_sides.setAccessibleName('手背 IMU 参考采集范围')
+    hand_sides.addItem('双侧手背', ('left', 'right'))
+    hand_sides.addItem('仅左手背', ('left',))
+    hand_sides.addItem('仅右手背', ('right',))
+    hand_reference_row = QtWidgets.QWidget()
+    hand_reference_layout = QtWidgets.QHBoxLayout(hand_reference_row)
+    hand_reference_layout.setContentsMargins(0, 0, 0, 0)
+    hand_reference_layout.addWidget(hand_sides)
+    hand_reference_layout.addWidget(hand_reference, 1)
+    hand_hint = QtWidgets.QLabel('先分配所需侧手背设备并检查轴映射。单侧采集后，另一侧预览由 SAM 驱动。')
     hand_hint.setWordWrap(True)
-    destinations['动捕预览'].insertWidget(2, hand_reference)
+    destinations['动捕预览'].insertWidget(2, hand_reference_row)
     destinations['动捕预览'].insertWidget(3, hand_hint)
     def capture_hands():
         if window.replay_mode: return
+        if physical_busy():
+            hand_hint.setText('请先停止真机控制，再采集手背参考。')
+            return
+        sides = hand_sides.currentData()
+        scope = hand_sides.currentText()
         hand_reference.setEnabled(False)
-        hand_hint.setText('准备采集：请在 3 秒内自然下垂，双手掌心朝内，保持稳定。')
+        hand_sides.setEnabled(False)
+        hand_hint.setText(f'{scope} · 请在 3 秒内自然下垂，掌心朝内，保持稳定。')
         def finish():
             try:
-                window.sam_hand_imu_runtime.capture()
-                hand_hint.setText('双手背参考已采集；请用屈伸、侧偏和翻掌验证安装轴。可选开启下方前臂扭转补偿。')
+                if physical_busy():
+                    raise ValueError('请先停止真机控制，再采集手背参考。')
+                window.sam_hand_imu_runtime.capture(sides)
+                hand_hint.setText(f'{scope}参考已采集。可用屈伸、侧偏和翻掌验证安装轴。')
             except ValueError as exc:
                 hand_hint.setText(str(exc))
             finally:
                 hand_reference.setEnabled(True)
+                hand_sides.setEnabled(True)
                 window._render_dirty = True
         QtCore.QTimer.singleShot(3000, window, finish)
     hand_reference.clicked.connect(capture_hands)
@@ -354,7 +377,7 @@ def build_workspace(window, camera_layout, camera_sections):
         ('source', '姿态来源与当前状态', [source, source_status], True),
         ('preview', '人体模型预览', [vrm_button, window.sam_preview_button, window.axes_checkbox], True),
         ('reference', '参考采集与 IMU 中立位归零',
-         [hand_reference, hand_hint, window.zero_delay, window.zero_countdown, direct_zero], True),
+         [hand_reference_row, hand_hint, window.zero_delay, window.zero_countdown, direct_zero], True),
         ('forearm', '手背 IMU · 前臂扭转补偿',
          [twist_check, twist_strength, response_group, twist_status], False),
         ('upper_arm', '伸直手臂 · 上臂分担', [share_group], False),
@@ -405,9 +428,11 @@ def build_workspace(window, camera_layout, camera_sections):
             detail = ('视觉观测已暂停' if not window.rgbd_pose_enabled.isChecked() else runtime.error) or ('视觉帧过期，仿真等待／停止' if age is None or age > 250 else '视觉姿态有效')
             if window.motion_source == 'sam_hand_imu':
                 try:
-                    _, ages = window.sam_hand_imu_runtime.compose(('left', 'right'), time.monotonic())
-                    detail += ' · 双手背有效 · 最大 IMU 年龄 '+f'{max(ages.values()):.0f} ms'
                     mixed = window.sam_hand_imu_runtime
+                    _, ages = mixed.preview_pose()
+                    scope = ('双侧' if len(ages) == 2 else
+                             '左侧' if 'left_hand' in ages else '右侧')
+                    detail += f' · {scope}手背 IMU 有效 · 数据年龄 {max(ages.values()):.0f} ms'
                     twist_status.setText(('；'.join(
                         ('左' if side == 'left' else '右')+f'前臂补偿 {diag.get("angle_deg", 0):+.1f}° · '+diag['status']+
                         (f' · 上臂分担 {diag["upper_share_deg"]:+.1f}°（先验） · 阈值输入 {diag.get("upper_input_deg", 0):+.1f}° · '+('早参与' if diag.get('upper_direction') == 'early' else '晚参与')+f' · 肘弯 {diag.get("elbow_bend_deg", 0):.1f}° / 权重 {diag.get("upper_gate", 0):.2f}' if 'upper_share_deg' in diag else '')+

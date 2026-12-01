@@ -56,6 +56,30 @@ class HybridTests(unittest.TestCase):
         self.engine.epochs['left'] = 'new'
         with self.assertRaisesRegex(ValueError, '变化'): self.runtime.sample(['left'], ['left'])
 
+    def test_right_only_preview_and_sample_with_left_offline(self):
+        now = self.e.captured_mono_ns / 1e9
+        self.engine.received_at.pop('left')
+        self.engine.received_at['right'] = now
+        runtime = self.runtime
+        runtime.capture(('right',), now)
+        mode = self.engine.algorithm_modes['right_hand']
+        self.engine.mode_current['right'][mode] = Rotation.from_euler('z', 25, degrees=True).as_matrix()
+
+        matrices, ages = runtime.preview_pose()
+        left = PART_BY_KEY['left_hand']
+        right = PART_BY_KEY['right_hand']
+        np.testing.assert_allclose(matrices[left], self.visual.matrices[left])
+        self.assertFalse(np.allclose(matrices[right], self.visual.matrices[right]))
+        self.assertEqual(set(ages), {'right_hand'})
+        sample, _ = runtime.sample(('right',), ('right',), now=now)
+        self.assertEqual(set(sample['device_ages_ms']), {'right_hand'})
+        with self.assertRaisesRegex(ValueError, 'left.*参考'):
+            runtime.sample(('left', 'right'), ('left', 'right'), now=now)
+
+        self.engine.received_at['right'] = now - .3
+        with self.assertRaises(StaleImuInput):
+            runtime.sample(('right',), ('right',), now=now)
+
     def test_independent_input_expiry_no_camera_timestamp_renewal(self):
         self.runtime.capture()
         now = self.e.captured_mono_ns/1e9
