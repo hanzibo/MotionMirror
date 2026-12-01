@@ -105,9 +105,9 @@ def build_workspace(window, camera_layout, camera_sections):
     show_source_options(window.sam_source.isChecked())
     source = QtWidgets.QComboBox()
     source.addItem('IMU 链路（逐部位算法／可选视觉纠偏）', 'imu')
-    source.addItem('纯 SAM → STL → 仿真／同源真机', 'sam')
-    source.addItem('SAM 骨段 + 双手背 IMU → STL → 仿真／同源真机', 'sam_hand_imu')
-    source.setToolTip('纯 SAM 先在预览窗口倒计时采集下垂参考；主人体、仿真与同源真机 IK 共用该姿态；X1 仅预览。')
+    source.addItem('纯视觉 → STL', 'sam')
+    source.addItem('视觉骨段＋手背 IMU → STL', 'sam_hand_imu')
+    source.setToolTip('先在视觉参考窗口倒计时采集下垂参考。SAM 支持机器人仿真和同源真机；InstantHMR 支持 RoArm-M3 仿真。')
     window.motion_source_combo = source
     destinations['动捕预览'].insertWidget(0, source)
     source_status = QtWidgets.QLabel()
@@ -442,9 +442,11 @@ def build_workspace(window, camera_layout, camera_sections):
                 except ValueError as exc:
                     detail += ' · '+str(exc)
                     twist_status.setText('补偿等待：'+str(exc))
-            source_status.setText('当前来源：'+('SAM + 双手背 IMU' if window.motion_source == 'sam_hand_imu' else '纯 SAM')+' · '+detail + (f' · 图像年龄 {age:.0f} ms' if age is not None else ''))
+            vision = 'InstantHMR' if window.vision_metadata.get('backend') == 'instanthmr' else 'SAM'
+            label = f'{vision}＋手背 IMU' if window.motion_source == 'sam_hand_imu' else f'纯 {vision}'
+            source_status.setText(f'当前来源：{label} · {detail}' + (f' · 图像年龄 {age:.0f} ms' if age is not None else ''))
         else:
-            source_status.setText('当前来源：IMU 链路。纯 SAM 预览可独立对照；切换来源会停止现有仿真跟随。')
+            source_status.setText('当前来源：IMU 链路。视觉预览可独立对照；切换来源会停止现有仿真跟随。')
         status.setText(f'姿态：{window.motion_source.upper()} · 相机：{camera} · 模型：{model} · 观测：{observation} · {recording}')
         status.setToolTip(window.live_fusion_status.text())
     refresh_summary()

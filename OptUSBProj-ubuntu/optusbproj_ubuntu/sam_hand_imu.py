@@ -239,9 +239,12 @@ class SamHandImuRuntime:
             raise ValueError('请倒计时采集所需侧的手背 IMU 参考')
         return self.compose(tuple(self.references), time.monotonic())
 
-    def sample(self, sides, hands, *, now=None, max_age_s=.25, hold_stale_hands=False):
+    def sample(self, sides, hands, *, now=None, max_age_s=.25, hold_stale_hands=False,
+               allow_instanthmr=False):
         now = time.monotonic() if now is None else now
-        sample, signature = self.visual.sample(sides, hands, now=now, max_age_s=max_age_s, demo_hold=hold_stale_hands)
+        sample, signature = self.visual.sample(
+            sides, hands, now=now, max_age_s=max_age_s,
+            demo_hold=hold_stale_hands, allow_instanthmr=allow_instanthmr)
         imu_sides = list(sides) if self.twist_enabled else [s for s in hands if s in sides]
         began = time.monotonic_ns()
         matrices, ages = self.compose(imu_sides, now, hold_stale_hands=hold_stale_hands)

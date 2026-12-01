@@ -30,6 +30,41 @@ class FusionGuiTests(TestCase):
     def setUpClass(cls):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
+    def test_instanthmr_requires_roarm_opt_in_and_rejects_invalid_input(self):
+        from test_sam_pose_runtime import prepared
+        from optusbproj_ubuntu.sam_pose_runtime import SamFrameUnavailable, SamObservationStale
+
+        source = SimpleNamespace(seen_devices=lambda max_age=3: {}, close=lambda: None)
+        with TemporaryDirectory() as directory, patch.object(FusionWindow, 'start_camera'):
+            window = FusionWindow(source, Path(directory)/'settings.json', {}, {}, camera_source='orbbec')
+            window.poll_timer.stop()
+            try:
+                _, estimate = prepared()
+                visual = window.sam_pose_runtime
+                window.vision_metadata = {'backend': 'instanthmr'}
+                window.vision_epoch = 'instant-test'
+                window.motion_source = 'sam'
+                with patch.object(window.rgbd_pose_enabled, 'isChecked', return_value=True):
+                    estimate.diagnostics.update(observation_source='instanthmr', vision_epoch=window.vision_epoch)
+                    visual.active.update(('right_upper_arm', 'right_forearm'))
+                    visual.bind(estimate)
+                    visual.update(estimate)
+                    now = estimate.captured_mono_ns / 1e9
+                    with self.assertRaisesRegex(ValueError, '不支持 InstantHMR'):
+                        visual.sample(('right',), (), now=now)
+                    sample, _ = visual.sample(('right',), (), now=now, allow_instanthmr=True)
+                    self.assertEqual(set(sample['sides']), {'right'})
+                    with self.assertRaises(SamObservationStale):
+                        visual.sample(('right',), (), now=now + .251, allow_instanthmr=True)
+                    visual.note_unavailable(visual.epoch, estimate.captured_mono_ns + 1, '未检测到人体')
+                    with self.assertRaisesRegex(SamFrameUnavailable, '未检测到人体'):
+                        visual.sample(('right',), (), now=now, allow_instanthmr=True)
+                    window.vision_epoch = 'new-session'
+                    with self.assertRaisesRegex(ValueError, '重新采集参考'):
+                        visual.sample(('right',), (), now=now, allow_instanthmr=True)
+            finally:
+                window.close()
+
     def test_calibrated_webcam_uses_sam_only_and_invalidates_reference_on_switch(self):
         class Source:
             def seen_devices(self, max_age=3):return {}

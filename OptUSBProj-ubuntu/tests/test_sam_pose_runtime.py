@@ -58,7 +58,7 @@ class RuntimeTests(unittest.TestCase):
     def test_invalid_session_groups_and_context_are_rejected(self):
         r,e=prepared();r.active.remove('right_forearm')
         with self.assertRaises(ValueError):r.sample(['right'],[])
-        r.active.add('right_forearm');r.context_check=lambda:'视觉已暂停'
+        r.active.add('right_forearm');r.context_check=lambda **_: '视觉已暂停'
         with self.assertRaisesRegex(ValueError,'暂停'):r.sample(['left'],[])
         r.context_check=None;e.diagnostics['vision_epoch']='changed';r.update(e)
         with self.assertRaisesRegex(ValueError,'会话变化'):r.sample(['left'],[])

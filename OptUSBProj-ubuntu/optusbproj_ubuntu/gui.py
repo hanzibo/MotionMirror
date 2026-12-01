@@ -134,6 +134,7 @@ class BodyWindow(QtWidgets.QMainWindow):
         self.natural_hand_dialog = None
         self.x1_preview_dialog = None
         self.scene_robot_dialog = None
+        self.roarm_simulation_dialog = None
         self.real_robot_dialog = None
         self.gripper_gesture_dialog = None
         self.recorder: PacketRecorder | None = None
@@ -304,6 +305,7 @@ class BodyWindow(QtWidgets.QMainWindow):
                 SharedGestureSource(), Path(__file__).resolve().parents[1]/'recordings/imu_gripper', self)
             self.gripper_gesture_dialog.hand_output.connect(self._route_scene_hand)
             self.gripper_gesture_dialog.hand_observation.connect(self._route_real_hand)
+            self.gripper_gesture_dialog.hand_observation.connect(self._route_roarm_hand)
             for device, packet in self.engine.packets.items():
                 self._feed_gripper_packet(round(self.engine.received_at[device]*1e9), packet)
         if self.real_robot_dialog is not None and self.real_robot_dialog.hand_session is not None:
@@ -316,6 +318,10 @@ class BodyWindow(QtWidgets.QMainWindow):
         dialog = self.real_robot_dialog
         if dialog is not None and dialog.hand_session is not None:
             dialog.hand_session.receive(side,data)
+
+    def _route_roarm_hand(self, side, data):
+        if self.roarm_simulation_dialog is not None:
+            self.roarm_simulation_dialog.receive_gesture(side, data)
 
     def _route_scene_hand(self,side,data):
         if self.scene_robot_dialog is not None:
@@ -334,6 +340,16 @@ class BodyWindow(QtWidgets.QMainWindow):
         self.scene_robot_dialog.show()
         self.scene_robot_dialog.raise_()
         self.scene_robot_dialog.activateWindow()
+
+    def _show_roarm_simulation(self) -> None:
+        if self.replay_mode:
+            return
+        from .roarm_sim_gui import RoArmSimulationDialog
+        if self.roarm_simulation_dialog is None:
+            self.roarm_simulation_dialog = RoArmSimulationDialog(self)
+        self.roarm_simulation_dialog.show()
+        self.roarm_simulation_dialog.raise_()
+        self.roarm_simulation_dialog.activateWindow()
 
     def _show_real_robot(self) -> None:
         if self.replay_mode:
@@ -627,6 +643,8 @@ class BodyWindow(QtWidgets.QMainWindow):
         if self.natural_hand_dialog is not None:self.natural_hand_dialog.close()
         if self.x1_preview_dialog is not None:
             self.x1_preview_dialog.close()
+        if self.roarm_simulation_dialog is not None:
+            self.roarm_simulation_dialog.close()
         self._stop_recording()
         self.source.close()
         self.plotter.close()

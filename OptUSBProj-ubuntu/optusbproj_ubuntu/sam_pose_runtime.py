@@ -76,26 +76,31 @@ class SamPoseRuntime:
             self.error = str(exc)
         return self.matrices
 
-    def sample(self, sides, hands, *, now=None, max_age_s=.25, demo_hold=False):
+    def sample(self, sides, hands, *, now=None, max_age_s=.25, demo_hold=False,
+               allow_instanthmr=False):
         if self.context_check is not None:
-            reason = self.context_check()
+            reason = self.context_check(allow_instanthmr=allow_instanthmr)
             if reason: raise ValueError(reason)
         if self.error or self.estimate is None or self.key is None:
             raise ValueError(self.error or '无有效视觉姿态')
         required = {f'{s}_{p}' for s in sides for p in ('upper_arm', 'forearm')}
         required |= {f'{s}_hand' for s in hands if s in sides}
-        if not required <= self.active: raise ValueError('纯 SAM 预览须启用所选手臂／手分组')
+        if not required <= self.active: raise ValueError('视觉参考配置须启用所选手臂／手分组')
         now = time.monotonic() if now is None else now
         at = self.estimate.captured_mono_ns / 1e9
         age = now-at
         single_person = self.estimate.diagnostics.get('sam_single_person') is True
+        is_instant = self.estimate.diagnostics.get('observation_source') == 'instanthmr'
+        model = 'InstantHMR' if is_instant else 'SAM'
+        if is_instant and self.unavailable_frame is not None:
+            raise SamFrameUnavailable(self.unavailable_frame[1])
         if demo_hold and single_person:
             if self.unavailable_frame is not None:
                 raise SamFrameUnavailable(self.unavailable_frame[1])
             if age > max_age_s:
                 raise SamFrameUnavailable(f'SAM 观测已过期（{age*1000:.0f} ms）')
         if not -.1 <= age <= max_age_s:
-            raise SamObservationStale('SAM', '图像采集', age, source='视觉', max_age_s=max_age_s)
+            raise SamObservationStale(model, '图像采集', age, source='视觉', max_age_s=max_age_s)
         sample = dict(at=at, sides=sides_from_transforms(self.matrices, sides, hands),
                       source_kind='sam', source_age_ms=age*1000,
                       sam_single_person=single_person,

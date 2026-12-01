@@ -67,10 +67,10 @@ def add_visual_controls(window, layout):
     from .sam_hand_imu import SamHandImuRuntime
     window.sam_hand_imu_runtime = SamHandImuRuntime(window.sam_pose_runtime, window.engine)
     window.motion_source = "imu"
-    def check_context():
+    def check_context(*, allow_instanthmr=False):
         if window.replay_mode: return '回放不能驱动机器人'
-        if window.vision_metadata.get('backend') == 'instanthmr':
-            return 'InstantHMR 当前仅用于人体预览'
+        if window.vision_metadata.get('backend') == 'instanthmr' and not allow_instanthmr:
+            return '当前控制入口不支持 InstantHMR；请选择 SAM'
         if window.motion_source not in ('sam', 'sam_hand_imu'): return '姿态来源已切换'
         if not window.rgbd_pose_enabled.isChecked(): return '视觉观测已暂停'
         if window.sam_pose_runtime.epoch != window.vision_epoch: return '视觉会话变化，请重新采集参考'
