@@ -149,7 +149,7 @@ class GuiUdpSource:
             buffer.extend(data)
             raws = extract_packets(buffer)
             if diag is not None:
-                self.diagnostic_event('udp_parse', endpoint=endpoint, packets=len(raws),
+                self.diagnostic_event('udp_parse', endpoint=endpoint, read_mono_ns=received_ns, packets=len(raws),
                     buffered_bytes=len(buffer), discarded_bytes=before+len(data)-len(buffer)-sum(map(len,raws)))
             for raw in raws:
                 packet = AttitudePacket.parse(raw)

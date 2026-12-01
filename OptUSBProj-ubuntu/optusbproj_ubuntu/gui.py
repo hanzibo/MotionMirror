@@ -201,9 +201,10 @@ class BodyWindow(QtWidgets.QMainWindow):
         acquisition_poll(self,poll_started,timed_packets)
         for received_ns, packet in timed_packets:
             self._check_calibration_reconnect(packet.device_id, time.monotonic())
+            previous_count = self.engine.counts.get(packet.device_id, 0)
             feed_started = time.monotonic()
             self.engine.feed(packet)
-            acquisition_feed(self,packet,received_ns,feed_started)
+            acquisition_feed(self,packet,received_ns,feed_started,previous_count=previous_count)
             self._feed_gripper_packet(received_ns, packet)
             if self.calibration_dialog is not None:
                 self.calibration_dialog.on_packet(time.monotonic_ns(), packet)

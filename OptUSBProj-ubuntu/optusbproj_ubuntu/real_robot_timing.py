@@ -17,7 +17,7 @@ def acquisition_poll(owner, started, timed_packets=None):
              oldest_read_mono_ns=min((stamp for stamp,_ in timed_packets),default=None))
 
 
-def acquisition_feed(owner, packet, received_ns, before):
+def acquisition_feed(owner, packet, received_ns, before, *, previous_count=None):
     emit = getattr(owner.source, 'diagnostic_event', None)
     if emit is None: return
     now = time.monotonic()
@@ -25,6 +25,8 @@ def acquisition_feed(owner, packet, received_ns, before):
          feed_started_at=before, feed_finished_at=now,
          read_to_feed_ms=(before-received_ns/1e9)*1000,
          feed_ms=(now-before)*1000,
+         accepted=(None if previous_count is None else
+                   owner.engine.counts.get(packet.device_id, 0) > previous_count),
          engine_received_at=owner.engine.received_at.get(packet.device_id))
 
 

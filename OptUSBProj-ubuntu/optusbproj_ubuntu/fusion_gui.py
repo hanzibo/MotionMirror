@@ -1315,9 +1315,10 @@ class FusionWindow(BodyWindow):
             packets.append(packet)
             received_at = time.monotonic() if self.replay_mode else received_ns / 1e9
             self._check_calibration_reconnect(packet.device_id, received_at)
+            previous_count = self.engine.counts.get(packet.device_id, 0)
             feed_started = time.monotonic()
             self.engine.feed(packet, received_at=received_at)
-            acquisition_feed(self,packet,received_ns,feed_started)
+            acquisition_feed(self,packet,received_ns,feed_started,previous_count=previous_count)
             self._feed_gripper_packet(round(received_at*1e9), packet)
             recorded_runtime = runtime.get((received_ns, packet.device_id))
             if recorded_runtime is not None:
