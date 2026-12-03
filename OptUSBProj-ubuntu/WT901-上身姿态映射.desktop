@@ -1,10 +1,10 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=WT901 全身姿态映射
-Name[en_US]=WT901 Full-Body Pose Mapping
-Comment=通过 OptUSBProj Conda 环境启动 WT901 全身姿态界面
-Comment[en_US]=Launch the WT901 full-body pose viewer in the OptUSBProj Conda environment
+Name=动映 Studio · 纯 IMU 姿态映射
+Name[en_US]=MotionMirror Studio (IMU)
+Comment=启动动映 Studio：WT901 全身 IMU 实时动捕与姿态映射
+Comment[en_US]=Launch MotionMirror Studio for WT901 full-body IMU pose mapping
 Exec=/home/hzb/Work/WT901/OptUSBProj-ubuntu/launch.sh
 Path=/home/hzb/Work/WT901
 Icon=/home/hzb/Work/WT901/OptUSBProj-ubuntu/assets/wt901-upper-body.svg

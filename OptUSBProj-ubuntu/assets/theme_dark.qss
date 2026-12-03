@@ -776,3 +776,21 @@ QLabel[role="wizardInstruction"] {
     font-size: 15px;
     padding: 8px 10px;
 }
+
+/* ==========================================================================
+   Phase 5: Layout Preset Selector in Studio Header
+   ========================================================================== */
+
+QComboBox[role="headerCombo"] {
+    background-color: #1F2634;
+    color: #E2E8F0;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QComboBox[role="headerCombo"]:hover {
+    border-color: #38BDF8;
+}

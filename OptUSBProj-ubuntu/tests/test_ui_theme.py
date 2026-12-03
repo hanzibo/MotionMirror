@@ -267,6 +267,77 @@ class StudioThemeAndViewportTests(unittest.TestCase):
         finally:
             viewer.close()
 
+    def test_phase5_layout_presets_persistence_and_branding(self):
+        from optusbproj_ubuntu.studio_layout_prefs import (
+            apply_layout_preset,
+            load_layout_prefs,
+            prefs_path,
+        )
+
+        apply_studio_theme(self.app, force=True)
+
+        class FakeSource:
+            def seen_devices(self, max_age=3):
+                return {}
+
+            def seen_endpoints(self, max_age=3):
+                return {}
+
+            def poll_timed(self):
+                return []
+
+            def close(self):
+                pass
+
+        with TemporaryDirectory() as directory, patch.object(FusionWindow, "start_camera"):
+            settings = Path(directory) / "settings.json"
+            window = FusionWindow(FakeSource(), settings, {}, {}, camera_source="orbbec")
+            window.poll_timer.stop()
+            window.stats_timer.stop()
+            window.workspace_status_timer.stop()
+            try:
+                self.assertIn("动映 Studio", window.windowTitle())
+                engine, source = window.engine, window.source
+                combo = window.studio_header.layout_combo
+                self.assertEqual(combo.currentData(), "standard")
+
+                # Switch through presets without altering engine/source
+                idx = combo.findData("robot")
+                self.assertGreaterEqual(idx, 0)
+                combo.setCurrentIndex(idx)
+                self.assertIs(window.engine, engine)
+                self.assertIs(window.source, source)
+                self.assertEqual(
+                    window.workspace_tabs.tabText(window.workspace_tabs.currentIndex()),
+                    "机器人",
+                )
+                self.assertFalse(window.viewport_stage.pip_dock.isHidden())
+                self.assertTrue(prefs_path(settings).is_file())
+                saved = load_layout_prefs(settings)
+                self.assertEqual(saved["preset"], "robot")
+                self.assertTrue(saved["pip_visible"])
+
+                apply_layout_preset(window, "presentation", persist=True)
+                self.assertEqual(combo.currentData(), "presentation")
+                self.assertEqual(
+                    window.workspace_tabs.tabText(window.workspace_tabs.currentIndex()),
+                    "动捕预览",
+                )
+            finally:
+                window.close()
+
+            # Re-open window and verify persisted layout state restores cleanly
+            reopened = FusionWindow(FakeSource(), settings, {}, {}, camera_source="orbbec")
+            reopened.poll_timer.stop()
+            reopened.stats_timer.stop()
+            reopened.workspace_status_timer.stop()
+            try:
+                self.assertEqual(reopened.studio_header.layout_combo.currentData(), "presentation")
+                self.assertTrue(reopened.viewport_stage.pip_button.isChecked())
+                self.assertFalse(reopened.viewport_stage.pip_dock.isHidden())
+            finally:
+                reopened.close()
+
     def test_fusion_window_under_studio_theme_preserves_actors_roles_and_readability(self):
         apply_studio_theme(self.app, force=True)
 

@@ -636,6 +636,8 @@ def build_workspace(window, camera_layout, camera_sections):
     main.setContentsMargins(0, 0, 0, 0)
     main.addWidget(shell)
     window.workspace_splitter = splitter
+    from .studio_layout_prefs import install_layout_persistence
+    install_layout_persistence(window)
     refresh_summary()
     window.workspace_status_timer = QtCore.QTimer(window)
     window.workspace_status_timer.timeout.connect(refresh_summary)

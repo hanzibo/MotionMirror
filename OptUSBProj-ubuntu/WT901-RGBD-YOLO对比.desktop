@@ -1,8 +1,9 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=WT901-RGBD-YOLO对比
-Comment=Gemini真实深度，RTMW与YOLO26二维关键点可切换
+Name=动映 Studio · RGB-D 视觉对比
+Name[en_US]=MotionMirror Studio (RGB-D Compare)
+Comment=动映 Studio：Gemini 深度与 RTMW / YOLO26 二维关键点对比工作台
 Exec=/home/hzb/Work/WT901/OptUSBProj-ubuntu/launch_rgbd_yolo.sh
 Path=/home/hzb/Work/WT901
 Icon=/home/hzb/Work/WT901/OptUSBProj-ubuntu/assets/wt901-upper-body.svg

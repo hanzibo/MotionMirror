@@ -146,7 +146,7 @@ class BodyWindow(QtWidgets.QMainWindow):
             mapping_dialog_factory=lambda *a, **k: AxisMappingDialog(*a, **k),
             warn=lambda title, message: QtWidgets.QMessageBox.warning(self, title, message),
             accepted_code=QtWidgets.QDialog.DialogCode.Accepted)
-        self.setWindowTitle("WT901 全身姿态映射 · Ubuntu")
+        self.setWindowTitle("动映 Studio · 全身姿态映射")
         self.resize(1500, 920)
         central = QtWidgets.QWidget()
         self.setCentralWidget(central)

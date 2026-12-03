@@ -53,10 +53,10 @@ class FusionWindow(BodyWindow):
                          algorithm_modes)
         if isinstance(source, FusionSessionReplay) and source.camera_calibration is not None:
             camera_source = source.camera_calibration.get("camera_source", "orbbec")
-        self.setWindowTitle("WT901 + 单目相机 · 同步采集基线")
+        self.setWindowTitle("动映 Studio · 单目与 IMU 融合工作台")
         self.camera_source = camera_source
         if camera_source == "orbbec":
-            self.setWindowTitle("WT901 + Gemini 336L RGB-D · 同步采集（未融合）")
+            self.setWindowTitle("动映 Studio · RGB-D 与 IMU 融合工作台")
         self.orbbec_python = Path(orbbec_python)
         self.rgbd_fps, self.rgbd_warmup = rgbd_fps, rgbd_warmup
         self.last_rgbd_observation = None

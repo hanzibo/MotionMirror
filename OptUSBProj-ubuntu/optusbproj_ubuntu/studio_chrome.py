@@ -13,6 +13,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .camera_preview import CameraPreview
 from .rgbd_pose import MODEL_SOURCES
 from .skeleton import SENSOR_KEYS
+from .studio_layout_prefs import LAYOUT_PRESETS
 from .ui_theme import set_widget_role
 
 
@@ -85,6 +86,15 @@ class StudioHeaderBar(QtWidgets.QFrame):
             layout.addWidget(pill)
 
         layout.addStretch(1)
+
+        # Layout preset selector
+        self.layout_combo = QtWidgets.QComboBox()
+        self.layout_combo.setAccessibleName("工作区布局预设")
+        self.layout_combo.setToolTip("快速切换工作区比例与常用视图预设（不影响设备或推理状态）")
+        for key, (label, _ratio, _tab, _pip) in LAYOUT_PRESETS.items():
+            self.layout_combo.addItem(f"布局：{label}", key)
+        set_widget_role(self.layout_combo, "headerCombo")
+        layout.addWidget(self.layout_combo)
 
         # Right quick actions
         self.zero_button = QtWidgets.QPushButton("归零 Space")
