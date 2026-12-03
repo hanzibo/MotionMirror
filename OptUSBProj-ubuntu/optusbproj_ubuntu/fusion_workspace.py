@@ -75,11 +75,14 @@ def visual_filter_controls(window):
             spins.append(spin)
         controls[name] = group, spins
         layout.addWidget(group)
-    hint = QtWidgets.QLabel('静止抖动可降低最低截止，代价是慢动作拖尾。快速动作拖尾可提高 β，代价是运动中防抖减弱。')
+    hint = QtWidgets.QLabel('静止抖动可降低最低截止；快速动作拖尾可提高 β（悬停参数框查看权衡）。')
+    hint.setToolTip('静止抖动可降低最低截止，代价是慢动作拖尾。快速动作拖尾可提高 β，代价是运动中防抖减弱。')
     hint.setWordWrap(True)
+    set_widget_role(hint, 'hint')
     layout.addWidget(hint)
-    gate_hint = QtWidgets.QLabel('按图像中的局部动作调节防抖。适用于 SAM、InstantHMR 和 FAB 的姿态输出。')
+    gate_hint = QtWidgets.QLabel('按图像局部动作自适应防抖，适用于 SAM、InstantHMR 与 FAB。')
     gate_hint.setWordWrap(True)
+    set_widget_role(gate_hint, 'hint')
     layout.addWidget(gate_hint)
 
     def show_mode():
@@ -175,10 +178,10 @@ def collect_motion_sections(layout, groups):
         header.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         header.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
         set_widget_role(header, 'sectionHeader')
-        content = QtWidgets.QWidget()
+        content = QtWidgets.QFrame()
         inner = QtWidgets.QVBoxLayout(content)
         inner.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
-        inner.setContentsMargins(12, 4, 4, 12)
+        inner.setContentsMargins(10, 8, 10, 10)
         inner.setSpacing(8)
         selected = [item for item in items if anchors is None or any(contains(item, anchor) for anchor in anchors)]
         for item in selected:
@@ -282,8 +285,9 @@ def build_workspace(window, camera_layout, camera_sections):
     hand_reference_layout.setContentsMargins(0, 0, 0, 0)
     hand_reference_layout.addWidget(hand_sides)
     hand_reference_layout.addWidget(hand_reference, 1)
-    hand_hint = QtWidgets.QLabel('先分配所需侧手背设备并检查轴映射。单侧采集后，另一侧预览由视觉模型驱动。')
+    hand_hint = QtWidgets.QLabel('先分配所需侧手背设备并检查轴映射；单侧采集时另一侧由视觉驱动。')
     hand_hint.setWordWrap(True)
+    set_widget_role(hand_hint, 'hint')
     destinations['动捕预览'].insertWidget(2, hand_reference_row)
     destinations['动捕预览'].insertWidget(3, hand_hint)
     def capture_hands():
@@ -316,6 +320,7 @@ def build_workspace(window, camera_layout, camera_sections):
     twist_check.setToolTip('按图像采集时刻插值 IMU，用双轴手腕模型估计前臂长轴转动。保持肘腕位置与手掌绝对朝向。切换会停止现有仿真跟随。')
     twist_status = QtWidgets.QLabel('前臂扭转补偿已启用：请采集手背参考。')
     twist_status.setWordWrap(True)
+    set_widget_role(twist_status, 'inlineStatus')
     destinations['动捕预览'].insertWidget(4, twist_check)
     destinations['动捕预览'].insertWidget(5, twist_status)
     strength_row = QtWidgets.QHBoxLayout()
@@ -509,6 +514,7 @@ def build_workspace(window, camera_layout, camera_sections):
     from .vrm_preview import open_preview
     vrm_button = QtWidgets.QPushButton('打开 VRM 动捕预览…')
     vrm_button.clicked.connect(lambda: open_preview(window))
+    window.vrm_preview_button = vrm_button
     destinations['动捕预览'].addWidget(vrm_button)
     filter_controls = visual_filter_controls(window)
     destinations['动捕预览'].addWidget(filter_controls)
@@ -548,6 +554,8 @@ def build_workspace(window, camera_layout, camera_sections):
     note = QtWidgets.QLabel('联合记录原始 IMU、相机帧、视觉观测和配置；诊断详情可从视觉观测页打开。')
     note.setWordWrap(True)
     destinations['录制诊断'].insertWidget(0, note)
+    from .studio_inspector import enhance_inspector_pages
+    refresh_imu_card = enhance_inspector_pages(window, destinations)
     from .ui_readability import make_readable
     for name in PAGES:
         destinations[name].setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
@@ -595,6 +603,7 @@ def build_workspace(window, camera_layout, camera_sections):
             window.studio_header.refresh()
         if hasattr(window, 'viewport_stage'):
             window.viewport_stage.refresh_footer()
+        refresh_imu_card()
     window.workspace_status = status
     outer.addWidget(tabs, 1)
     window.workspace_tabs = tabs

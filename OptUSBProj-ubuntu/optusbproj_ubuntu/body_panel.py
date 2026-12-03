@@ -86,6 +86,7 @@ def build_body_panel(window, layout):
     roarm_button = QtWidgets.QPushButton("RoArm-M3 单臂随动仿真…（RViz）")
     roarm_button.clicked.connect(window._show_roarm_simulation)
     roarm_button.setEnabled(not window.replay_mode)
+    window.roarm_sim_button = roarm_button
     panel_layout.addWidget(roarm_button)
     window.real_robot_button = QtWidgets.QPushButton('真机受限动捕控制…（单肘 / 单臂 / 双臂）')
     set_widget_role(window.real_robot_button, 'warning')
@@ -131,6 +132,9 @@ def build_body_panel(window, layout):
             section = next_section
             heading = QtWidgets.QLabel(section)
             heading.setObjectName("bodySectionHeading")
+            heading.setStyleSheet(
+                "color: #7DD3FC; font-weight: bold; "
+                "padding-top: 10px; padding-bottom: 2px;")
             set_widget_role(heading, "sectionHeading")
             grid.addWidget(heading, row, 0, 1, 4)
             row += 1
@@ -178,9 +182,11 @@ def build_body_panel(window, layout):
         QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     assignment_scroll.setWidget(group)
     assignment_scroll.setMinimumHeight(280)
+    window.imu_assignment_scroll = assignment_scroll
     panel_layout.addWidget(assignment_scroll, 1)
     refresh = QtWidgets.QPushButton("刷新在线设备列表")
     refresh.clicked.connect(window._refresh_choices)
+    window.imu_refresh_button = refresh
     panel_layout.addWidget(refresh)
 
     hint = QtWidgets.QLabel(
@@ -192,6 +198,7 @@ def build_body_panel(window, layout):
         "本窗口占用 UDP 1399，运行时请关闭手腕控制台。")
     hint.setWordWrap(True)
     set_widget_role(hint, "hint")
+    window.imu_hint_label = hint
     panel_layout.addWidget(hint)
     window.statusBar().showMessage("就绪；等待设备数据")
     window._refresh_choices()

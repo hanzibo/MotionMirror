@@ -165,6 +165,66 @@ class StudioThemeAndViewportTests(unittest.TestCase):
                 window.real_robot_dialog = None
                 window.close()
 
+    def test_phase3_inspector_cards_drawers_and_ownership(self):
+        apply_studio_theme(self.app, force=True)
+
+        class FakeSource:
+            def __init__(self):
+                self.devices = {"WT03": 1.0}
+
+            def seen_devices(self, max_age=3):
+                return dict(self.devices)
+
+            def seen_endpoints(self, max_age=3):
+                return {}
+
+            def poll_timed(self):
+                return []
+
+            def close(self):
+                pass
+
+        with TemporaryDirectory() as directory, patch.object(FusionWindow, "start_camera"):
+            window = FusionWindow(
+                FakeSource(), Path(directory) / "settings.json",
+                {"left_hand": "WT03"}, {}, camera_source="orbbec",
+            )
+            window.poll_timer.stop()
+            window.stats_timer.stop()
+            window.workspace_status_timer.stop()
+            try:
+                # IMU page: summary card + collapsed 15-part binding drawer
+                drawer_header, drawer_body = window.imu_binding_drawer
+                self.assertFalse(drawer_header.isChecked())
+                self.assertTrue(drawer_body.isHidden())
+                self.assertTrue(drawer_body.isAncestorOf(window.imu_assignment_scroll))
+                self.assertEqual(window.imu_summary_card.badge.text(), "1 在线")
+                self.assertEqual(window.imu_summary_card.badge.property("role"), "pillOk")
+                drawer_header.setChecked(True)
+                self.assertFalse(drawer_body.isHidden())
+
+                # Robot page: simulation, hardware safety card, and end effector cards
+                self.assertEqual(window.robot_cards["hardware"].property("role"), "safetyCard")
+                self.assertTrue(window.robot_cards["simulation"].isAncestorOf(window.x1_preview_button))
+                self.assertTrue(window.robot_cards["simulation"].isAncestorOf(window.scene_robot_button))
+                self.assertTrue(window.robot_cards["simulation"].isAncestorOf(window.roarm_sim_button))
+                self.assertTrue(window.robot_cards["hardware"].isAncestorOf(window.real_robot_button))
+                self.assertTrue(window.robot_cards["end_effector"].isAncestorOf(window.gripper_gesture_button))
+
+                # Calibration and Recording cards preserve original buttons
+                self.assertTrue(window.calibration_cards["guide"].isAncestorOf(window.calibration_button))
+                self.assertTrue(window.calibration_cards["manage"].isAncestorOf(window.reuse_calibration_button))
+                self.assertTrue(window.recording_cards["joint"].isAncestorOf(window.session_button))
+                self.assertTrue(window.recording_cards["csv"].isAncestorOf(window.record_button))
+
+                # Motion & Vision section bodies styled as sectionBody
+                for _header, body in window.motion_sections.values():
+                    self.assertEqual(body.property("role"), "sectionBody")
+                for _header, body in window.vision_sections.values():
+                    self.assertEqual(body.property("role"), "sectionBody")
+            finally:
+                window.close()
+
     def test_fusion_window_under_studio_theme_preserves_actors_roles_and_readability(self):
         apply_studio_theme(self.app, force=True)
 

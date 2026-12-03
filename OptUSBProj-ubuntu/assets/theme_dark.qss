@@ -662,3 +662,58 @@ QLabel[role="viewportMetric"] {
     font-size: 11px;
     font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
 }
+
+/* ==========================================================================
+   Phase 3: Studio Inspector Cards, Target Rows & Decluttered Status Readouts
+   ========================================================================== */
+
+QFrame[role="card"] {
+    background-color: #181D27;
+    border: 1px solid #283244;
+    border-radius: 8px;
+}
+
+QFrame[role="safetyCard"] {
+    background-color: #1C1921;
+    border: 1px solid #5B2828;
+    border-left: 3px solid #EF4444;
+    border-radius: 8px;
+}
+
+QLabel[role="cardTitle"] {
+    color: #F1F5F9;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+QLabel[role="cardSubtitle"] {
+    color: #94A3B8;
+    font-size: 11px;
+}
+
+QFrame[role="targetRow"] {
+    background-color: #141922;
+    border: 1px solid #252E3F;
+    border-radius: 7px;
+}
+
+QLabel[role="targetTitle"] {
+    color: #E2E8F0;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QWidget[role="sectionBody"],
+QFrame[role="sectionBody"] {
+    background-color: #161B24;
+    border: 1px solid #242D3C;
+    border-radius: 7px;
+}
+
+QLabel[role="inlineStatus"] {
+    background-color: #131720;
+    border: 1px solid #232C3D;
+    border-radius: 6px;
+    color: #CBD5E1;
+    padding: 6px 8px;
+}
