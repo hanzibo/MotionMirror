@@ -149,6 +149,8 @@ def main():
     fmt.setVersion(2,1);fmt.setDepthBufferSize(24)
     QtGui.QSurfaceFormat.setDefaultFormat(fmt)
     app = QtWidgets.QApplication([])
+    from .ui_theme import apply_studio_theme
+    apply_studio_theme(app)
     view = MeshView()
     commands = queue.Queue(maxsize=1)
     def read():

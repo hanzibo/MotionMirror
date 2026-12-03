@@ -164,7 +164,8 @@ class GestureWindow(QtWidgets.QWidget):
         self.cancel.clicked.connect(self.cancel_capture);self.reset.clicked.connect(self.invalidate)
         self.status=QtWidgets.QLabel('等待设备数据；发现后自动列出，不自动分配。');self.status.setWordWrap(True);layout.addWidget(self.status)
         self.devices=QtWidgets.QLabel();self.devices.setWordWrap(True);layout.addWidget(self.devices)
-        self.metric_label=QtWidgets.QLabel('尚未采集开合参考');self.metric_label.setWordWrap(True);self.metric_label.setStyleSheet('font-size:18px;');layout.addWidget(self.metric_label)
+        from .ui_theme import set_widget_role
+        self.metric_label=QtWidgets.QLabel('尚未采集开合参考');self.metric_label.setWordWrap(True);set_widget_role(self.metric_label, 'wizardInstruction');layout.addWidget(self.metric_label)
         self.bar=QtWidgets.QProgressBar();self.bar.setRange(0,1000);self.bar.setFormat('平滑闭合量 %p%（非夹紧力）');layout.addWidget(self.bar)
         self.warn_only=QtWidgets.QCheckBox('实验：离轴残差仅提示，不阻止更新')
         self.warn_only.setToolTip('勾选后，残差超过20°仍更新闭合量；不绕过断流、同期数据或旋转分支检查。')
@@ -600,6 +601,8 @@ def main():
     parser.add_argument('--single',action='store_true',help='旧版单侧配置窗口')
     parser.add_argument('--output-root',type=Path,default=Path(__file__).resolve().parents[1]/'recordings/imu_gripper')
     args=parser.parse_args();app=QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    from .ui_theme import apply_studio_theme
+    apply_studio_theme(app)
     try:source=(DemoSource() if args.single else BilateralDemoSource()) if args.demo else GuiUdpSource(port=args.listen_port,host=args.listen_ip)
     except OSError as exc:
         QtWidgets.QMessageBox.critical(None,'无法监听UDP',f'{exc}\n请关闭占用UDP1399的人体／手腕GUI。');return 1

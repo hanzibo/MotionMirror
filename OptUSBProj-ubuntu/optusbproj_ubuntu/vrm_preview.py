@@ -375,6 +375,8 @@ if __name__ == "__main__":
     if not (WEB / "dist" / "viewer.js").is_file():
         parser.error(f"请先在 {WEB} 构建网页资源")
     app = QtWidgets.QApplication([])
+    from .ui_theme import apply_studio_theme
+    apply_studio_theme(app)
     dialog = VrmPreview(None)
     dialog.bridge.replay_path = args.replay.resolve()
     dialog.show()

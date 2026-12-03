@@ -225,6 +225,48 @@ class StudioThemeAndViewportTests(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_phase4_real_robot_safety_roles_and_secondary_dialogs(self):
+        from optusbproj_ubuntu.real_robot_arm_gui import RealRobotModesDialog
+        from optusbproj_ubuntu.sam_visual_preview import Preview
+
+        apply_studio_theme(self.app, force=True)
+        viewer = QtWidgets.QWidget()
+        viewer.engine = None
+        viewer.replay_mode = False
+        viewer.last_pose_estimate = None
+        try:
+            with patch.object(RealRobotModesDialog, "_refresh_ports"):
+                dialog = RealRobotModesDialog(viewer)
+            dialog.timer.stop()
+            try:
+                self.assertEqual(dialog.stop_button.property("role"), "dangerLarge")
+                self.assertEqual(dialog.disconnect_button.property("role"), "danger")
+                self.assertEqual(dialog.connect_button.property("role"), "primary")
+                self.assertEqual(dialog.origin_button.property("role"), "warning")
+                self.assertEqual(dialog.start_button.property("role"), "warning")
+                self.assertEqual(dialog.status.property("role"), "inlineStatus")
+                banners = [
+                    lbl for lbl in dialog.findChildren(QtWidgets.QLabel)
+                    if lbl.property("role") == "safetyBanner"
+                ]
+                self.assertGreaterEqual(len(banners), 1)
+                for _header, body in dialog.control_sections.values():
+                    self.assertEqual(body.property("role"), "sectionBody")
+            finally:
+                dialog.close()
+
+            preview = Preview(viewer)
+            preview.timer.stop()
+            try:
+                self.assertEqual(preview.status.property("role"), "inlineStatus")
+                self.assertEqual(preview.capture_button.property("role"), "primary")
+                self.assertEqual(preview.cancel_button.property("role"), "danger")
+            finally:
+                preview.hide()
+                preview.deleteLater()
+        finally:
+            viewer.close()
+
     def test_fusion_window_under_studio_theme_preserves_actors_roles_and_readability(self):
         apply_studio_theme(self.app, force=True)
 

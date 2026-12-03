@@ -218,4 +218,7 @@ class HandDemoWindow(QtWidgets.QWidget):
 def main():
     import argparse
     parser=argparse.ArgumentParser();parser.add_argument('--orbbec-python',type=Path,default=DEFAULT_PYTHON)
-    args=parser.parse_args();app=QtWidgets.QApplication([]);window=HandDemoWindow(args.orbbec_python);window.show();return app.exec()
+    args=parser.parse_args();app=QtWidgets.QApplication([])
+    from .ui_theme import apply_studio_theme
+    apply_studio_theme(app)
+    window=HandDemoWindow(args.orbbec_python);window.show();return app.exec()

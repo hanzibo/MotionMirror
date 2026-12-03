@@ -7,6 +7,7 @@ import uuid
 
 from PySide6 import QtCore, QtWidgets
 from serial.tools.list_ports import comports
+from .ui_theme import set_widget_role
 from .real_robot_control import (Limits, elbow_angle, MAX_COMMAND_SPEED,
                                  MAX_COMMAND_ACCELERATION, L4_MIN_ANGLE, L4_MAX_ANGLE)
 from .real_robot_protocol import encode, decode
@@ -37,6 +38,7 @@ class RealRobotDialog(QtWidgets.QDialog):
                                   '电脑只有发送接口：显示的是指令，不是实际角度。串口暂停不是急停。\n'
                                   '机器人周围必须留空，并准备独立物理断电手段。勿同时运行手动发送 demo。')
         warning.setWordWrap(True)
+        set_widget_role(warning, 'safetyBanner')
         layout.addWidget(warning)
         row = QtWidgets.QHBoxLayout()
         self.port = QtWidgets.QComboBox()
@@ -49,13 +51,16 @@ class RealRobotDialog(QtWidgets.QDialog):
         self.refresh_button.clicked.connect(lambda: self._refresh_ports())
         row.addWidget(self.refresh_button)
         self.connect_button = QtWidgets.QPushButton('连接串口（不发送）')
+        set_widget_role(self.connect_button, 'primary')
         self.connect_button.clicked.connect(self._connect)
         row.addWidget(self.connect_button)
         self.disconnect_button = QtWidgets.QPushButton('制动并断开')
+        set_widget_role(self.disconnect_button, 'danger')
         self.disconnect_button.clicked.connect(self._disconnect)
         row.addWidget(self.disconnect_button)
         layout.addLayout(row)
         self.origin_button = QtWidgets.QPushButton('确认：刚重新上电，全部角度 90° / 手指 0')
+        set_widget_role(self.origin_button, 'warning')
         self.origin_button.clicked.connect(self._confirm_origin)
         layout.addWidget(self.origin_button)
         self.manual = QtWidgets.QCheckBox('使用手动轴映射（仍须设备在线、自然下垂归零）')
@@ -87,16 +92,20 @@ class RealRobotDialog(QtWidgets.QDialog):
         self.capture_button.clicked.connect(self._capture)
         layout.addWidget(self.capture_button)
         self.start_button = QtWidgets.QPushButton('明确启动：仅左肘 L4')
+        set_widget_role(self.start_button, 'warning')
         self.start_button.clicked.connect(self._start)
         layout.addWidget(self.start_button)
         self.stop_button = QtWidgets.QPushButton('减速暂停（保持最后指令 / 不自动恢复）')
+        set_widget_role(self.stop_button, 'dangerLarge')
         self.stop_button.clicked.connect(lambda: self._pause('用户减速暂停'))
         layout.addWidget(self.stop_button)
         self.input_label = QtWidgets.QLabel('等待左上臂和左前臂姿态')
         self.input_label.setWordWrap(True)
+        set_widget_role(self.input_label, 'inlineStatus')
         layout.addWidget(self.input_label)
         self.status = QtWidgets.QLabel('未连接；没有发送任何指令')
         self.status.setWordWrap(True)
+        set_widget_role(self.status, 'inlineStatus')
         layout.addWidget(self.status)
         self.log_label = QtWidgets.QLabel('每次连接自动记录完整指令和控制状态')
         self.log_label.setWordWrap(True)

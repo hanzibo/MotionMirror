@@ -125,12 +125,13 @@ class Preview(QtWidgets.QDialog):
         self.runtime=owner.sam_pose_runtime;self.ref=None;self.stamp=None;self.capture_deadline=None
         self.setWindowTitle('视觉全身 · 固定尺寸 STL · 原地预览');self.resize(850,850)
         layout=QtWidgets.QVBoxLayout(self)
-        self.status=QtWidgets.QLabel('站直、面向相机、双腿伸直、双臂自然下垂后采集参考；腿部默认关闭，启用前请全身入镜。骨盆位置固定，无需 IMU。');self.status.setWordWrap(True);layout.addWidget(self.status)
+        from .ui_theme import set_widget_role
+        self.status=QtWidgets.QLabel('站直、面向相机、双腿伸直、双臂自然下垂后采集参考；腿部默认关闭，启用前请全身入镜。骨盆位置固定，无需 IMU。');self.status.setWordWrap(True);set_widget_role(self.status, 'inlineStatus');layout.addWidget(self.status)
         row=QtWidgets.QHBoxLayout();layout.addLayout(row)
         self.capture_delay=QtWidgets.QDoubleSpinBox();self.capture_delay.setRange(0,60);self.capture_delay.setValue(3);self.capture_delay.setSuffix(' 秒准备时间')
         row.addWidget(self.capture_delay)
-        self.capture_button=QtWidgets.QPushButton('倒计时采集自然下垂参考');row.addWidget(self.capture_button);self.capture_button.clicked.connect(self.start_capture)
-        self.cancel_button=QtWidgets.QPushButton('取消采集');row.addWidget(self.cancel_button);self.cancel_button.setEnabled(False);self.cancel_button.clicked.connect(self.cancel_capture)
+        self.capture_button=QtWidgets.QPushButton('倒计时采集自然下垂参考');set_widget_role(self.capture_button, 'primary');row.addWidget(self.capture_button);self.capture_button.clicked.connect(self.start_capture)
+        self.cancel_button=QtWidgets.QPushButton('取消采集');set_widget_role(self.cancel_button, 'danger');row.addWidget(self.cancel_button);self.cancel_button.setEnabled(False);self.cancel_button.clicked.connect(self.cancel_capture)
         group_grid=QtWidgets.QGridLayout();layout.addLayout(group_grid);self.group_checks={}
         for i,(label,keys) in enumerate(GROUPS.items()):
             check=QtWidgets.QCheckBox(label);check.setChecked('腿' not in label)

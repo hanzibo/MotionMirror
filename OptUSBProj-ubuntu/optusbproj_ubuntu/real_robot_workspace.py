@@ -24,9 +24,10 @@ def section(destination, title, expanded=False):
     header.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
     header.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
     set_widget_role(header, 'sectionHeader')
-    body = QtWidgets.QWidget()
+    body = QtWidgets.QFrame()
+    set_widget_role(body, 'sectionBody')
     inner = QtWidgets.QVBoxLayout(body)
-    inner.setContentsMargins(12, 4, 4, 8)
+    inner.setContentsMargins(10, 8, 10, 10)
     inner.setSizeConstraint(QtWidgets.QLayout.SetMinimumSize)
     def toggle(checked):
         body.setVisible(checked)
@@ -97,12 +98,23 @@ def build(dialog):
     warning.setToolTip(warning.text())
     warning.setText('真实硬件 · 无位置反馈；仅勾选轴输出，手指单独授权。\n'
                     '确认安全空间与独立断电手段；暂停不等于物理急停。')
+    set_widget_role(warning, 'safetyBanner')
     root.addWidget(warning)
     root.addWidget(d.mode_select)
     root.addWidget(d.checkpoints.panel)
     connection = next(item for item in original if item.layout() is not None
                       and item.layout().indexOf(d.port) >= 0)
     move(connection, root)
+    set_widget_role(d.connect_button, 'primary')
+    set_widget_role(d.disconnect_button, 'danger')
+    set_widget_role(d.origin_button, 'warning')
+    set_widget_role(d.stop_button, 'dangerLarge')
+    set_widget_role(d.start_button, 'warning')
+    if getattr(d, 'follow_button', None) is not None:
+        set_widget_role(d.follow_button, 'warning')
+    for readout in (d.status, d.input_label, d.start_notice):
+        if readout is not None:
+            set_widget_role(readout, 'inlineStatus')
     root.addWidget(d.origin_button)
     compact_auto(d.auto_start)
     root.addWidget(d.auto_start.panel)

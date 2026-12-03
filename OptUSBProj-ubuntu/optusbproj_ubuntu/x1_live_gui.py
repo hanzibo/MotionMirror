@@ -97,9 +97,12 @@ class X1PreviewDialog(QtWidgets.QDialog):
         introduction.setWordWrap(True)
         introduction.setToolTip(introduction.text())
         introduction.setText('仅 RViz 仿真，不控制真机。使用主窗口当前姿态源。')
+        from .ui_theme import set_widget_role
+        set_widget_role(introduction, 'hint')
         layout.addWidget(introduction)
         self.readiness_label = QtWidgets.QLabel()
         self.readiness_label.setWordWrap(True)
+        set_widget_role(self.readiness_label, 'inlineStatus')
         layout.addWidget(self.readiness_label)
         self.left_status = QtWidgets.QLabel("左臂：未启动")
         self.right_status = QtWidgets.QLabel("右臂：未启动")

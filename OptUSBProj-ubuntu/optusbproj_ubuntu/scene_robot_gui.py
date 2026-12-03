@@ -54,9 +54,10 @@ class SceneRobotDialog(QtWidgets.QDialog):
             header.setSizePolicy(QtWidgets.QSizePolicy.Expanding,QtWidgets.QSizePolicy.Fixed)
             from .ui_theme import set_widget_role
             set_widget_role(header, 'sectionHeader')
-            body=QtWidgets.QWidget()
+            body=QtWidgets.QFrame()
+            set_widget_role(body, 'sectionBody')
             inner=QtWidgets.QVBoxLayout(body)
-            inner.setContentsMargins(12,4,4,12)
+            inner.setContentsMargins(10,8,10,10)
             inner.setSizeConstraint(QtWidgets.QLayout.SetMinimumSize)
             def fold(checked):
                 body.setVisible(checked)
