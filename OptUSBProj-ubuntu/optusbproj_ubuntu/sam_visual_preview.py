@@ -20,17 +20,26 @@ GROUPS={
 F=np.diag([1.,-1.,-1.])  # MHR native global -> model CV, positions already flipped upstream.
 
 
-def rotations(estimate):
+def rotations(estimate, *, filtered=True):
     r=np.asarray(estimate.diagnostics['raw_mhr127_rotations'],float)
     if r.shape!=(127,3,3) or not np.isfinite(r).all():raise ValueError('缺少有效 MHR127 完整旋转')
     if not np.allclose(r@r.transpose(0,2,1),np.eye(3),atol=1e-3) or np.any(np.linalg.det(r)<.99):
         raise ValueError('MHR 旋转不属于 SO(3)')
-    return F@r
+    camera_rotations = F @ r
+    result = estimate.diagnostics.get('visual_pose_filter', {})
+    if filtered and result.get('version') == 1 and result.get('source_ns') == getattr(estimate, 'captured_mono_ns', None):
+        indices = result.get('joint_indices', [])
+        if indices:
+            camera_rotations[indices] = result['rotations_cv']
+    return camera_rotations
 
 
 def reference(estimate):
+    from .visual_pose_filter import gated_pose
+
     r=rotations(estimate)
-    p=np.asarray(estimate.diagnostics['raw_mhr70'],float)
+    gated = gated_pose(estimate)
+    p=np.asarray(gated.get('landmarks_local_m', estimate.diagnostics['raw_mhr70']),float)
     left=p[5]-p[6]
     if np.linalg.norm(left)<1e-5:raise ValueError('参考肩轴退化')
     left/=np.linalg.norm(left)
@@ -42,14 +51,11 @@ def reference(estimate):
     return r,c
 
 
-def transforms(estimate, ref, rotation_filter=None, enabled_parts=None):
+def transforms(estimate, ref, enabled_parts=None):
     r=rotations(estimate);r0,c=ref
     enabled=set(JOINTS) if enabled_parts is None else set(enabled_parts)
     if enabled-set(JOINTS):raise ValueError('未知 STL 部位')
     absolute={key:c@r[j]@r0[j].T@c.T for key,j in JOINTS.items() if key in enabled}
-    if rotation_filter is not None and absolute:
-        values=rotation_filter.update(np.stack(list(absolute.values())),estimate.captured_mono_ns)
-        absolute=dict(zip(absolute,values))
     world=[];rots=[]
     for part in PARTS:
         parent=np.eye(3) if part.parent is None else rots[part.parent]
@@ -67,10 +73,12 @@ def add_visual_controls(window, layout):
     from .sam_hand_imu import SamHandImuRuntime
     window.sam_hand_imu_runtime = SamHandImuRuntime(window.sam_pose_runtime, window.engine)
     window.motion_source = "imu"
-    def check_context(*, allow_instanthmr=False):
+    def check_context(*, allow_instanthmr=False, allow_fab=False):
         if window.replay_mode: return '回放不能驱动机器人'
         if window.vision_metadata.get('backend') == 'instanthmr' and not allow_instanthmr:
             return '当前控制入口不支持 InstantHMR；请选择 SAM'
+        if window.vision_metadata.get('backend') == 'fab' and not allow_fab:
+            return 'FAB 当前支持人体预览和仿真；真机控制请选择 SAM 或 IMU'
         if window.motion_source not in ('sam', 'sam_hand_imu'): return '姿态来源已切换'
         if not window.rgbd_pose_enabled.isChecked(): return '视觉观测已暂停'
         if window.sam_pose_runtime.epoch != window.vision_epoch: return '视觉会话变化，请重新采集参考'
@@ -115,7 +123,6 @@ class Preview(QtWidgets.QDialog):
             from .sam_pose_runtime import SamPoseRuntime
             owner.sam_pose_runtime=SamPoseRuntime()
         self.runtime=owner.sam_pose_runtime;self.ref=None;self.stamp=None;self.capture_deadline=None
-        self.rotation_filter=None
         self.setWindowTitle('视觉全身 · 固定尺寸 STL · 原地预览');self.resize(850,850)
         layout=QtWidgets.QVBoxLayout(self)
         self.status=QtWidgets.QLabel('站直、面向相机、双腿伸直、双臂自然下垂后采集参考；腿部默认关闭，启用前请全身入镜。骨盆位置固定，无需 IMU。');self.status.setWordWrap(True);layout.addWidget(self.status)
@@ -124,32 +131,6 @@ class Preview(QtWidgets.QDialog):
         row.addWidget(self.capture_delay)
         self.capture_button=QtWidgets.QPushButton('倒计时采集自然下垂参考');row.addWidget(self.capture_button);self.capture_button.clicked.connect(self.start_capture)
         self.cancel_button=QtWidgets.QPushButton('取消采集');row.addWidget(self.cancel_button);self.cancel_button.setEnabled(False);self.cancel_button.clicked.connect(self.cancel_capture)
-        filter_row=QtWidgets.QHBoxLayout();layout.addLayout(filter_row)
-        self.filter_enabled=QtWidgets.QCheckBox('旋转 One Euro 防抖');self.filter_enabled.setChecked(True);filter_row.addWidget(self.filter_enabled)
-        self.filter_controls=[]
-        from .rotation_one_euro import DEFAULT_ROTATION_FILTER
-        for (label,low,high),value in zip(
-                [('最低截止 Hz',.01,20.),('速度响应 β',0.,20.),('速度截止 Hz',.01,20.)],
-                DEFAULT_ROTATION_FILTER):
-            filter_row.addWidget(QtWidgets.QLabel(label))
-            spin=QtWidgets.QDoubleSpinBox();spin.setRange(low,high);spin.setDecimals(2);spin.setSingleStep(.1);spin.setValue(value)
-            filter_row.addWidget(spin);self.filter_controls.append(spin)
-            spin.valueChanged.connect(self.reset_filter)
-        defaults=QtWidgets.QPushButton('恢复默认');filter_row.addWidget(defaults);defaults.clicked.connect(self.filter_defaults)
-        filter_help=QtWidgets.QGroupBox('防抖调节建议（每次只改一项）')
-        help_layout=QtWidgets.QVBoxLayout(filter_help)
-        for text in (
-            '静止仍抖 → 降低“最低截止”，如 1.0 → 0.5 Hz：静止与慢动作更稳；代价是跟随延迟增加，慢动作更容易拖尾。',
-            '快速挥手明显拖尾 → 增大“速度响应 β”，如 0.5 → 1.0：快速动作更跟手；代价是运动时平滑减弱，可能放过更多抖动。',
-            '刚开始运动时反应慢 → 增大“速度截止”，如 1.0 → 2.0 Hz：更快识别动作加速；代价是角速度估计更易受噪声影响，平滑强度可能波动。',
-            'Hz 是滤波截止频率，不是相机帧率。若同时开启启动配置中的 One Euro MHR 骨架滤波，平滑与延迟会叠加。',
-        ):
-            hint=QtWidgets.QLabel(text);hint.setWordWrap(True)
-            hint.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred,QtWidgets.QSizePolicy.Policy.Minimum)
-            help_layout.addWidget(hint)
-        layout.addWidget(filter_help)
-        self.filter_enabled.toggled.connect(self.reset_filter)
-        self.reset_filter()
         group_grid=QtWidgets.QGridLayout();layout.addLayout(group_grid);self.group_checks={}
         for i,(label,keys) in enumerate(GROUPS.items()):
             check=QtWidgets.QCheckBox(label);check.setChecked('腿' not in label)
@@ -176,34 +157,16 @@ class Preview(QtWidgets.QDialog):
     def ref(self): return self.runtime.ref
     @ref.setter
     def ref(self, value): self.runtime.ref=value
-    @property
-    def rotation_filter(self): return self.runtime.rotation_filter
-    @rotation_filter.setter
-    def rotation_filter(self, value): self.runtime.rotation_filter=value
     def enabled_parts(self):
         return {key for label,check in self.group_checks.items() if check.isChecked() for key in GROUPS[label]}
     def groups_changed(self,*args):
         self.runtime.active=self.enabled_parts()
-        self.reset_filter()
+        self.runtime.reset()
         e=self.owner.last_pose_estimate
         if e is not None and self.ref is not None:self.consume(e)
     def toggle_axes(self, visible):
         for actor in self.axis_actors:actor.SetVisibility(visible)
         self.plotter.render()
-    def filter_defaults(self):
-        from .rotation_one_euro import DEFAULT_ROTATION_FILTER
-        for spin,value in zip(self.filter_controls,DEFAULT_ROTATION_FILTER):
-            spin.blockSignals(True);spin.setValue(value);spin.blockSignals(False)
-        self.filter_enabled.setChecked(True);self.reset_filter()
-    def reset_filter(self, *args):
-        if hasattr(self, "group_checks"): self.runtime.active=self.enabled_parts()
-        self.runtime.reset()
-        from .rotation_one_euro import RotationOneEuro
-        self.rotation_filter=(RotationOneEuro(*(spin.value() for spin in self.filter_controls))
-                              if self.filter_enabled.isChecked() else None)
-    def filter_config(self):
-        return dict(enabled=self.filter_enabled.isChecked(),active_parts=sorted(self.enabled_parts()),root_translation='fixed',mapping_version='mhr127-stl15-v1',algorithm='so3-one-euro-v1',angular_speed_unit='rad/s',max_gap_s=.5,
-                    **dict(zip(('min_cutoff_hz','beta','d_cutoff_hz'),[s.value() for s in self.filter_controls])))
     def showEvent(self,event):
         super().showEvent(event)
         QtCore.QTimer.singleShot(0,self.fit_view)
@@ -224,29 +187,35 @@ class Preview(QtWidgets.QDialog):
         try:
             e=self.owner.last_pose_estimate
             if e is None or (not self.owner.replay_mode and time.monotonic_ns()-e.captured_mono_ns>1e9):raise ValueError('等待新鲜视觉结果')
-            self.runtime.bind(e);self.runtime.active=self.enabled_parts();self.epoch=self.runtime.epoch;self.reset_filter();self.consume(e)
+            self.runtime.bind(e);self.runtime.active=self.enabled_parts();self.epoch=self.runtime.epoch;self.consume(e)
         except (KeyError,ValueError,TypeError) as exc:self.status.setText(str(exc))
     def consume(self,e):
         if self.capture_deadline is not None:self.check_age()
         if self.ref is None:return
         try:
             if e.diagnostics.get('vision_epoch')!=self.epoch:
-                self.reset_filter();raise ValueError('模型会话变化，请重新采集视觉参考')
+                raise ValueError('模型会话变化，请重新采集视觉参考')
             if not self.owner.replay_mode and time.monotonic_ns()-e.captured_mono_ns>1e9:raise ValueError('视觉结果过期，保持末次姿态')
             began=time.perf_counter()
             matrices=self.runtime.update(e)
             if self.runtime.error: raise ValueError(self.runtime.error)
             # Derived preview output stays separate from raw SAM predictions.
-            e.diagnostics['sam_stl_preview']=dict(config=self.filter_config(),source_ns=e.captured_mono_ns,
+            e.diagnostics['sam_stl_preview']=dict(config=dict(active_parts=sorted(self.enabled_parts()), root_translation='fixed',
+                mapping_version='mhr127-stl15-v1'), source_ns=e.captured_mono_ns,
                 reference_camera_to_model=self.ref[1].tolist(),
                 reference_rotations={key:self.ref[0][j].tolist() for key,j in JOINTS.items()},
                 rotations={p.key:matrices[i][:3,:3].tolist() for i,p in enumerate(PARTS) if p.key in JOINTS},
-                filter_and_fk_ms=(time.perf_counter()-began)*1000)
+                fk_ms=(time.perf_counter()-began)*1000)
             for actor,axis,matrix in zip(self.actors,self.axis_actors,matrices):
                 actor.user_matrix=matrix;axis.user_matrix=matrix
             self.plotter.render();self.stamp=e.captured_mono_ns
-            model = 'InstantHMR' if e.diagnostics.get('observation_source') == 'instanthmr' else '纯 SAM'
-            if self.capture_deadline is None:self.status.setText(model+' 全身，启用 '+str(len(self.enabled_parts()))+'/15 部位；骨盆原地、固定骨长；'+('One Euro 防抖' if self.rotation_filter is not None else '原始旋转')+'；未连接真机')
+            from .rgbd_pose import MODEL_SOURCES
+            model = MODEL_SOURCES.get(e.diagnostics.get('observation_source'), 'SAM')
+            filtered = e.diagnostics.get('visual_pose_filter', {})
+            method = '视觉门控 v2' if filtered.get('algorithm') else (
+                'One Euro 防抖' if 'rotations_cv' in filtered else '原始旋转')
+            if self.capture_deadline is None:
+                self.status.setText(f'{model} 全身 · {len(self.enabled_parts())}/15 部位 · {method} · 骨盆原地')
         except (KeyError,ValueError,TypeError) as exc:self.status.setText(str(exc))
     def check_age(self):
         if self.capture_deadline is not None:

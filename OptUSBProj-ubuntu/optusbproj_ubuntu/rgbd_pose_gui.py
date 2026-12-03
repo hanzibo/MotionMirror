@@ -25,7 +25,7 @@ def draw_pose_rgb(estimate):
             cv2.line(image, tuple(np.rint(xy[a]).astype(int)), tuple(np.rint(xy[b]).astype(int)), (70, 230, 120), 3)
     for i, point in enumerate(xy):
         if np.isfinite(point).all() and (estimate.confidence[INDICES[i]] >= .5 or
-                estimate.diagnostics.get('observation_source') in ('sam3d', 'instanthmr')):
+                estimate.diagnostics.get('observation_source') in ('sam3d', 'instanthmr', 'fab')):
             cv2.circle(image, tuple(np.rint(point).astype(int)), 5,
                        (70, 230, 120) if estimate.valid[i] else (255, 160, 40), -1)
     return image
@@ -128,12 +128,14 @@ class RGBDPoseDialog(QtWidgets.QDialog):
         close.clicked.connect(self.hide)
         layout.addWidget(close)
 
-    def update_estimate(self, estimate):
+    def update_estimate(self, estimate, *, timing_text):
         self.canvas.estimate = estimate
         self.canvas.update()
         valid_2d=estimate.diagnostics.get('valid_2d')
-        self.status.setText(estimate.diagnostics.get('inference_backend','历史观测')+f" · 三维有效 {int(estimate.valid.sum())}/8 点 · 推理 {estimate.inference_ms:.1f} ms · "
-                            + estimate.diagnostics.get("reject_reason", "真实深度；不使用网络预测Z"))
+        status = [estimate.diagnostics.get('inference_backend', '历史观测'),
+                  f"三维有效 {int(estimate.valid.sum())}/8 点", timing_text,
+                  estimate.diagnostics.get("reject_reason", "真实深度；不使用网络预测Z")]
+        self.status.setText(" · ".join(part for part in status if part))
         for i in range(8):
             p = estimate.points_camera_m[i]
             xyz = "/".join(f"{v:+.3f}" for v in p) if estimate.valid[i] else "—"

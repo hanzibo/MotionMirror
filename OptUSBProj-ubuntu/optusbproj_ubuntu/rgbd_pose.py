@@ -6,6 +6,8 @@ import time
 
 import numpy as np
 
+MODEL_SOURCES = {"sam3d": "SAM", "instanthmr": "InstantHMR", "fab": "FAB"}
+
 NAMES = ("left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
          "left_wrist", "right_wrist", "left_hip", "right_hip")
 INDICES = np.array([5, 6, 7, 8, 9, 10, 11, 12])
@@ -42,7 +44,7 @@ class RGBDPoseEstimate:
 
     def to_record(self):
         source = self.diagnostics.get("observation_source")
-        model = {"sam3d": "SAM", "instanthmr": "InstantHMR"}.get(source)
+        model = MODEL_SOURCES.get(source)
         return {"format": f"{source}-bone-observation-v1" if model else "rgbd-surface-joints-v1", "captured_mono_ns": self.captured_mono_ns,
                 "keypoints_xy": json_array(self.keypoints_xy), "confidence": json_array(self.confidence),
                 "joint_names": list(NAMES), "points_camera_m": json_array(self.points_camera_m),
@@ -57,7 +59,7 @@ class RGBDPoseEstimate:
     @classmethod
     def from_record(cls, row, frame_rgb=None):
         if row.get("format") not in ("rgbd-surface-joints-v1", "sam3d-bone-observation-v1",
-                                     "instanthmr-bone-observation-v1") or row.get("joint_names") != list(NAMES):
+                                     "instanthmr-bone-observation-v1", "fab-bone-observation-v1") or row.get("joint_names") != list(NAMES):
             raise ValueError("无法识别 RGB-D 三维观测")
         return cls(int(row["captured_mono_ns"]), np.asarray(row["keypoints_xy"], float),
                    np.asarray(row["confidence"], float), np.asarray(row["points_camera_m"], float),

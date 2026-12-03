@@ -1,4 +1,6 @@
 """Presentation-only organization of existing controls; owns no acquisition state."""
+import json
+
 from PySide6 import QtCore, QtWidgets
 
 PAGES = ('IMU设备', '视觉观测', '动捕预览', '标定管理', '机器人', '录制诊断')
@@ -18,6 +20,141 @@ def distribute(source, sections, destinations):
             target.addLayout(child)
         else:
             target.addItem(item)
+
+
+def visual_filter_controls(window):
+    from .visual_pose_filter import DEFAULTS, MODES, VisualPoseFilter
+
+    path = window.settings_path.with_name('visual_pose_filter.json')
+    window.visual_pose_filter = VisualPoseFilter()
+    if not window.replay_mode:
+        try:
+            saved = json.loads(path.read_text())
+            window.visual_pose_filter.configure({**DEFAULTS, **saved})
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    body = QtWidgets.QWidget()
+    layout = QtWidgets.QVBoxLayout(body)
+    if window.replay_mode:
+        layout.addWidget(QtWidgets.QLabel('回放使用录制时保存的视觉姿态。'))
+        return body
+
+    mode = QtWidgets.QComboBox()
+    mode.setAccessibleName('视觉滤波方案')
+    for value, label in MODES.items():
+        mode.addItem(label, value)
+    mode.setCurrentIndex(mode.findData(window.visual_pose_filter.selection[0]))
+    layout.addWidget(mode)
+    controls = {}
+    for name, title, beta_unit in (
+        ('rotation', '骨段旋转 One Euro', ' Hz/(rad/s)'),
+        ('translation', '根节点平移 One Euro（VRM 场景移动）', ' Hz/(m/s)'),
+    ):
+        enabled, *values = window.visual_pose_filter.settings[name]
+        group = QtWidgets.QGroupBox(title)
+        group.setCheckable(True)
+        group.setChecked(enabled)
+        form = QtWidgets.QFormLayout(group)
+        spins = []
+        for label, minimum, units, value, tip in zip(
+            ('最低截止', '速度响应 β', '速度截止'), (.01, 0., .01),
+            (' Hz', beta_unit, ' Hz'), values,
+            ('静止仍抖时可调低，代价是慢动作更容易拖尾。',
+             '快速动作拖尾时可调高，代价是运动中可能保留更多抖动。',
+             '起步响应慢时可调高，代价是速度估计对噪声更敏感。'),
+        ):
+            spin = QtWidgets.QDoubleSpinBox()
+            spin.setRange(minimum, 100.)
+            spin.setDecimals(2)
+            spin.setSingleStep(.1)
+            spin.setSuffix(units)
+            spin.setValue(value)
+            spin.setToolTip(tip)
+            form.addRow(label, spin)
+            spins.append(spin)
+        controls[name] = group, spins
+        layout.addWidget(group)
+    hint = QtWidgets.QLabel('静止抖动可降低最低截止，代价是慢动作拖尾。快速动作拖尾可提高 β，代价是运动中防抖减弱。')
+    hint.setWordWrap(True)
+    layout.addWidget(hint)
+    gate_hint = QtWidgets.QLabel('按图像中的局部动作调节防抖。适用于 SAM、InstantHMR 和 FAB 的姿态输出。')
+    gate_hint.setWordWrap(True)
+    layout.addWidget(gate_hint)
+
+    def show_mode():
+        one_euro = mode.currentData() == 'one_euro'
+        for group, _ in controls.values():
+            group.setVisible(one_euro)
+        hint.setVisible(one_euro)
+        gate_hint.setVisible(mode.currentData() == 'visual_gate')
+
+    mode.currentIndexChanged.connect(show_mode)
+    show_mode()
+    buttons = QtWidgets.QDialogButtonBox()
+    defaults = buttons.addButton('恢复默认', QtWidgets.QDialogButtonBox.ButtonRole.ResetRole)
+    apply = buttons.addButton('应用滤波配置', QtWidgets.QDialogButtonBox.ButtonRole.ApplyRole)
+    layout.addWidget(buttons)
+
+    def save():
+        stage = window.visual_pose_filter
+        settings = {name: (group.isChecked(), *(spin.value() for spin in spins))
+                    for name, (group, spins) in controls.items()}
+        settings['mode'] = mode.currentData()
+        mode_changed = stage.selection[0] != settings['mode']
+        rotation_changed = stage.settings['rotation'] != settings['rotation']
+        if mode_changed or rotation_changed:
+            physical = getattr(window, 'real_robot_dialog', None)
+            if physical is not None and (
+                physical.busy or getattr(getattr(physical, 'auto_start', None), 'phase', 'idle') != 'idle'
+            ):
+                QtWidgets.QMessageBox.information(window, '视觉姿态滤波', '请先停止真机控制，再应用滤波配置。')
+                return
+        if mode_changed and hasattr(window, '_pose_change_error'):
+            error = window._pose_change_error()
+            if error:
+                QtWidgets.QMessageBox.information(window, '视觉姿态滤波', error)
+                return
+            for attr, active in (
+                ('scene_robot_dialog', lambda dialog: dialog.timer.isActive()),
+                ('roarm_simulation_dialog', lambda dialog: dialog.capture_at is not None or dialog.follower is not None),
+            ):
+                dialog = getattr(window, attr, None)
+                if dialog is not None and active(dialog):
+                    QtWidgets.QMessageBox.information(window, '视觉姿态滤波', '请先停止仿真随动，再切换滤波方案。')
+                    return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix('.tmp')
+            temp.write_text(json.dumps(settings, indent=2))
+            temp.replace(path)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(window, '视觉姿态滤波', str(exc))
+            return
+        stage.configure(settings)
+        if mode_changed:
+            window.last_pose_estimate = None
+            window.sam_pose_runtime.invalidate('视觉滤波方案已切换，请重新采集参考')
+            preview = getattr(window, 'sam_stl_window', None)
+            if preview is not None:
+                preview.cancel_capture()
+                preview.status.setText('视觉滤波方案已切换，请重新采集参考')
+        elif rotation_changed:
+            window.sam_pose_runtime.reset()
+        window.statusBar().showMessage(
+            '视觉滤波方案已切换，请重新采集参考' if mode_changed else '视觉滤波配置已应用，下一帧生效', 3000)
+
+    def restore():
+        mode.setCurrentIndex(mode.findData('one_euro'))
+        for name, (group, spins) in controls.items():
+            enabled, *values = DEFAULTS[name]
+            group.setChecked(enabled)
+            for spin, value in zip(spins, values):
+                spin.setValue(value)
+        save()
+
+    apply.clicked.connect(save)
+    defaults.clicked.connect(restore)
+    return body
 
 
 def collect_motion_sections(layout, groups):
@@ -107,7 +244,7 @@ def build_workspace(window, camera_layout, camera_sections):
     source.addItem('IMU 链路（逐部位算法／可选视觉纠偏）', 'imu')
     source.addItem('纯视觉 → STL', 'sam')
     source.addItem('视觉骨段＋手背 IMU → STL', 'sam_hand_imu')
-    source.setToolTip('先在视觉参考窗口倒计时采集下垂参考。SAM 支持机器人仿真和同源真机；InstantHMR 支持 RoArm-M3 仿真。')
+    source.setToolTip('先在视觉参考窗口倒计时采集下垂参考。SAM 和 FAB 支持机器人仿真。InstantHMR 支持 RoArm-M3 仿真。')
     window.motion_source_combo = source
     destinations['动捕预览'].insertWidget(0, source)
     source_status = QtWidgets.QLabel()
@@ -145,7 +282,7 @@ def build_workspace(window, camera_layout, camera_sections):
     hand_reference_layout.setContentsMargins(0, 0, 0, 0)
     hand_reference_layout.addWidget(hand_sides)
     hand_reference_layout.addWidget(hand_reference, 1)
-    hand_hint = QtWidgets.QLabel('先分配所需侧手背设备并检查轴映射。单侧采集后，另一侧预览由 SAM 驱动。')
+    hand_hint = QtWidgets.QLabel('先分配所需侧手背设备并检查轴映射。单侧采集后，另一侧预览由视觉模型驱动。')
     hand_hint.setWordWrap(True)
     destinations['动捕预览'].insertWidget(2, hand_reference_row)
     destinations['动捕预览'].insertWidget(3, hand_hint)
@@ -213,9 +350,9 @@ def build_workspace(window, camera_layout, camera_sections):
     twist_strength.valueChanged.connect(change_twist_strength)
     response_group = QtWidgets.QGroupBox('前臂补偿响应')
     response_layout = QtWidgets.QFormLayout(response_group)
-    fast_twist = QtWidgets.QCheckBox('IMU 高频传播（不等待下一帧 SAM；关闭可对比视觉帧更新）')
+    fast_twist = QtWidgets.QCheckBox('IMU 高频传播（不等待下一帧视觉结果；关闭可对比视觉帧更新）')
     fast_twist.setChecked(window.sam_hand_imu_runtime.twist_fast)
-    fast_twist.setToolTip('新 SAM 结果提供历史锚点，再重放后续 IMU 增量到当前。手腕接近分解奇异姿态或收包间隔超过 100 ms 时保持补偿。')
+    fast_twist.setToolTip('新视觉结果提供历史锚点，再重放后续 IMU 增量到当前。手腕接近分解奇异姿态或收包间隔超过 100 ms 时保持补偿。')
     response_layout.addRow(fast_twist)
     twist_tau = QtWidgets.QDoubleSpinBox()
     twist_tau.setRange(0., 2.); twist_tau.setDecimals(2); twist_tau.setSingleStep(.01)
@@ -357,7 +494,7 @@ def build_workspace(window, camera_layout, camera_sections):
             row.removeWidget(window.session_button)
     destinations['录制诊断'].insertWidget(0, window.session_button)
     # Keep per-part algorithms together, without duplicating their state.
-    algorithms = QtWidgets.QGroupBox('IMU 逐部位算法（纯 SAM 来源下不参与驱动）')
+    algorithms = QtWidgets.QGroupBox('IMU 逐部位算法（纯视觉来源下不参与驱动）')
     form = QtWidgets.QFormLayout(algorithms)
     form.setRowWrapPolicy(QtWidgets.QFormLayout.RowWrapPolicy.WrapAllRows)
     from .skeleton import PARTS
@@ -373,9 +510,12 @@ def build_workspace(window, camera_layout, camera_sections):
     vrm_button = QtWidgets.QPushButton('打开 VRM 动捕预览…')
     vrm_button.clicked.connect(lambda: open_preview(window))
     destinations['动捕预览'].addWidget(vrm_button)
+    filter_controls = visual_filter_controls(window)
+    destinations['动捕预览'].addWidget(filter_controls)
     window.motion_sections = collect_motion_sections(destinations['动捕预览'], [
         ('source', '姿态来源与当前状态', [source, source_status], True),
         ('preview', '人体模型预览', [vrm_button, window.sam_preview_button, window.axes_checkbox], True),
+        ('visual_filter', '视觉姿态滤波', [filter_controls], False),
         ('reference', '参考采集与 IMU 中立位归零',
          [hand_reference_row, hand_hint, window.zero_delay, window.zero_countdown, direct_zero], True),
         ('forearm', '手背 IMU · 前臂扭转补偿',
@@ -387,7 +527,7 @@ def build_workspace(window, camera_layout, camera_sections):
     window.vision_sections = collect_motion_sections(destinations['视觉观测'], [
         ('camera', '相机与实时预览',
          [window.camera_source_combo, window.camera_capture_mode,
-          window.rgbd_pose_enabled, window.sam_config_button, window.instant_start_button,
+          window.rgbd_pose_enabled, window.sam_config_button, window.instant_start_button, window.fab_start_button,
           window.sam_release_button, window.pose_status,
           window.camera_preview, window.camera_preview_placeholder,
           window.detach_camera_button, window.camera_status, window.start_camera_button], True),
@@ -402,7 +542,7 @@ def build_workspace(window, camera_layout, camera_sections):
     ])
     # Detach/return must operate on the new owner layout, including its placeholder.
     window._camera_preview_layout = window.vision_sections['camera'][1].layout()
-    note = QtWidgets.QLabel('相机标定用于视觉／惯性对齐。纯 SAM 预览使用独立视觉参考。')
+    note = QtWidgets.QLabel('相机标定用于视觉／惯性对齐。视觉预览使用独立视觉参考。')
     note.setWordWrap(True)
     destinations['标定管理'].insertWidget(0, note)
     note = QtWidgets.QLabel('联合记录原始 IMU、相机帧、视觉观测和配置；诊断详情可从视觉观测页打开。')
@@ -442,7 +582,8 @@ def build_workspace(window, camera_layout, camera_sections):
                 except ValueError as exc:
                     detail += ' · '+str(exc)
                     twist_status.setText('补偿等待：'+str(exc))
-            vision = 'InstantHMR' if window.vision_metadata.get('backend') == 'instanthmr' else 'SAM'
+            from .rgbd_pose import MODEL_SOURCES
+            vision = MODEL_SOURCES.get(window.vision_metadata.get('backend'), 'SAM')
             label = f'{vision}＋手背 IMU' if window.motion_source == 'sam_hand_imu' else f'纯 {vision}'
             source_status.setText(f'当前来源：{label} · {detail}' + (f' · 图像年龄 {age:.0f} ms' if age is not None else ''))
         else:

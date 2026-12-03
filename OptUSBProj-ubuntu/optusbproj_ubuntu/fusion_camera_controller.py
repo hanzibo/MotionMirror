@@ -4,6 +4,8 @@ State stays on the window for dialog/replay compatibility; no GUI imports.
 """
 from __future__ import annotations
 
+from .rgbd_pose import MODEL_SOURCES
+
 
 
 class FusionCameraController:
@@ -20,7 +22,9 @@ class FusionCameraController:
         window = self.window
         camera = window.camera_worker
         pose = window.pose_worker
-        if pose is not None and getattr(window, 'vision_metadata', {}).get('backend') == 'instanthmr':
+        if hasattr(window, 'visual_pose_filter'):
+            window.visual_pose_filter.reset_stream()
+        if pose is not None and getattr(window, 'vision_metadata', {}).get('backend') in ('instanthmr', 'fab'):
             pose.reset_input_stream()
         if camera is not None and hasattr(camera, 'set_pose_sink'):
             camera.set_pose_sink(pose.submit if enabled and pose is not None else None)
@@ -42,7 +46,7 @@ class FusionCameraController:
             options = {"mode": capture_mode.currentData()} if capture_mode is not None else {}
             if (options.get("mode") == "rgb" and window.rgbd_pose_enabled.isChecked()
                     and not window.sam_source.isChecked()):
-                window.pose_status.setText("仅 RGB 需要先加载 SAM；二维＋深度请选择 RGB-D。")
+                window.pose_status.setText("仅 RGB 需要先加载单目姿态模型；二维＋深度请选择 RGB-D。")
                 return
             worker = self.orbbec_type(window.orbbec_python, fps=window.rgbd_rate.value(),
                                   warmup=window.rgbd_warmup, parent=window, **options)
@@ -118,7 +122,7 @@ class FusionCameraController:
             self._sync_pose_sink(False)
             keep_sam = window.sam_source.isChecked() and window.pose_worker is not None
             backend = getattr(window, 'vision_metadata', {}).get('backend')
-            name = 'InstantHMR' if backend == 'instanthmr' else 'SAM'
+            name = MODEL_SOURCES.get(backend, 'SAM')
             if window.pose_worker is not None and not keep_sam:
                 window.pose_worker.stop()
             window.pose_status.setText(
@@ -138,7 +142,7 @@ class FusionCameraController:
             window.rgbd_pose_enabled.blockSignals(True)
             window.rgbd_pose_enabled.setChecked(False)
             window.rgbd_pose_enabled.blockSignals(False)
-            window.pose_status.setText("仅 RGB 不提供深度测量；请加载 SAM 或停止相机并切换 RGB-D。")
+            window.pose_status.setText("仅 RGB 不提供深度测量；请加载单目姿态模型或停止相机并切换 RGB-D。")
             return
         if window.pose_worker is None:
             worker = self.pose_factory(window,config=window.vision_config,vision_epoch=window.vision_epoch,target=window.person_target)
@@ -158,7 +162,7 @@ class FusionCameraController:
         self.releasing_pose = True
         self._sync_pose_sink(False)
         self._release_controls = []
-        for name in ('sam_config_button', 'instant_start_button', 'sam_legacy_button',
+        for name in ('sam_config_button', 'instant_start_button', 'fab_start_button', 'sam_legacy_button',
                      'sam_release_button', 'rgbd_pose_enabled'):
             control = getattr(window, name, None)
             if control is not None:
@@ -180,7 +184,7 @@ class FusionCameraController:
             control.setEnabled(enabled)
         self._release_controls = []
         self.window.pose_status.setText(
-            "视觉模型已释放；可重新加载 SAM 或 InstantHMR。原始相机采集继续。")
+            "视觉模型已释放；可重新加载 SAM、InstantHMR 或 FAB。原始相机采集继续。")
 
 
     def _on_pose_error(self, message):

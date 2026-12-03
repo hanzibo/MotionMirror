@@ -96,10 +96,16 @@ class LiveVrmMotion:
         self.stamp = stamp
         self.interrupted = False
 
+        from .visual_pose_filter import gated_pose
+
         d = estimate.diagnostics
-        translation = np.asarray(d["pred_cam_t"], dtype=float)
-        landmarks = np.asarray(d["raw_mhr70"], dtype=float) + translation
+        gated = gated_pose(estimate)
+        translation = np.asarray(gated.get("camera_translation_m", d["pred_cam_t"]), dtype=float)
+        landmarks = np.asarray(gated.get("landmarks_local_m", d["raw_mhr70"]), dtype=float) + translation
         pelvis = np.asarray(d["raw_mhr127"][JOINTS["pelvis"]], dtype=float) + translation
+        filtered = d.get("visual_pose_filter", {})
+        if filtered.get("version") == 1 and filtered.get("source_ns") == stamp and "pelvis_camera_m" in filtered:
+            pelvis = np.asarray(filtered["pelvis_camera_m"], dtype=float)
         toes = landmarks[[15, 18]]
         segments = rotations(estimate)[PART_INDICES]
         if not np.isfinite(landmarks).all() or not np.isfinite(pelvis).all() or pelvis[2] < .3:

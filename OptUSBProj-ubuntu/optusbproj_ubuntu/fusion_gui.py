@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 import uuid
 import time
@@ -18,6 +19,7 @@ from .orbbec_worker import OrbbecWorker, DEFAULT_PYTHON
 from .rgbd_pose_worker import RGBDPoseWorker
 from .pose_2d import Pose2DConfig,DEFAULT_YOLO
 from .person_target import PersonTarget
+from .rgbd_pose import MODEL_SOURCES
 from .rgbd_pose_gui import RGBDPoseDialog, draw_pose_rgb
 from .fusion_capture import CameraObservation
 from .fusion_recording import FusionSessionRecorder
@@ -60,6 +62,7 @@ class FusionWindow(BodyWindow):
         self.last_rgbd_observation = None
         self.sam_settings = None
         self.instant_settings = None
+        self.fab_settings = None
         self.pose_worker = None
         self.person_target=PersonTarget()
         self._person_candidates=[]
@@ -70,12 +73,12 @@ class FusionWindow(BodyWindow):
         self.vision_metadata=self.vision_config.metadata()
         self.vision_epoch=uuid.uuid4().hex
         self._vision_changed=False
-        if isinstance(source,FusionSessionReplay) and source.manifest.get('vision_config') and source.manifest['vision_config'].get('backend') not in ('sam3d', 'instanthmr'):
+        if isinstance(source,FusionSessionReplay) and source.manifest.get('vision_config') and source.manifest['vision_config'].get('backend') not in MODEL_SOURCES:
             saved=source.manifest['vision_config']
             model=Path(saved['weights'][0]['path']) if saved['backend']=='yolo26' else Path(yolo_model)
             self.vision_config=Pose2DConfig(saved['backend'],model,saved.get('imgsz') or 640)
             self.vision_metadata=saved;self.vision_epoch=source.manifest.get('vision_epoch')
-        if isinstance(source,FusionSessionReplay) and (source.manifest.get('vision_config') or {}).get('backend') in ('sam3d', 'instanthmr'):
+        if isinstance(source,FusionSessionReplay) and (source.manifest.get('vision_config') or {}).get('backend') in MODEL_SOURCES:
             self.vision_metadata=source.manifest['vision_config']
             self.vision_epoch=source.manifest.get('vision_epoch')
         self.pose_dialog = None
@@ -89,6 +92,10 @@ class FusionWindow(BodyWindow):
         self._live_camera_epoch = None
         self._person_restore_vision_signature = None
         self.last_pose_estimate = None
+        self._pose_timing_samples = deque()
+        self._pose_timing_epoch = None
+        self._pose_timing_refresh_ns = None
+        self._pose_timing_text = ""
         self._last_pose_observation_ns = None
         self.mesh_client = None
         self.palm_visual_dialog = None
@@ -248,6 +255,10 @@ class FusionWindow(BodyWindow):
         group_layout.addWidget(self.sam_source)
         group_layout.addWidget(self.sam_config_button)
         group_layout.addWidget(self.instant_start_button)
+        self.fab_start_button = QtWidgets.QPushButton('FAB 启动配置／应用并预热…')
+        self.fab_start_button.clicked.connect(self._configure_fab)
+        self.fab_start_button.setEnabled(not self.replay_mode)
+        group_layout.addWidget(self.fab_start_button)
         self.sam_release_button=QtWidgets.QPushButton('释放视觉模型')
         self.sam_release_button.clicked.connect(self._camera_controller.release_pose_model)
         group_layout.addWidget(self.sam_release_button)
@@ -613,8 +624,9 @@ class FusionWindow(BodyWindow):
             from .sam_hand_imu import selected_runtime
             runtime = selected_runtime(self)
             vrm_source = source
-            if self._using_instanthmr():
-                vrm_source = 'instanthmr_hand_imu' if source == 'sam_hand_imu' else 'instanthmr'
+            backend = self.vision_metadata.get('backend')
+            if backend in ('instanthmr', 'fab'):
+                vrm_source = backend + ('_hand_imu' if source == 'sam_hand_imu' else '')
             try:
                 matrices = runtime.matrices
             except ValueError as exc:
@@ -764,7 +776,7 @@ class FusionWindow(BodyWindow):
     def _sync_pose_controls(self):
         if not hasattr(self,'pose_backend_combo'):return
         if hasattr(self,'sam_mesh_enabled'):
-            sam = self.sam_source.isChecked() and not self._using_instanthmr() and not self.replay_mode
+            sam = self.sam_source.isChecked() and not self._preview_only_model() and not self.replay_mode
             self.sam_mesh_enabled.setEnabled(sam)
             if not sam and self.sam_mesh_enabled.isChecked():self.sam_mesh_enabled.setChecked(False)
         self.pose_backend_combo.blockSignals(True);self.pose_imgsz_combo.blockSignals(True)
@@ -853,6 +865,9 @@ class FusionWindow(BodyWindow):
                 self.person_combo.addItem(f"本帧人物 #{person['index']+1}"+suffix,person.copy())
                 if person['index']==chosen:self.person_combo.setCurrentIndex(self.person_combo.count()-1)
             self.person_combo.blockSignals(False)
+        if info.get('observation_source') == 'fab':
+            self.person_status.setText('FAB 单人观测，保持同一人入镜')
+            return
         self.person_status.setText('人物：'+info.get('target_state','历史记录未保存人物选择')+
             (f" · 当前框 #{chosen+1}" if chosen is not None else '')+
             (' · OSNet 恢复已启用' if info.get('reid_enabled') else ' · 外观恢复未启用')+
@@ -882,7 +897,7 @@ class FusionWindow(BodyWindow):
         if self.pose_dialog is None:
             self.pose_dialog = RGBDPoseDialog(self)
         if self.last_pose_estimate is not None:
-            self.pose_dialog.update_estimate(self.last_pose_estimate)
+            self.pose_dialog.update_estimate(self.last_pose_estimate, timing_text=self._pose_timing_text)
         self.pose_dialog.show()
         self.pose_dialog.raise_()
 
@@ -906,14 +921,22 @@ class FusionWindow(BodyWindow):
         self._vision_changed=True
 
     def _make_pose_worker(self, *args, **kwargs):
+        if self.vision_metadata.get('backend') == 'fab':
+            from .fab_worker import FabWorker
+            worker = FabWorker(*args, settings=self.vision_metadata, **kwargs)
+            worker.filter_selection = lambda: self.visual_pose_filter.selection
+            worker.frame_unavailable.connect(self._preview_frame_unavailable)
+            return worker
         if self._using_instanthmr():
             from .instanthmr_worker import InstantHMRWorker
             worker = InstantHMRWorker(*args, settings=self.vision_metadata, **kwargs)
-            worker.frame_unavailable.connect(self._instant_frame_unavailable)
+            worker.filter_selection = lambda: self.visual_pose_filter.selection
+            worker.frame_unavailable.connect(self._preview_frame_unavailable)
             return worker
         if self.sam_settings is not None and self.sam_source.isChecked():
             from .sam3d_worker import SAM3DWorker
             worker = SAM3DWorker(*args,settings=self.sam_settings,**kwargs)
+            worker.filter_selection = lambda: self.visual_pose_filter.selection
             worker.mesh_sink = self.mesh_client.submit if self.mesh_client is not None else None
             worker.diagnostic_sink = self._sam_diagnostic
             worker.frame_unavailable.connect(self._sam_frame_unavailable)
@@ -923,8 +946,11 @@ class FusionWindow(BodyWindow):
     def _using_instanthmr(self):
         return self.vision_metadata.get('backend') == 'instanthmr'
 
+    def _preview_only_model(self):
+        return self.vision_metadata.get('backend') in ('instanthmr', 'fab')
+
     @QtCore.Slot(object)
-    def _instant_frame_unavailable(self, frame):
+    def _preview_frame_unavailable(self, frame):
         epoch, stream_id, captured_ns, reason = frame
         worker = self.sender()
         if (worker is None or worker is not self.pose_worker or stream_id != worker.stream_id or epoch != self.vision_epoch
@@ -934,18 +960,30 @@ class FusionWindow(BodyWindow):
         if estimate is not None and estimate.captured_mono_ns > captured_ns:
             return
         self.last_pose_estimate = None
-        if self.sam_pose_runtime.note_unavailable(epoch, captured_ns, reason):
+        self.visual_pose_filter.reset()
+        unavailable = self.sam_pose_runtime.note_unavailable(epoch, captured_ns, reason)
+        if unavailable:
             self._render_dirty = True
-        self.pose_status.setText('InstantHMR 本帧无效：' + reason)
+        model = MODEL_SOURCES[self.vision_metadata['backend']]
+        if model == 'FAB':
+            vrm = getattr(self, 'vrm_preview', None)
+            if vrm is not None and vrm.bridge.live_enabled:
+                vrm.bridge.interrupt_live('FAB 本帧无效 · 保持画面', captured_ns)
+            scene = self.scene_robot_dialog
+            if unavailable and scene is not None:
+                scene.on_sam_frame_unavailable(reason, invalid_frame_ns=captured_ns)
+        self.pose_status.setText(f'{model} 本帧无效：{reason}')
         if self.pose_dialog is not None:
             self.pose_dialog.canvas.estimate = None
             self.pose_dialog.canvas.update()
-            self.pose_dialog.status.setText('InstantHMR 本帧无效；表格为上次结果')
+            self.pose_dialog.status.setText(f'{model} 本帧无效；表格为上次结果')
 
     @QtCore.Slot(object)
     def _sam_frame_unavailable(self, frame):
         epoch, captured_ns, reason = frame
         if self.sender() is self.pose_worker and epoch == self.vision_epoch and self.rgbd_pose_enabled.isChecked():
+            if self.visual_pose_filter.stamp is None or captured_ns > self.visual_pose_filter.stamp:
+                self.visual_pose_filter.reset()
             vrm = getattr(self, 'vrm_preview', None)
             if vrm is not None and vrm.bridge.live_enabled:
                 vrm.bridge.interrupt_live("SAM 本帧无效 · 保持画面", captured_ns)
@@ -1017,7 +1055,7 @@ class FusionWindow(BodyWindow):
         default = (self.instant_settings or self.sam_settings or {}).get('studio', DEFAULT_STUDIO)
         if isinstance(self.camera_worker, WebcamWorker):
             default = self.camera_worker.studio
-        dialog = InstantHMRDialog(self, default, self.instant_settings)
+        dialog = InstantHMRDialog(self, default)
         if not dialog.exec():
             return
         studio = Path(dialog.settings['studio'])
@@ -1027,8 +1065,26 @@ class FusionWindow(BodyWindow):
         self.instant_settings = dialog.settings
         self._apply_visual_model(self.instant_settings, 'InstantHMR')
 
+    def _configure_fab(self):
+        if self.replay_mode or self.pose_worker is not None or self._pose_change_error():
+            QtWidgets.QMessageBox.information(self, 'FAB', '请先结束录制、标定或跟随，并释放当前视觉模型。')
+            return
+        from .webcam_worker import DEFAULT_STUDIO
+        from .fab_dialog import FabDialog
+        default = (self.fab_settings or self.instant_settings or self.sam_settings or {}).get('studio', DEFAULT_STUDIO)
+        if isinstance(self.camera_worker, WebcamWorker):
+            default = self.camera_worker.studio
+        dialog = FabDialog(self, default, self.fab_settings)
+        if not dialog.exec():
+            return
+        if isinstance(self.camera_worker, WebcamWorker) and Path(dialog.settings['studio']) != self.camera_worker.studio:
+            QtWidgets.QMessageBox.information(self, 'FAB', '更换 Studio 目录前请先停止前置摄像头。')
+            return
+        self.fab_settings = dialog.settings
+        self._apply_visual_model(self.fab_settings, 'FAB')
+
     def _apply_visual_model(self, metadata, name):
-        self.sam_source.setText('InstantHMR 骨架预览' if name == 'InstantHMR'
+        self.sam_source.setText(f'{name} 骨架观测' if name != 'SAM'
                                 else 'SAM 骨架直接参考实验（仅纠航偏）')
         self.sam_source.setChecked(True)
         self.vision_metadata=metadata
@@ -1058,17 +1114,38 @@ class FusionWindow(BodyWindow):
         elif self.last_pose_estimate is not None and time.monotonic_ns()-self.last_pose_estimate.captured_mono_ns > 1_000_000_000:
             # Display cache and acquisition watchdog are separate lifecycles.
             self.last_pose_estimate = None
+            self._pose_timing_samples.clear()
             self.pose_status.setText("视觉观测已过期，不作当前有效数据；原始采集继续")
             if self.pose_dialog is not None:
                 self.pose_dialog.canvas.estimate = None
                 self.pose_dialog.canvas.update()
                 self.pose_dialog.status.setText("观测过期；表格是最后一次历史结果")
 
+    def _update_pose_timing_display(self, now_ns, inference_ms, age_ms):
+        samples = self._pose_timing_samples
+        if self._pose_timing_epoch != self.vision_epoch:
+            samples.clear()
+            self._pose_timing_epoch = self.vision_epoch
+        while samples and now_ns - samples[0][0] >= 3_000_000_000:
+            samples.popleft()
+        refresh = not samples or now_ns - self._pose_timing_refresh_ns >= 500_000_000
+        samples.append((now_ns, inference_ms, age_ms))
+        if refresh:
+            mean_inference = sum(sample[1] for sample in samples) / len(samples)
+            mean_age = sum(sample[2] for sample in samples) / len(samples)
+            self._pose_timing_text = f"近 3 秒平均 · 推理 {mean_inference:.0f} ms · 观测年龄 {mean_age:.0f} ms"
+            self._pose_timing_refresh_ns = now_ns
+
     def _on_pose_estimate(self, estimate):
         if not self.replay_mode and 'vision_epoch' in estimate.diagnostics and estimate.diagnostics['vision_epoch']!=self.vision_epoch:return
+        selection = estimate.diagnostics.get('visual_filter_selection')
+        if not self.replay_mode and selection is not None and selection != self.visual_pose_filter.selection:
+            return
         timing=estimate.diagnostics.get('sam_transport')
         if timing is not None:
             timing['gui_consumed_mono_ns']=time.monotonic_ns()
+        if not self.replay_mode:
+            self.visual_pose_filter.apply(estimate)
         self.last_pose_estimate = estimate
         vrm = getattr(self, 'vrm_preview', None)
         if vrm is not None and vrm.isVisible() and vrm.bridge.live_enabled:
@@ -1094,23 +1171,33 @@ class FusionWindow(BodyWindow):
             if self._reuse_calibration_dialog is not None:
                 self._reuse_calibration_dialog.on_estimate(estimate)
             guide=self.camera_calibration_dialog
-            allow=(not self._using_instanthmr() and self.rgbd_pose_enabled.isChecked() and not self.freeze_fusion.isChecked()
+            allow=(not self._preview_only_model() and self.rgbd_pose_enabled.isChecked() and not self.freeze_fusion.isChecked()
                    and self.camera_worker is not None and getattr(self.camera_worker,'capture_epoch',None)==self._live_camera_epoch
                    and not (guide is not None and guide.active)
                    and not (self.calibration_dialog is not None and self.calibration_dialog.isVisible()))
             self.live_fusion.observe(estimate,allow=allow)
             if any(s.get('applied') for s in self.live_fusion.states.values()):self._render_dirty=True
             self._update_live_fusion_status()
-        age_ms = (time.monotonic_ns()-estimate.captured_mono_ns)/1e6
+        now_ns = time.monotonic_ns()
+        age_ms = (now_ns-estimate.captured_mono_ns)/1e6
         fresh = self.replay_mode or age_ms < 1000
         skipped = self.pose_worker.input_skipped if self.pose_worker is not None else 0
-        self.pose_status.setText(
-            f"视觉 {int(estimate.valid.sum())}/8 点有效 · 推理 {estimate.inference_ms:.0f} ms"
-            + (" · 回放保存结果" if self.replay_mode else f" · 观测龄期 {age_ms:.0f} ms · 输入跳过 {skipped}")
-            + " · " + estimate.diagnostics.get("reject_reason", "视觉纠偏仅作用于已启用融合部位"))
         if not fresh:
+            self._pose_timing_samples.clear()
+            self._pose_timing_text = ""
             self.pose_status.setText("推理结果过期，未显示为当前观测；原始采集继续")
-        elif not self.depth_preview.isChecked() and estimate.frame_rgb is not None:
+        else:
+            if self.replay_mode:
+                self._pose_timing_text = f"推理 {estimate.inference_ms:.0f} ms · 回放保存结果"
+                timing_status = self._pose_timing_text
+            else:
+                self._update_pose_timing_display(now_ns, estimate.inference_ms, age_ms)
+                timing_status = f"{self._pose_timing_text} · 输入跳过 {skipped}"
+            self.pose_status.setText(
+                f"视觉 {int(estimate.valid.sum())}/8 点有效 · {timing_status} · "
+                + estimate.diagnostics.get("reject_reason", "视觉纠偏仅作用于已启用融合部位")
+                + (" · 视觉门控 v2" if estimate.diagnostics.get("visual_pose_filter", {}).get("algorithm") else ""))
+        if fresh and not self.depth_preview.isChecked() and estimate.frame_rgb is not None:
             with trace_stage(self, 'skeleton_overlay'):
                 rgb = draw_pose_rgb(estimate)
             palm=self.palm_visual_dialog
@@ -1121,7 +1208,7 @@ class FusionWindow(BodyWindow):
             self._display_image(QtGui.QImage(rgb.data, w, h, rgb.strides[0], QtGui.QImage.Format.Format_RGB888).copy(),
                                 person_frame_ns=estimate.captured_mono_ns)
         if self.pose_dialog is not None:
-            self.pose_dialog.update_estimate(estimate)
+            self.pose_dialog.update_estimate(estimate, timing_text=self._pose_timing_text)
             if not fresh:
                 self.pose_dialog.canvas.estimate = None
                 self.pose_dialog.canvas.update()
@@ -1394,8 +1481,8 @@ class FusionWindow(BodyWindow):
         return self._recording_controller.toggle_session()
 
     def _show_camera_calibration(self):
-        if self._using_instanthmr():
-            self.statusBar().showMessage('InstantHMR 当前仅用于人体预览；相机纠偏标定请选择 SAM 或二维＋深度。', 8000)
+        if self._preview_only_model():
+            self.statusBar().showMessage('相机纠偏标定请选择 SAM 或二维＋深度。', 8000)
             return
         if self.camera_calibration_dialog is not None and (self.camera_calibration_dialog.active or
                                                           self.camera_calibration_dialog.state == 'analyzing'):
@@ -1411,8 +1498,8 @@ class FusionWindow(BodyWindow):
         self.camera_calibration_dialog.activateWindow()
 
     def _show_calibration_reuse(self):
-        if self._using_instanthmr():
-            self.statusBar().showMessage('InstantHMR 当前仅用于人体预览；请先切换视觉模型。', 8000)
+        if self._preview_only_model():
+            self.statusBar().showMessage('此标定请选择 SAM 或二维＋深度。', 8000)
             return
         if self.camera_calibration_dialog is not None and self.camera_calibration_dialog.active:
             self.camera_calibration_dialog.raise_();return
@@ -1426,8 +1513,8 @@ class FusionWindow(BodyWindow):
         self.camera_calibration_dialog.activateWindow()
 
     def _show_combined_calibration(self):
-        if self._using_instanthmr():
-            self.statusBar().showMessage('InstantHMR 当前仅用于人体预览；请先切换视觉模型。', 8000)
+        if self._preview_only_model():
+            self.statusBar().showMessage('此标定请选择 SAM 或二维＋深度。', 8000)
             return
         if self.camera_calibration_dialog is not None and self.camera_calibration_dialog.active:
             self.camera_calibration_dialog.raise_();return
@@ -1441,8 +1528,8 @@ class FusionWindow(BodyWindow):
         self.camera_calibration_dialog.activateWindow()
 
     def _show_visual_wearing(self):
-        if self._using_instanthmr():
-            self.statusBar().showMessage('InstantHMR 当前仅用于人体预览；请先切换视觉模型。', 8000)
+        if self._preview_only_model():
+            self.statusBar().showMessage('此标定请选择 SAM 或二维＋深度。', 8000)
             return
         from .visual_wearing_gui import VisualWearingDialog
         if self.camera_calibration_dialog is not None and (self.camera_calibration_dialog.active or

@@ -48,7 +48,7 @@ def readiness(engine: PoseEngine, *, now: float | None = None,
         if task_mode == 'pose' and not (follow_left_hand and follow_right_hand):
             return ['完整末端位姿模式需同时启用左右手掌跟随']
         try:
-            pose_runtime.sample(SIDES, [s for s, on in zip(SIDES, (follow_left_hand, follow_right_hand)) if on], now=now, max_age_s=VISION_FRESH_S)
+            pose_runtime.sample(SIDES, [s for s, on in zip(SIDES, (follow_left_hand, follow_right_hand)) if on], now=now, max_age_s=VISION_FRESH_S, allow_fab=True)
             return []
         except ValueError as exc:
             return [str(exc)]
@@ -324,7 +324,7 @@ class LiveRetargeter:
         if self.pose_runtime is not None:
             # Validate real capture age; reusing a frame never renews its timestamp.
             hands = [s for s in SIDES if s in self.hands]
-            self.pose_runtime.sample(SIDES, hands, now=moment, max_age_s=self.max_age_s)
+            self.pose_runtime.sample(SIDES, hands, now=moment, max_age_s=self.max_age_s, allow_fab=True)
 
         for side in SIDES:
             if self.pose_runtime is not None:

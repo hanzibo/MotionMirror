@@ -22,6 +22,8 @@ SOURCE_LABELS = {
     "sam_hand_imu": "SAM 3D Body + 手背 IMU",
     "instanthmr": "InstantHMR",
     "instanthmr_hand_imu": "InstantHMR + 手背 IMU",
+    "fab": "FAB",
+    "fab_hand_imu": "FAB + 手背 IMU",
 }
 
 
@@ -103,12 +105,14 @@ class PoseBridge(QtCore.QObject):
     def _live_owner_context(self):
         window = self.parent().parentWidget()
         if window is None or getattr(window, "replay_mode", True):
-            return None, "实时移动需要主窗口的 Gemini RGB-D 与 Fast SAM"
+            return None, "实时移动需要主窗口的 Gemini RGB-D 与 Fast SAM 或 FAB"
         if window.camera_source != "orbbec" or window.camera_capture_mode.currentData() != "rgbd":
             return None, "请选择 Gemini 336L 和 RGB-D 采集模式"
         if window.camera_worker is None or not window.rgbd_pose_enabled.isChecked():
-            return None, "请启动相机并开启 Fast SAM 视觉观测"
-        return (window.vision_epoch, window.camera_worker.capture_epoch), ""
+            return None, "请启动相机并开启 Fast SAM 或 FAB 视觉观测"
+        stage = getattr(window, 'visual_pose_filter', None)
+        return (window.vision_epoch, window.camera_worker.capture_epoch,
+                stage.selection[0] if stage else 'one_euro'), ""
 
     def _publish_live(self, status, frame=None, sample=None):
         packet = dict(status=status, frame=frame)
@@ -194,9 +198,9 @@ class PoseBridge(QtCore.QObject):
             return
         diagnostics = estimate.diagnostics
         if (diagnostics.get("vision_epoch") != self.live_context[0]
-                or diagnostics.get("observation_source") != "sam3d"
+                or diagnostics.get("observation_source") not in ("sam3d", "fab")
                 or not diagnostics.get("sam_single_person")):
-            self.interrupt_live("需要 Fast SAM 的单人结果 · 保持画面")
+            self.interrupt_live("需要 Fast SAM 或 FAB 的单人结果 · 保持画面")
             return
         if not 0 <= now - estimate.captured_mono_ns <= 500_000_000:
             self.interrupt_live("姿态过期 · 保持画面")

@@ -451,7 +451,10 @@ class X1PreviewDialog(QtWidgets.QDialog):
         summary,details=readiness_text(reasons)
         self.readiness_details.setText(details or '姿态与参考均已就绪。')
         if getattr(self.host, 'motion_source', 'imu') in ('sam', 'sam_hand_imu'):
-            self.readiness_label.setText('SAM → X1：'+ ('准备就绪' if not reasons else summary))
+            from .rgbd_pose import MODEL_SOURCES
+            backend = getattr(self.host, 'vision_metadata', {}).get('backend')
+            self.readiness_label.setText(f"{MODEL_SOURCES.get(backend, 'SAM')} → X1："
+                                         + ('准备就绪' if not reasons else summary))
             self.start_button.setEnabled(not reasons and URDF.is_file())
             return
         self.readiness_label.setText(
@@ -773,7 +776,7 @@ class X1PreviewDialog(QtWidgets.QDialog):
             if visual:
                 # Do not commit an expired solve; reanchor to last published q.
                 self.retargeter.pose_runtime.sample(('left', 'right'), list(self.retargeter.hands),
-                                                   max_age_s=self.retargeter.max_age_s)
+                                                   max_age_s=self.retargeter.max_age_s, allow_fab=True)
                 self.retargeter.accept_published(q)
                 if getattr(self, '_vision_waiting', False):
                     if self.recorder is not None:self.recorder.event('vision_input_resumed')

@@ -360,7 +360,7 @@ class SceneRobotDialog(QtWidgets.QDialog):
             sides,hands=self.selected()
             demo = self.visual_demo_enabled()
             data,self.signature=selected_sample(self.viewer,sides,hands,self.manual.isChecked(),
-                                                hold_stale_hands=demo, demo_visual_hold=demo)
+                                                hold_stale_hands=demo, demo_visual_hold=demo, allow_fab=True)
             if demo:
                 import ruckig  # Validate the opt-in trajectory dependency before enabling output.
             data.update(visual_demo=demo, task=self.task.currentData(),scale=self.scale.currentData(),
@@ -372,7 +372,7 @@ class SceneRobotDialog(QtWidgets.QDialog):
             self.last_sample_at=data['at']
             self.input_gap=False
             if demo:
-                self.status.setText('演示随动中；SAM 断流时减速保持。' +
+                self.status.setText('演示随动中；视觉断流时减速保持。' +
                     ('确认单人后自动恢复。' if data.get('sam_single_person') else '恢复画面后请手动重启随动。'))
             else:
                 self.status.setText('跟随中；输入超过 250 ms 保持，1 s 内恢复可自动继续；持续断流或标定变化需重新启动')
@@ -388,14 +388,14 @@ class SceneRobotDialog(QtWidgets.QDialog):
             entering = self.mailbox.read()[3] is None
             self.mailbox.hold_visual(reason, invalid_frame_ns)
             if entering:
-                self.status.setText('SAM 观测中断，进入保持：'+reason)
+                self.status.setText('视觉观测中断，进入保持：'+reason)
 
     def sample(self):
         demo = SceneRobotDialog.visual_demo_enabled(self)
         try:
             sides,hands=self.selected()
             data,signature=selected_sample(self.viewer,sides,hands,self.manual.isChecked(),
-                                           hold_stale_hands=demo, demo_visual_hold=demo)
+                                           hold_stale_hands=demo, demo_visual_hold=demo, allow_fab=True)
             if signature!=self.signature:raise ValueError('设备分配、姿态模式或标定已改变，请重新启动')
             data['gui_interval_ms']=(data['at']-self.last_sample_at)*1000
             self.last_sample_at=data['at']

@@ -6,8 +6,8 @@ from unittest.mock import Mock, patch
 from PySide6 import QtWidgets
 
 from optusbproj_ubuntu.fusion_gui import FusionWindow
-from optusbproj_ubuntu.sam_visual_preview import Preview
-from optusbproj_ubuntu.rotation_one_euro import RotationOneEuro, DEFAULT_ROTATION_FILTER
+from optusbproj_ubuntu.fusion_workspace import visual_filter_controls
+from optusbproj_ubuntu.visual_pose_filter import DEFAULTS
 
 
 class MotionLayoutTests(unittest.TestCase):
@@ -23,7 +23,7 @@ class MotionLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(FusionWindow, 'start_camera'):
             window = FusionWindow(Source(), Path(folder)/'settings.json', {}, {}, camera_source='orbbec')
             try:
-                self.assertEqual(len(window.motion_sections), 7)
+                self.assertEqual(len(window.motion_sections), 8)
                 self.assertTrue(window.motion_sections['reference'][0].isChecked())
                 expected = {
                     'source':window.motion_source_combo,
@@ -79,16 +79,29 @@ class MotionLayoutTests(unittest.TestCase):
                 window.close()
 
     def test_one_euro_default_and_restore_agree(self):
-        controls = [QtWidgets.QDoubleSpinBox() for _ in range(3)]
-        for control in controls:control.setValue(2.)
-        enabled = QtWidgets.QCheckBox()
-        owner = SimpleNamespace(filter_controls=controls, filter_enabled=enabled, reset_filter=Mock())
-        Preview.filter_defaults(owner)
-        self.assertEqual(tuple(c.value() for c in controls), DEFAULT_ROTATION_FILTER)
-        self.assertTrue(enabled.isChecked())
-        filtering = RotationOneEuro()
-        self.assertEqual((filtering.min_cutoff, filtering.beta, filtering.d_cutoff), DEFAULT_ROTATION_FILTER)
-        owner.reset_filter.assert_called_once()
+        with tempfile.TemporaryDirectory() as folder:
+            owner = SimpleNamespace(settings_path=Path(folder)/'settings.json', replay_mode=False,
+                                    sam_pose_runtime=Mock(), statusBar=Mock())
+            body = visual_filter_controls(owner)
+            rotation, translation = body.findChildren(QtWidgets.QGroupBox)
+            self.assertEqual(owner.visual_pose_filter.settings, DEFAULTS)
+            self.assertTrue(rotation.isChecked())
+            self.assertFalse(translation.isChecked())
+            rotation.findChild(QtWidgets.QDoubleSpinBox).setValue(2.)
+            buttons = body.findChild(QtWidgets.QDialogButtonBox)
+            for label in ('应用滤波配置', '恢复默认'):
+                next(button for button in buttons.buttons() if button.text() == label).click()
+                expected = 2. if label == '应用滤波配置' else DEFAULTS['rotation'][1]
+                self.assertEqual(owner.visual_pose_filter.settings['rotation'][1], expected)
+            self.assertEqual(owner.visual_pose_filter.settings, DEFAULTS)
+            mode = body.findChild(QtWidgets.QComboBox)
+            mode.setCurrentIndex(mode.findData('visual_gate'))
+            next(button for button in buttons.buttons() if button.text() == '应用滤波配置').click()
+            self.assertEqual(owner.visual_pose_filter.selection[0], 'visual_gate')
+            owner.sam_pose_runtime.invalidate.assert_called_once()
+            saved_owner = SimpleNamespace(settings_path=owner.settings_path, replay_mode=False)
+            saved_controls = visual_filter_controls(saved_owner)
+            self.assertEqual(saved_controls.findChild(QtWidgets.QComboBox).currentData(), 'visual_gate')
 
     def test_nested_upper_arm_transition_expands_without_compression(self):
         class Source:

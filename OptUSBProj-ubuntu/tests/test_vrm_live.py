@@ -4,11 +4,17 @@ from types import SimpleNamespace
 import numpy as np
 
 from optusbproj_ubuntu.sam_visual_preview import JOINTS
+from optusbproj_ubuntu.visual_pose_filter import GATE_VERSION
 from optusbproj_ubuntu.vrm_live import LiveVrmMotion
 
 
 class LiveVrmMotionTest(unittest.TestCase):
     def test_crouch_uses_floor_normal_and_lift_releases_only_one_foot(self):
+        for gated in (False, True):
+            with self.subTest(gated=gated):
+                self.exercise_floor_contact(gated)
+
+    def exercise_floor_contact(self, gated):
         up = np.array([0., -0.8, -0.6])
         ground = np.array([0., 1., 2.])
         floor = (up, float(up @ ground))
@@ -31,6 +37,15 @@ class LiveVrmMotionTest(unittest.TestCase):
                 "raw_mhr127": joints,
                 "raw_mhr127_rotations": np.tile(np.eye(3), (127, 1, 1)),
             })
+            if gated:
+                translation = .45 * up
+                estimate.diagnostics['raw_mhr70'] = points + translation
+                estimate.diagnostics['visual_pose_filter'] = {
+                    'version': 1, 'algorithm': GATE_VERSION, 'source_ns': stamp,
+                    'camera_translation_m': translation,
+                    'landmarks_local_m': points - translation,
+                    'pelvis_camera_m': joints[JOINTS['pelvis']],
+                }
             return tracker.update(estimate, floor)[0]
 
         for _ in range(25):

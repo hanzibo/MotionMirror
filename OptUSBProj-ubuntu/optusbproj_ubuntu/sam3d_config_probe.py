@@ -8,8 +8,9 @@ import subprocess
 def normalize_settings(settings):
     """Revalidate against the current Studio schema, including legacy defaults."""
     root=str(Path(settings['studio']).expanduser().resolve())
+    config = dict(settings['config'], one_euro_enabled=False, smpl_smoothing=False)
     result=subprocess.run([sys.executable,str(Path(__file__).resolve()),root,
-                           json.dumps(settings['config'])],
+                           json.dumps(config)],
                           capture_output=True,text=True,timeout=15)
     if result.returncode:
         raise ValueError(result.stderr[-2000:])

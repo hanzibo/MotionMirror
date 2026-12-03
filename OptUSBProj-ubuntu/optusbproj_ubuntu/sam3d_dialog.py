@@ -31,8 +31,7 @@ class SAM3DDialog(QtWidgets.QDialog):
             'backbone_precision':'骨干精度',
             'trt_detector':'检测 TensorRT','decoder_compile':'解码器编译','mhr_compile':'MHR 编译',
             'interm_compile':'中间预测编译','warmup_runs':'预热次数','warmup_layout':'预热布局',
-            'body_interm_predictions':'身体反馈次数','one_euro_enabled':'One Euro MHR 骨架',
-            'one_euro_min_cutoff':'最小截止 Hz','one_euro_beta':'速度响应 β','one_euro_d_cutoff':'导数截止 Hz'}
+            'body_interm_predictions':'身体反馈次数'}
         choices=dict(backend=['fast','standard'],mode=['body','full'],image_size=[384,512],backbone_precision=['fp16','int8'],warmup_layout=['both','sample','camera'])
         for key,label in labels.items():
             val=values[key]
@@ -43,8 +42,6 @@ class SAM3DDialog(QtWidgets.QDialog):
             elif isinstance(val,bool):widget=QtWidgets.QCheckBox();widget.setChecked(val)
             elif isinstance(val,int):
                 widget=QtWidgets.QSpinBox();widget.setRange(0 if key=='body_interm_predictions' else 1,3 if key=='body_interm_predictions' else 30);widget.setValue(val)
-            else:
-                widget=QtWidgets.QDoubleSpinBox();widget.setRange(.01 if key!='one_euro_beta' else 0,100);widget.setValue(val)
             self.fields[key]=widget;form.addRow(label,widget)
         def preset(index):
             self.fields['backend'].setCurrentIndex(1 if index==2 else 0)
@@ -84,7 +81,7 @@ class SAM3DDialog(QtWidgets.QDialog):
         make_readable(self, scroll_dialog=True)
 
     def config(self):
-        data=dict(self.base_config)
+        data=dict(self.base_config, one_euro_enabled=False, smpl_smoothing=False)
         for key,w in self.fields.items():
             data[key]=(w.currentData() if isinstance(w,QtWidgets.QComboBox) else w.isChecked() if isinstance(w,QtWidgets.QCheckBox) else w.value())
         return data

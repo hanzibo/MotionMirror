@@ -86,13 +86,12 @@ class VisualTests(unittest.TestCase):
         for i,p in enumerate(PARTS):
             if p.parent is not None:self.assertAlmostEqual(np.linalg.norm(out[i][:3,3]-out[p.parent][:3,3]),np.linalg.norm(p.offset))
 
-    def test_head_relative_to_torso_and_empty_filtered_selection(self):
-        from optusbproj_ubuntu.rotation_one_euro import RotationOneEuro
+    def test_head_relative_to_torso_and_empty_selection(self):
         e=self.sample();e.captured_mono_ns=100;ref=reference(e);c=ref[1]
         a=Rotation.from_euler('z',25,degrees=True).as_matrix()
         e.diagnostics['raw_mhr127_rotations'][113]=(F.T@c.T@a@c@F).tolist()
         out=transforms(e,ref)
         np.testing.assert_allclose(out[1][:3,:3],np.eye(3))
         np.testing.assert_allclose(out[2][:3,:3],a,atol=1e-10)
-        out=transforms(e,ref,RotationOneEuro(),enabled_parts=set())
+        out=transforms(e,ref,enabled_parts=set())
         for m in out:np.testing.assert_allclose(m[:3,:3],np.eye(3),atol=1e-10)

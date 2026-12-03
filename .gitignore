@@ -37,6 +37,8 @@ __pycache__/
 OptUSBProj-ubuntu/local_config.json
 OptUSBProj-ubuntu/local_config.json.tmp
 OptUSBProj-ubuntu/sam_heading_dynamics.json
+OptUSBProj-ubuntu/visual_pose_filter.json
+OptUSBProj-ubuntu/visual_pose_filter.json.tmp
 OptUSBProj-ubuntu/recordings/
 OptUSBProj-ubuntu/calibrations/
 /recordings/wrist_udp/

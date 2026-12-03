@@ -335,6 +335,18 @@ class FusionGuiTests(TestCase):
                 self.assertFalse(window._render_dirty)
                 self.assertIs(window.pose_dialog.canvas.estimate, result)
                 self.assertIn("8/8", window.pose_status.text())
+                self.assertIn("近 3 秒平均 · 推理", window.pose_status.text())
+                self.assertIn(window._pose_timing_text, window.pose_dialog.status.text())
+
+                window._pose_timing_samples.clear()
+                window._update_pose_timing_display(0, 40, 80)
+                window._update_pose_timing_display(100_000_000, 60, 120)
+                self.assertIn("推理 40 ms · 观测年龄 80 ms", window._pose_timing_text)
+                window._update_pose_timing_display(500_000_000, 80, 160)
+                self.assertIn("推理 60 ms · 观测年龄 120 ms", window._pose_timing_text)
+                window._update_pose_timing_display(3_100_000_000, 100, 200)
+                self.assertIn("推理 90 ms · 观测年龄 180 ms", window._pose_timing_text)
+
                 result.captured_mono_ns -= 2_000_000_000
                 window.pose_worker = SimpleNamespace(take_latest=lambda: None)
                 window._poll_pose()

@@ -37,9 +37,14 @@ class SAMContracts(unittest.TestCase):
         np.testing.assert_allclose(direct.rotation()@[0,0,1],[0,0,1])
         self.assertFalse(direct.update(2,[0,0,1],[0,0,1],direct_reference=True)[0])
 
-    def test_missing_filtered_result_is_not_silent_fallback(self):
-        with self.assertRaises(ValueError):
-            observation_from_pose({},SimpleNamespace(),dict(config={'one_euro_enabled':True}),1,'e')
+    def test_observation_always_uses_raw_points(self):
+        points = np.arange(210, dtype=float).reshape(70, 3)/100
+        pose = dict(pred_global_rots=np.tile(np.eye(3), (127, 1, 1)),
+                    pred_keypoints_3d=points, pred_joint_coords=np.zeros((127, 3)),
+                    pred_keypoints_2d=np.zeros((70, 2)), mhr_keypoints_3d_one_euro=points+1)
+        frame = SimpleNamespace(captured_mono_ns=123, frame_rgb=None)
+        estimate = observation_from_pose(pose, frame, dict(config={'one_euro_enabled': True}), 1, 'e')
+        np.testing.assert_allclose(estimate.points_camera_m, self.make().points_camera_m)
 
 class LaunchEditorTests(unittest.TestCase):
     @classmethod

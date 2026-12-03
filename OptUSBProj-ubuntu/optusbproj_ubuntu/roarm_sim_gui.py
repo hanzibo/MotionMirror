@@ -207,13 +207,15 @@ class RoArmSimulationDialog(QtWidgets.QDialog):
         self.stop_button.setEnabled(busy)
         self.park_button.setEnabled(running and self.bridge_deadline is None and not returning)
         source = self.viewer.motion_source
-        model = 'InstantHMR' if self._visual_backend() == 'instanthmr' else 'SAM'
+        from .rgbd_pose import MODEL_SOURCES
+        model = MODEL_SOURCES.get(self._visual_backend(), 'SAM')
         self.source_label.setText({
             'sam': f'纯 {model}', 'sam_hand_imu': f'{model}＋手背 IMU', 'imu': 'IMU 链路',
         }.get(source, '未知'))
 
     def _visual_backend(self):
-        return 'instanthmr' if self.viewer.vision_metadata.get('backend') == 'instanthmr' else 'sam3d'
+        backend = self.viewer.vision_metadata.get('backend')
+        return backend if backend in ('instanthmr', 'fab') else 'sam3d'
 
     def _wrist_pivot(self):
         return self.armed_source == 'sam_hand_imu' and self.position_mode.currentData() == 'wrist_pivot'
@@ -526,10 +528,10 @@ class RoArmSimulationDialog(QtWidgets.QDialog):
                 timing['stage'] = 'sample'
                 timing['sample_started_mono_s'] = time.monotonic()
             if hybrid:
-                sample, signature = self.hybrid.sample((side,), (side,), now=now, allow_instanthmr=True)
+                sample, signature = self.hybrid.sample((side,), (side,), now=now, allow_instanthmr=True, allow_fab=True)
             elif self.armed_source == 'sam':
                 sample, signature = self.viewer.sam_pose_runtime.sample(
-                    (side,), (), now=now, allow_instanthmr=True)
+                    (side,), (), now=now, allow_instanthmr=True, allow_fab=True)
             else:
                 sample, signature = selected_sample(self.viewer, (side,), ())
             deadline_base = time.monotonic()

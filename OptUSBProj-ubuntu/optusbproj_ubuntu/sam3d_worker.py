@@ -18,6 +18,7 @@ from .sam3d_observation import observation_from_pose
 from .sam3d_transport import ImageSlot, Undistorter, input_wait_breakdown
 from .sam3d_runtime_info import implementation_fingerprint, optimization_snapshot, backbone_identity
 from .sam3d_config_probe import normalize_settings
+from .visual_pose_filter import VisualGate
 
 
 class SAM3DWorker(RGBDPoseWorker):
@@ -31,6 +32,14 @@ class SAM3DWorker(RGBDPoseWorker):
         self.diagnostic_sink = None
         self.last_timing = {}
         self.runtime_info = {}
+        self.filter_selection = lambda: ('one_euro', 0)
+        self.visual_gate = VisualGate(settings.get('studio'))
+
+    def filter_pose(self, result, pose, bgr, selection, geometry, box=None):
+        result.diagnostics['visual_filter_selection'] = selection
+        if selection[0] == 'visual_gate':
+            self.visual_gate.apply(result, pose, bgr, (
+                selection, result.diagnostics['vision_epoch'], geometry), box)
 
     def trace(self, stage, **values):
         if stage == 'prepare':self.last_timing = {}
@@ -142,6 +151,7 @@ class SAM3DWorker(RGBDPoseWorker):
                         frame,self._input=self._input,None
                         input_submitted_ns=self._input_submitted_ns
                         epoch=self.vision_epoch
+                        selection=self.filter_selection()
                     if time.monotonic_ns()-frame.captured_mono_ns>500_000_000:continue
                     index+=1;job=str(index)
                     prepare_ns=time.monotonic_ns()
@@ -183,10 +193,11 @@ class SAM3DWorker(RGBDPoseWorker):
                     event=receive('stream_mesh',time.monotonic()+30,job)
                     if event is None:break
                     if event['type']=='error':
+                        self.visual_gate.reset()
                         previous_published_ns=None
                         self.trace('invalid', message=event.get('message','预测失败'))
                         self.status.emit('SAM 本帧无效：'+event.get('message','预测失败')+'；冻结纠偏')
-                        if event.get('backend_id') == 'fast':
+                        if event.get('backend_id') == 'fast' or selection[0] == 'visual_gate':
                             self.frame_unavailable.emit((epoch, frame.captured_mono_ns, event.get('message', '预测失败')))
                         continue
                     if 'runtime_status' in event:
@@ -201,6 +212,13 @@ class SAM3DWorker(RGBDPoseWorker):
                         pose={key:data[key].copy() for key in data.files if key!='faces' and key!='pred_vertices'}
                     self.trace('loaded', loaded_mono_ns=time.monotonic_ns())
                     result=observation_from_pose(pose,frame,metadata,event['inference_seconds']*1000,epoch)
+                    try:
+                        self.filter_pose(result, pose, bgr, selection, tuple(k.flat))
+                    except (ValueError, TypeError, OSError, ImportError, AttributeError, cv2.error) as exc:
+                        self.visual_gate.reset()
+                        self.status.emit(f'视觉门控失败：{exc}')
+                        self.frame_unavailable.emit((epoch, frame.captured_mono_ns, str(exc)))
+                        continue
                     # Fast stream submits no ROI or mask and requires exactly one detection.
                     result.diagnostics['sam_single_person'] = event.get('backend_id') == 'fast'
                     result.diagnostics['sam_runtime'] = self.runtime_info

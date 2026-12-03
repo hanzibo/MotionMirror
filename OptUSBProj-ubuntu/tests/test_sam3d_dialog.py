@@ -18,11 +18,12 @@ class LaunchDialogTests(unittest.TestCase):
 
     def test_import_preserves_precision_and_other_studio_fields(self):
         dialog=SAM3DDialog(settings={'config':dict(DEFAULT,backbone_precision='int8',schema_version=1,
-                                                smpl_enabled=False,one_euro_target='both')})
+                                                smpl_enabled=False,one_euro_target='both',one_euro_enabled=True)})
         self.addCleanup(dialog.close)
         self.assertEqual(dialog.config()['backbone_precision'],'int8')
         self.assertEqual(dialog.config()['schema_version'],1)
         self.assertEqual(dialog.config()['one_euro_target'],'both')
+        self.assertFalse(dialog.config()['one_euro_enabled'])
         self.assertFalse(dialog.fields['trt_backbone'].isEnabled())
         self.assertTrue(dialog.fields['trt_backbone'].isChecked())
 
