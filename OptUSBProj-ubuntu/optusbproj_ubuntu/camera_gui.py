@@ -366,12 +366,13 @@ class CameraWindow(QtWidgets.QMainWindow):
         missing = [part.mesh for part in PARTS if not (MODEL_DIR / part.mesh).is_file()]
         if missing:
             raise FileNotFoundError(f"缺少人体 STL 模型：{', '.join(missing)}")
+        from .studio_viewport import STUDIO_MESH_KWARGS, part_color, style_studio_plotter
         triad = _axis_triad(0.095)
         for part in PARTS:
             mesh = pv.read(MODEL_DIR / part.mesh)
             mesh.points *= 0.001
-            actor = self.plotter.add_mesh(mesh, color=part.color,
-                                          smooth_shading=False, show_edges=False)
+            actor = self.plotter.add_mesh(mesh, color=part_color(part),
+                                          **STUDIO_MESH_KWARGS)
             self.mesh_actors.append(actor)
             if part.key in UPPER_BODY_KEYS:
                 axis = self.plotter.add_mesh(
@@ -381,8 +382,7 @@ class CameraWindow(QtWidgets.QMainWindow):
                 self.axis_actors.append(axis)
             else:
                 self.axis_actors.append(None)
-        self.plotter.set_background("#1a1d23")
-        self.plotter.show_axes()
+        style_studio_plotter(self.plotter, add_floor=True, show_axes=True)
         self.plotter.camera_position = [(2.5, 0, 0.15), (0, 0, 0.15), (0, 0, 1)]
         self.plotter.reset_camera()
         self._render_pose()

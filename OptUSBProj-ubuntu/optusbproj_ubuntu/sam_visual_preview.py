@@ -144,13 +144,15 @@ class Preview(QtWidgets.QDialog):
         self.plotter=QtInteractor(self);layout.addWidget(self.plotter.interactor)
         self.actors=[];self.axis_actors=[]
         from .gui import _axis_triad
+        from .studio_viewport import STUDIO_MESH_KWARGS, part_color, style_studio_plotter
         triad=_axis_triad(.10)
         for part in PARTS:
             mesh=pv.read(MODEL_DIR/part.mesh);mesh.points*=.001
-            self.actors.append(self.plotter.add_mesh(mesh,color=part.color))
+            self.actors.append(self.plotter.add_mesh(mesh,color=part_color(part),**STUDIO_MESH_KWARGS))
             axis=self.plotter.add_mesh(triad,scalars='axis_rgb',rgb=True,lighting=False,show_scalar_bar=False,pickable=False)
             axis.SetVisibility(False);self.axis_actors.append(axis)
-        self.plotter.set_background('#1a1d23');self.plotter.camera_position=[(2.5,0,.15),(0,0,.15),(0,0,1)]
+        style_studio_plotter(self.plotter, add_floor=True, show_axes=True)
+        self.plotter.camera_position=[(2.5,0,.15),(0,0,.15),(0,0,1)]
         self.plotter.reset_camera()
         self.timer=QtCore.QTimer(self);self.timer.timeout.connect(self.check_age);self.timer.start(250)
     @property

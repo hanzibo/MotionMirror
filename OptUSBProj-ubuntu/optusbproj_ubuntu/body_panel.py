@@ -1,5 +1,6 @@
 """Main-window panel construction; keeps widget attributes and layout order stable."""
 from PySide6 import QtCore, QtGui, QtWidgets
+from .ui_theme import set_widget_role
 from .skeleton import PARTS
 from .pose import GYRO_TILT, VENDOR_RPY, GYRO_RGBD, MAHONY, VQF, MADGWICK
 from wt901_viz.imu_backends import vqf_available
@@ -22,6 +23,7 @@ def build_body_panel(window, layout):
     panel_layout.addWidget(title)
     window.overview = QtWidgets.QLabel("等待 WT901 UDP 数据…")
     window.overview.setWordWrap(True)
+    set_widget_role(window.overview, "statusSummary")
     panel_layout.addWidget(window.overview)
 
     window.body_sections.append((panel_layout.count(), "IMU设备"))
@@ -86,6 +88,7 @@ def build_body_panel(window, layout):
     roarm_button.setEnabled(not window.replay_mode)
     panel_layout.addWidget(roarm_button)
     window.real_robot_button = QtWidgets.QPushButton('真机受限动捕控制…（单肘 / 单臂 / 双臂）')
+    set_widget_role(window.real_robot_button, 'warning')
     window.real_robot_button.clicked.connect(window._show_real_robot)
     window.real_robot_button.setEnabled(not window.replay_mode)
     panel_layout.addWidget(window.real_robot_button)
@@ -111,8 +114,6 @@ def build_body_panel(window, layout):
     window.body_sections.append((panel_layout.count(), "IMU设备"))
     group = QtWidgets.QGroupBox("设备 ID → 身体部位（支持部分设备先行测试）")
     grid = QtWidgets.QGridLayout(group)
-    section_color = ("#76D7FF" if group.palette().color(
-        QtGui.QPalette.ColorRole.Window).lightness() < 128 else "#006D9B")
     grid.addWidget(QtWidgets.QLabel("部位"), 0, 0)
     grid.addWidget(QtWidgets.QLabel("轴映射"), 0, 1)
     grid.addWidget(QtWidgets.QLabel("设备 ID"), 0, 2)
@@ -130,9 +131,7 @@ def build_body_panel(window, layout):
             section = next_section
             heading = QtWidgets.QLabel(section)
             heading.setObjectName("bodySectionHeading")
-            heading.setStyleSheet(
-                f"color: {section_color}; font-weight: bold; "
-                "padding-top: 10px; padding-bottom: 2px;")
+            set_widget_role(heading, "sectionHeading")
             grid.addWidget(heading, row, 0, 1, 4)
             row += 1
         grid.addWidget(QtWidgets.QLabel(part.label), row, 0)
@@ -192,6 +191,7 @@ def build_body_panel(window, layout):
         "空格：立即全部归零；定时归零可留出穿戴和摆姿势的时间；R：重置视角。\n"
         "本窗口占用 UDP 1399，运行时请关闭手腕控制台。")
     hint.setWordWrap(True)
+    set_widget_role(hint, "hint")
     panel_layout.addWidget(hint)
     window.statusBar().showMessage("就绪；等待设备数据")
     window._refresh_choices()

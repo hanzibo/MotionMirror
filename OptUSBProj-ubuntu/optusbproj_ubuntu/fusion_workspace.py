@@ -2,6 +2,7 @@
 import json
 
 from PySide6 import QtCore, QtWidgets
+from .ui_theme import set_widget_role
 
 PAGES = ('IMU设备', '视觉观测', '动捕预览', '标定管理', '机器人', '录制诊断')
 
@@ -173,7 +174,7 @@ def collect_motion_sections(layout, groups):
         header.setCheckable(True)
         header.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         header.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
-        header.setStyleSheet('QToolButton { text-align: left; padding: 8px; font-weight: bold; }')
+        set_widget_role(header, 'sectionHeader')
         content = QtWidgets.QWidget()
         inner = QtWidgets.QVBoxLayout(content)
         inner.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
@@ -208,7 +209,7 @@ def build_workspace(window, camera_layout, camera_sections):
     outer = QtWidgets.QVBoxLayout(workspace)
     outer.setContentsMargins(4, 4, 4, 4)
     title = QtWidgets.QLabel('人体动捕与机器人工作台')
-    title.setStyleSheet('font-size: 18px; font-weight: bold')
+    set_widget_role(title, 'workspaceTitle')
     outer.addWidget(title)
     public = QtWidgets.QVBoxLayout()
     outer.addLayout(public)
@@ -555,6 +556,7 @@ def build_workspace(window, camera_layout, camera_sections):
         make_readable(window.workspace_pages[name])
     status = QtWidgets.QLabel()
     status.setWordWrap(True)
+    set_widget_role(status, 'statusSummary')
     public.addWidget(status)
     def refresh_summary():
         camera = '运行' if window.camera_worker is not None else '停止'

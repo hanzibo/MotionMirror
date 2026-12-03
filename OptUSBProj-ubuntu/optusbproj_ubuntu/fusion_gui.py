@@ -357,7 +357,6 @@ class FusionWindow(BodyWindow):
         self.camera_preview.setFixedHeight(120)
         self.camera_preview.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
                                          QtWidgets.QSizePolicy.Policy.Fixed)
-        self.camera_preview.setStyleSheet("background: #191b20; color: white")
         group_layout.addWidget(self.camera_preview)
         self._camera_preview_layout = group_layout
         self.camera_preview_window = None
@@ -487,14 +486,13 @@ class FusionWindow(BodyWindow):
         labels = QtWidgets.QHBoxLayout()
         baseline_caption = (f"对比基线 · {manual_mapping_source}" if self.visual_wearing_candidates else
                             f"你的映射 · 手动 XYZ（{manual_mapping_source}）")
-        for caption, color in ((baseline_caption, "#76D7FF"),
-                               ("视觉辅助候选（仅回放）" if self.visual_wearing_candidates else
-                                "我的候选 · 连续标定（仅回放）", "#FFBD72")):
+        from .ui_theme import set_widget_role
+        for caption, role in ((baseline_caption, "compareBannerLeft"),
+                              ("视觉辅助候选（仅回放）" if self.visual_wearing_candidates else
+                               "我的候选 · 连续标定（仅回放）", "compareBannerRight")):
             label = QtWidgets.QLabel(caption)
             label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            label.setStyleSheet(
-                f"background: #242936; color: {color}; font-weight: bold;"
-                "padding: 6px; font-size: 13px;")
+            set_widget_role(label, role)
             labels.addWidget(label, 1)
         container_layout.addLayout(labels)
         if self.visual_wearing_candidates:
@@ -507,12 +505,13 @@ class FusionWindow(BodyWindow):
             container_layout.addWidget(note)
         container_layout.addWidget(self.plotter.interactor, 1)
         layout.insertWidget(0, container, 3)
+        from .studio_viewport import STUDIO_MESH_KWARGS, part_color
         triad = _axis_triad(0.105)
         for part in PARTS:
             mesh = pv.read(MODEL_DIR / part.mesh)
             mesh.points *= 0.001
             self.candidate_actors.append(self.plotter.add_mesh(
-                mesh, color=part.color, smooth_shading=False, show_edges=False))
+                mesh, color=part_color(part), **STUDIO_MESH_KWARGS))
             axis_actor = self.plotter.add_mesh(
                 triad, scalars="axis_rgb", rgb=True, lighting=False,
                 show_scalar_bar=False, pickable=False)
@@ -531,11 +530,12 @@ class FusionWindow(BodyWindow):
         header = QtWidgets.QHBoxLayout(self.live_compare_header)
         header.setContentsMargins(0, 0, 0, 0)
         self.live_compare_labels = []
-        for color in ('#76D7FF', '#FFBD72'):
+        from .ui_theme import set_widget_role
+        for role in ('compareBannerLeft', 'compareBannerRight'):
             label = QtWidgets.QLabel()
             label.setWordWrap(True)
             label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            label.setStyleSheet(f'background:#242936;color:{color};padding:6px;font-weight:bold;')
+            set_widget_role(label, role)
             header.addWidget(label, 1)
             self.live_compare_labels.append(label)
         column.addWidget(self.live_compare_header)
@@ -548,11 +548,12 @@ class FusionWindow(BodyWindow):
         if self.replay_mode:
             return
         if enabled and not self.live_compare_actors:
+            from .studio_viewport import STUDIO_MESH_KWARGS, part_color
             triad = _axis_triad(.105)
             for part, original in zip(PARTS, self.actors):
                 self.live_compare_actors.append(self.plotter.add_mesh(
-                    original.mapper.dataset, color=part.color, smooth_shading=False,
-                    show_edges=False, render=False))
+                    original.mapper.dataset, color=part_color(part), **STUDIO_MESH_KWARGS,
+                    render=False))
                 self.live_compare_axis_actors.append(self.plotter.add_mesh(
                     triad, scalars='axis_rgb', rgb=True, lighting=False,
                     show_scalar_bar=False, pickable=False, render=False))

@@ -63,6 +63,7 @@ def main() -> int:
     from optusbproj_ubuntu.fusion_gui import FusionWindow
     from optusbproj_ubuntu.fusion_replay import FusionSessionReplay
     from optusbproj_ubuntu.settings import load_config, load_algorithm_modes
+    from optusbproj_ubuntu.ui_theme import apply_studio_theme
 
     try:
         assignments, axis_mappings = load_config(args.settings)
@@ -121,6 +122,7 @@ def main() -> int:
         except (OSError, KeyError, TypeError, ValueError) as exc:
             parser.exit(1, f"无法加载候选标定：{exc}\n")
     app = QtWidgets.QApplication(sys.argv[:1])
+    apply_studio_theme(app)
     try:
         source = (FusionSessionReplay(args.replay, speed=args.speed)
                   if args.replay else GuiUdpSource(args.listen_port, args.listen_ip))

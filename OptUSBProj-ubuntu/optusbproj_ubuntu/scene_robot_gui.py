@@ -52,7 +52,8 @@ class SceneRobotDialog(QtWidgets.QDialog):
             header.setText(title);header.setCheckable(True)
             header.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             header.setSizePolicy(QtWidgets.QSizePolicy.Expanding,QtWidgets.QSizePolicy.Fixed)
-            header.setStyleSheet('QToolButton { text-align: left; padding: 8px; font-weight: bold; }')
+            from .ui_theme import set_widget_role
+            set_widget_role(header, 'sectionHeader')
             body=QtWidgets.QWidget()
             inner=QtWidgets.QVBoxLayout(body)
             inner.setContentsMargins(12,4,4,12)

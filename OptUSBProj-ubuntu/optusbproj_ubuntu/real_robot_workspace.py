@@ -4,6 +4,7 @@ Move the original widgets, preserving their signals and authorization gates.
 No duplicate action buttons and no control/checkpoint state changes.
 """
 from PySide6 import QtCore, QtWidgets
+from .ui_theme import set_widget_role
 
 
 def move(item, destination):
@@ -22,7 +23,7 @@ def section(destination, title, expanded=False):
     header.setText(title); header.setCheckable(True)
     header.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
     header.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
-    header.setStyleSheet('QToolButton { text-align: left; padding: 8px; font-weight: bold; }')
+    set_widget_role(header, 'sectionHeader')
     body = QtWidgets.QWidget()
     inner = QtWidgets.QVBoxLayout(body)
     inner.setContentsMargins(12, 4, 4, 8)

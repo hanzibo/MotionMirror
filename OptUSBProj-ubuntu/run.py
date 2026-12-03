@@ -33,6 +33,7 @@ def main() -> int:
     from optusbproj_ubuntu.gui import BodyWindow
     from optusbproj_ubuntu.recording import ReplaySource
     from optusbproj_ubuntu.settings import load_config, load_algorithm_modes
+    from optusbproj_ubuntu.ui_theme import apply_studio_theme
 
     try:
         assignments, axis_mappings = load_config(args.settings)
@@ -48,6 +49,7 @@ def main() -> int:
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f"无法读取设备分配配置：{exc}\n")
     app = QtWidgets.QApplication(sys.argv[:1])
+    apply_studio_theme(app)
     try:
         source = (ReplaySource(args.replay) if args.replay else
                   GuiUdpSource(port=args.listen_port, host=args.listen_ip))

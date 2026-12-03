@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 import pyvista as pv
 from .skeleton import PARTS
+from .studio_viewport import STUDIO_MESH_KWARGS, part_color, style_studio_plotter
 
 
 class BodyView:
@@ -21,15 +22,14 @@ class BodyView:
         for part in PARTS:
             mesh = pv.read(self.model_dir / part.mesh)
             mesh.points *= 0.001  # Original mesh units are millimetres.
-            actor = window.plotter.add_mesh(mesh, color=part.color,
-                                          smooth_shading=False, show_edges=False)
+            actor = window.plotter.add_mesh(mesh, color=part_color(part),
+                                            **STUDIO_MESH_KWARGS)
             window.actors.append(actor)
             axis_actor = window.plotter.add_mesh(
                 triad, scalars="axis_rgb", rgb=True, lighting=False,
                 show_scalar_bar=False, pickable=False)
             window.axis_actors.append(axis_actor)
-        window.plotter.set_background("#1a1d23")
-        window.plotter.show_axes()
+        style_studio_plotter(window.plotter, add_floor=True, show_axes=True)
         window._render_pose()
         window._front_view()
 

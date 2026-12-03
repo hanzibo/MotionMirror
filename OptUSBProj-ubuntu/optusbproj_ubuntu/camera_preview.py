@@ -8,7 +8,8 @@ class CameraPreview(QtWidgets.QLabel):
         super().__init__("等待相机画面", parent)
         self._original = QtGui.QPixmap()
         self.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.setStyleSheet("background: #191b20; color: white")
+        from .ui_theme import set_widget_role
+        set_widget_role(self, "cameraPreview")
 
     def display_image(self, image):
         self._original = QtGui.QPixmap.fromImage(image)

@@ -43,8 +43,10 @@ def main() -> int:
 
     from PySide6 import QtWidgets
     from optusbproj_ubuntu.camera_gui import CameraWindow
+    from optusbproj_ubuntu.ui_theme import apply_studio_theme
 
     app = QtWidgets.QApplication(sys.argv[:1])
+    apply_studio_theme(app)
     window = CameraWindow(args.model, args.camera_index, backend=args.backend)
     window.show()
     return app.exec()
