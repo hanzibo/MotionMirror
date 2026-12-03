@@ -39,6 +39,34 @@ class BodyView:
         window.plotter.camera_position = [(2.5, 0.0, 0.15), (0.0, 0.0, 0.15), (0.0, 0.0, 1.0)]
         window.plotter.reset_camera()
 
+    def _side_view(self) -> None:
+        window = self.window
+        window.plotter.camera_position = [(0.0, 2.5, 0.15), (0.0, 0.0, 0.15), (0.0, 0.0, 1.0)]
+        window.plotter.reset_camera()
+
+    def _top_view(self) -> None:
+        window = self.window
+        window.plotter.camera_position = [(0.01, 0.0, 2.8), (0.0, 0.0, 0.0), (-1.0, 0.0, 0.0)]
+        window.plotter.reset_camera()
+
+    def _iso_view(self) -> None:
+        window = self.window
+        window.plotter.camera_position = [(1.9, -1.6, 0.85), (0.0, 0.0, 0.05), (0.0, 0.0, 1.0)]
+        window.plotter.reset_camera()
+
+    def set_camera_preset(self, preset: str) -> None:
+        presets = {
+            "front": self._front_view,
+            "side": self._side_view,
+            "top": self._top_view,
+            "iso": self._iso_view,
+        }
+        action = presets.get(preset)
+        if action is None:
+            raise ValueError(f"Unknown camera preset: {preset}")
+        action()
+        self.window.plotter.render()
+
 
     def _render_pose(self, matrices=None) -> None:
         window = self.window

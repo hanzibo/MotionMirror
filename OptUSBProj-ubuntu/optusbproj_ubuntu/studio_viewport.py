@@ -30,12 +30,12 @@ STUDIO_PART_COLORS: dict[str, str] = {
 }
 
 STUDIO_MESH_KWARGS: dict[str, object] = {
-    "smooth_shading": True,
+    "smooth_shading": False,
     "show_edges": False,
-    "specular": 0.22,
-    "specular_power": 24.0,
-    "ambient": 0.20,
-    "diffuse": 0.78,
+    "specular": 0.14,
+    "specular_power": 18.0,
+    "ambient": 0.22,
+    "diffuse": 0.76,
 }
 
 
@@ -91,20 +91,22 @@ def style_studio_plotter(
     plotter.set_background(STUDIO_BG_BOTTOM, top=STUDIO_BG_TOP)
     if add_floor:
         minor_grid, major_cross = build_floor_grid(extent=floor_extent, z=floor_z)
+        # Keep floor lines fully opaque (pre-blended dark slate) so VTK skips
+        # translucent alpha-sorting passes during interactive mouse drags.
         minor_actor = plotter.add_mesh(
             minor_grid,
-            color="#263143",
+            color="#1F2735",
             line_width=1.0,
-            opacity=0.65,
+            opacity=1.0,
             lighting=False,
             pickable=False,
             reset_camera=False,
         )
         major_actor = plotter.add_mesh(
             major_cross,
-            color="#3D5270",
+            color="#31425B",
             line_width=1.4,
-            opacity=0.85,
+            opacity=1.0,
             lighting=False,
             pickable=False,
             reset_camera=False,

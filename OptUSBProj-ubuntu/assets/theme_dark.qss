@@ -518,3 +518,147 @@ QToolTip {
 QMessageBox {
     background-color: #181D27;
 }
+
+/* ==========================================================================
+   Phase 2: Studio Chrome — Global Telemetry Header, Viewport HUD & PiP Dock
+   ========================================================================== */
+
+QFrame[role="studioHeader"] {
+    background-color: #161B24;
+    border-bottom: 1px solid #262E3D;
+}
+
+QLabel[role="brandMark"] {
+    background-color: #0284C7;
+    color: #FFFFFF;
+    border-radius: 6px;
+    font-weight: 700;
+    font-size: 13px;
+}
+
+QLabel[role="brandTitle"] {
+    color: #F8FAFC;
+    font-weight: 700;
+    font-size: 14px;
+    padding-right: 4px;
+}
+
+QLabel[role="modeBadge"] {
+    background-color: #1E293B;
+    color: #7DD3FC;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-weight: 600;
+    font-size: 11px;
+}
+
+QLabel[role="pillIdle"],
+QLabel[role="pillOk"],
+QLabel[role="pillInfo"],
+QLabel[role="pillWarn"],
+QLabel[role="pillDanger"] {
+    border-radius: 10px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+}
+
+QLabel[role="pillIdle"] {
+    background-color: #1C222E;
+    border: 1px solid #2B3447;
+    color: #94A3B8;
+}
+
+QLabel[role="pillOk"] {
+    background-color: #122921;
+    border: 1px solid #1E5A42;
+    color: #86EFAC;
+}
+
+QLabel[role="pillInfo"] {
+    background-color: #132538;
+    border: 1px solid #224D73;
+    color: #7DD3FC;
+}
+
+QLabel[role="pillWarn"] {
+    background-color: #2E2212;
+    border: 1px solid #784B14;
+    color: #FCD34D;
+}
+
+QLabel[role="pillDanger"] {
+    background-color: #36171A;
+    border: 1px solid #991B1B;
+    color: #FCA5A5;
+}
+
+QPushButton[role="headerAction"] {
+    background-color: #1F2634;
+    color: #E2E8F0;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QPushButton[role="headerAction"]:hover {
+    background-color: #293346;
+    border-color: #4B5E7D;
+}
+
+QFrame[role="viewportStage"] {
+    background-color: #12151B;
+    border: 1px solid #252E3E;
+    border-radius: 8px;
+}
+
+QFrame[role="viewportHud"] {
+    background-color: #161B24;
+    border-bottom: 1px solid #242D3C;
+    border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
+}
+
+QPushButton[role="hudChip"] {
+    background-color: transparent;
+    color: #94A3B8;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QPushButton[role="hudChip"]:hover {
+    background-color: #222B3B;
+    color: #F8FAFC;
+    border-color: #334155;
+}
+
+QPushButton[role="hudChip"]:checked {
+    background-color: #1A334D;
+    color: #7DD3FC;
+    border-color: #38BDF8;
+}
+
+QFrame[role="pipDock"] {
+    background-color: #151A23;
+    border-top: 1px solid #263042;
+}
+
+QFrame[role="viewportFooter"] {
+    background-color: #141821;
+    border-top: 1px solid #242D3C;
+    border-bottom-left-radius: 7px;
+    border-bottom-right-radius: 7px;
+}
+
+QLabel[role="viewportMetric"] {
+    color: #94A3B8;
+    font-size: 11px;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+}

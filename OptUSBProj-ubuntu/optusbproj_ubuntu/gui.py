@@ -181,6 +181,9 @@ class BodyWindow(QtWidgets.QMainWindow):
     def _front_view(self) -> None:
         return self._body_view._front_view()
 
+    def _set_camera_preset(self, preset: str) -> None:
+        return self._body_view.set_camera_preset(preset)
+
     def _render_pose(self) -> None:
         return self._body_view._render_pose()
 

@@ -1341,6 +1341,9 @@ class FusionWindow(BodyWindow):
     def _display_image(self, frame: QtGui.QImage, *, person_frame_ns=None) -> None:
         self._person_preview_frame_ns=person_frame_ns
         self.camera_preview.display_image(frame)
+        pip = getattr(self, "viewport_pip_preview", None)
+        if pip is not None and pip.isVisible():
+            pip.display_image(frame)
 
     def _toggle_camera_preview_window(self):
         if self.camera_preview_window is not None and self.camera_preview_window.isVisible():

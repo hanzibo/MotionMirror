@@ -207,11 +207,10 @@ def build_workspace(window, camera_layout, camera_sections):
     main.removeWidget(panel)
     workspace = QtWidgets.QWidget()
     outer = QtWidgets.QVBoxLayout(workspace)
-    outer.setContentsMargins(4, 4, 4, 4)
-    title = QtWidgets.QLabel('人体动捕与机器人工作台')
-    set_widget_role(title, 'workspaceTitle')
-    outer.addWidget(title)
+    outer.setContentsMargins(6, 4, 6, 4)
+    outer.setSpacing(6)
     public = QtWidgets.QVBoxLayout()
+    public.setSpacing(4)
     outer.addLayout(public)
     tabs = QtWidgets.QTabWidget()
     tabs.setDocumentMode(True)
@@ -592,21 +591,43 @@ def build_workspace(window, camera_layout, camera_sections):
             source_status.setText('当前来源：IMU 链路。视觉预览可独立对照；切换来源会停止现有仿真跟随。')
         status.setText(f'姿态：{window.motion_source.upper()} · 相机：{camera} · 模型：{model} · 观测：{observation} · {recording}')
         status.setToolTip(window.live_fusion_status.text())
-    refresh_summary()
+        if hasattr(window, 'studio_header'):
+            window.studio_header.refresh()
+        if hasattr(window, 'viewport_stage'):
+            window.viewport_stage.refresh_footer()
     window.workspace_status = status
-    window.workspace_status_timer = QtCore.QTimer(window)
-    window.workspace_status_timer.timeout.connect(refresh_summary)
-    window.workspace_status_timer.start(500)
     outer.addWidget(tabs, 1)
     window.workspace_tabs = tabs
     window.control_scroll = tabs  # Compatibility: former scroll container.
     # The render container stays alive; only its geometry changes.
+    from .studio_chrome import StudioHeaderBar, ViewportStage
     view = main.takeAt(0).widget()
+    viewport_stage = ViewportStage(window, view)
+    header_bar = StudioHeaderBar(window)
+    window.studio_header = header_bar
+    window.viewport_stage = viewport_stage
+    window.viewport_pip_preview = viewport_stage.pip_preview
     splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
-    splitter.addWidget(view)
+    splitter.addWidget(viewport_stage)
     splitter.addWidget(workspace)
     splitter.setStretchFactor(0, 3)
     splitter.setStretchFactor(1, 2)
-    splitter.setSizes([850, 650])
-    main.addWidget(splitter)
+    splitter.setSizes([880, 620])
+    shell = QtWidgets.QWidget()
+    shell_layout = QtWidgets.QVBoxLayout(shell)
+    shell_layout.setContentsMargins(0, 0, 0, 0)
+    shell_layout.setSpacing(4)
+    shell_layout.addWidget(header_bar)
+    body_wrap = QtWidgets.QWidget()
+    body_layout = QtWidgets.QHBoxLayout(body_wrap)
+    body_layout.setContentsMargins(6, 0, 6, 4)
+    body_layout.setSpacing(0)
+    body_layout.addWidget(splitter)
+    shell_layout.addWidget(body_wrap, 1)
+    main.setContentsMargins(0, 0, 0, 0)
+    main.addWidget(shell)
     window.workspace_splitter = splitter
+    refresh_summary()
+    window.workspace_status_timer = QtCore.QTimer(window)
+    window.workspace_status_timer.timeout.connect(refresh_summary)
+    window.workspace_status_timer.start(500)

@@ -17,6 +17,7 @@ from optusbproj_ubuntu.fusion_gui import FusionWindow
 from optusbproj_ubuntu.skeleton import PARTS
 from optusbproj_ubuntu.studio_viewport import (
     STUDIO_FLOOR_Z,
+    STUDIO_MESH_KWARGS,
     STUDIO_PART_COLORS,
     build_floor_grid,
     part_color,
@@ -69,6 +70,7 @@ class StudioThemeAndViewportTests(unittest.TestCase):
         self.assertEqual(qss_warnings, [], f"Unexpected QSS warnings: {qss_warnings}")
 
     def test_studio_viewport_palette_and_floor_grid(self):
+        self.assertFalse(STUDIO_MESH_KWARGS["smooth_shading"])
         self.assertEqual(set(STUDIO_PART_COLORS), {part.key for part in PARTS})
         for part in PARTS:
             color = part_color(part)
@@ -78,6 +80,90 @@ class StudioThemeAndViewportTests(unittest.TestCase):
         self.assertGreater(minor_grid.n_points, 0)
         self.assertGreater(major_cross.n_points, 0)
         self.assertAlmostEqual(float(minor_grid.points[:, 2].mean()), STUDIO_FLOOR_Z, places=4)
+
+    def test_phase2_studio_header_hud_and_pip_mirror(self):
+        apply_studio_theme(self.app, force=True)
+
+        class FakeSource:
+            def __init__(self):
+                self.devices = {}
+
+            def seen_devices(self, max_age=3):
+                return dict(self.devices)
+
+            def seen_endpoints(self, max_age=3):
+                return {}
+
+            def poll_timed(self):
+                return []
+
+            def close(self):
+                pass
+
+        source = FakeSource()
+        with TemporaryDirectory() as directory, patch.object(FusionWindow, "start_camera"):
+            window = FusionWindow(
+                source, Path(directory) / "settings.json", {}, {},
+                camera_source="orbbec",
+            )
+            window.poll_timer.stop()
+            window.stats_timer.stop()
+            window.workspace_status_timer.stop()
+            try:
+                header = window.studio_header
+                stage = window.viewport_stage
+
+                # Telemetry pills reflect live source & recording & hardware safety state
+                self.assertEqual(header.imu_pill.property("role"), "pillIdle")
+                self.assertTrue(header.estop_button.isHidden())
+
+                source.devices = {"WT01": 1.0, "WT02": 1.0}
+                window.camera_worker = object()
+                window.session = object()
+                paused = []
+
+                class FakePhysical:
+                    busy = True
+
+                    def _pause(self, reason):
+                        paused.append(reason)
+
+                window.real_robot_dialog = FakePhysical()
+                header.refresh()
+                self.assertEqual(header.imu_pill.text(), "IMU 2/15")
+                self.assertEqual(header.imu_pill.property("role"), "pillOk")
+                self.assertEqual(header.camera_pill.property("role"), "pillInfo")
+                self.assertEqual(header.record_button.property("role"), "danger")
+                self.assertFalse(header.estop_button.isHidden())
+                header.estop_button.click()
+                self.assertEqual(paused, ["顶部栏快速制动"])
+
+                # Viewport HUD camera presets and bidirectional axes toggle
+                for preset in ("side", "top", "iso", "front"):
+                    stage.preset_buttons[preset].click()
+                    self.assertTrue(stage.preset_buttons[preset].isChecked())
+
+                initial_axes = window.axes_checkbox.isChecked()
+                stage.axes_button.click()
+                self.assertEqual(window.axes_checkbox.isChecked(), not initial_axes)
+                window.axes_checkbox.setChecked(initial_axes)
+                self.assertEqual(stage.axes_button.isChecked(), initial_axes)
+
+                # PiP camera mirror toggles without moving camera_preview ownership
+                self.assertTrue(stage.pip_dock.isHidden())
+                img = QtGui.QImage(320, 240, QtGui.QImage.Format.Format_RGB888)
+                img.fill(QtGui.QColor("#38BDF8"))
+                window._display_image(img)
+                self.assertTrue(stage.pip_preview._original.isNull())
+                stage.pip_button.setChecked(True)
+                self.assertFalse(stage.pip_dock.isHidden())
+                self.assertEqual(stage.pip_preview._original.size(), img.size())
+                self.assertTrue(window.vision_sections["camera"][1].isAncestorOf(window.camera_preview))
+            finally:
+                window.camera_worker = None
+                window.session = None
+                window.real_robot_dialog = None
+                window.close()
 
     def test_fusion_window_under_studio_theme_preserves_actors_roles_and_readability(self):
         apply_studio_theme(self.app, force=True)
