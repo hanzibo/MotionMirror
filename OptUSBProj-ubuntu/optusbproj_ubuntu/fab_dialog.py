@@ -17,17 +17,22 @@ class FabDialog(QtWidgets.QDialog):
         self.model.addItem('FAB-L（对照）', 'fab-l')
         self.model.setCurrentIndex(max(0, self.model.findData(config.get('model', 'fab-s'))))
         self.execution = QtWidgets.QComboBox()
+        self.execution.addItem('自动加速 · TensorRT / 编译（推荐）', 'auto')
         self.execution.addItem('编译 + CUDA Graph', 'compiled')
-        self.execution.addItem('Eager', 'eager')
-        self.execution.setCurrentIndex(max(0, self.execution.findData(config.get('execution', 'compiled'))))
+        self.execution.addItem('Eager（快速启动 · 较低帧率）', 'eager')
+        self.execution.setCurrentIndex(max(0, self.execution.findData(config.get('execution', 'auto'))))
+        self.execution.setToolTip(
+            '自动加速优先使用已导出的 TensorRT 引擎（极速启动与 60 FPS）；'
+            '若当前引擎未包含 MHR127 关节输出，可改选“编译 + CUDA Graph”或重新构建引擎。'
+        )
         self.warmup = QtWidgets.QSpinBox()
         self.warmup.setRange(0, 20)
         self.warmup.setValue(config.get('warmup', 3))
         self.mesh_mode = QtWidgets.QComboBox()
-        self.mesh_mode.addItem('MHR 原生网格（推荐 · 零拟合开销）', ('mhr', False))
-        self.mesh_mode.addItem('SMPL 拟合网格（开启 --fit，支持 MHR / SMPL）', ('smpl', True))
-        prev_pair = (config.get('mesh_kind', 'mhr'), bool(config.get('fit', False)))
-        self.mesh_mode.setCurrentIndex(max(0, self.mesh_mode.findData(prev_pair)))
+        self.mesh_mode.addItem('MHR 原生网格（推荐 · 零拟合开销）', 'mhr')
+        self.mesh_mode.addItem('SMPL 拟合网格（开启 --fit，支持 MHR / SMPL）', 'smpl')
+        prev_mode = 'smpl' if config.get('fit') or config.get('mesh_kind') == 'smpl' else 'mhr'
+        self.mesh_mode.setCurrentIndex(max(0, self.mesh_mode.findData(prev_mode)))
         self.mesh_mode.setToolTip('仅在打开 3D 网格视图时按需传输顶点；关闭网格视图时均零额外耗时。')
         form = QtWidgets.QFormLayout(self)
         form.addRow('Studio 源码目录', self.studio)
@@ -48,7 +53,8 @@ class FabDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, 'FAB 配置', 'Studio 目录中找不到 studio_paths.py')
             return
         model, execution, warmup = self.model.currentData(), self.execution.currentData(), self.warmup.value()
-        mesh_kind, fit = self.mesh_mode.currentData()
+        mesh_kind = self.mesh_mode.currentData() or 'mhr'
+        fit = (mesh_kind == 'smpl')
         sig_suffix = '-smpl' if fit else ''
         self.settings = dict(studio=str(studio), backend='fab', model=model,
             imgsz=512, signature=f'{model}-{execution}-mhr127-v1{sig_suffix}',

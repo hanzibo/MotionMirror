@@ -149,3 +149,31 @@ class FabTests(TestCase):
                          mesh_kind='smpl', mesh_includes_cam_t=True),
                     folder, faces_cache, pose, 2,
                 )
+
+    def test_fab_dialog_execution_options_default_to_auto(self):
+        from PySide6 import QtWidgets
+        from optusbproj_ubuntu.fab_dialog import FabDialog
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        with TemporaryDirectory() as studio_dir:
+            studio = Path(studio_dir)
+            (studio / 'studio_paths.py').write_text('# stub\n', encoding='utf-8')
+            dialog = FabDialog(None, studio)
+            modes = [dialog.execution.itemData(i) for i in range(dialog.execution.count())]
+            self.assertEqual(modes, ['auto', 'compiled', 'eager'])
+            self.assertEqual(dialog.execution.currentData(), 'auto')
+            dialog._apply()
+            self.assertIsNotNone(dialog.settings)
+            self.assertEqual(dialog.settings['config']['execution'], 'auto')
+            self.assertEqual(dialog.settings['signature'], 'fab-s-auto-mhr127-v1')
+            dialog.close()
+
+            # Restoring a previous explicit compiled profile preserves selection
+            restored = FabDialog(None, studio, previous={'config': {'execution': 'compiled', 'fit': True, 'mesh_kind': 'smpl'}})
+            self.assertEqual(restored.execution.currentData(), 'compiled')
+            restored._apply()
+            self.assertEqual(restored.settings['config']['execution'], 'compiled')
+            self.assertTrue(restored.settings['config']['fit'])
+            self.assertEqual(restored.settings['signature'], 'fab-s-compiled-mhr127-v1-smpl')
+            restored.close()
+            app.processEvents()

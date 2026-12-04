@@ -181,7 +181,9 @@ class FabWorker(SAM3DWorker):
             if ready is None:
                 return
             self.runtime_info = check_ready(ready)
-            self.status.emit(f"{config['model'].upper()} 已预热 · {self.runtime_info['body_backend']} · 等待单人入镜")
+            backend_raw = str(self.runtime_info.get('body_backend') or '')
+            backend_label = f'TensorRT ({Path(backend_raw).name})' if backend_raw.endswith('.engine') else backend_raw
+            self.status.emit(f"{config['model'].upper()} 已预热 · {backend_label} · 等待单人入镜")
             with tempfile.TemporaryDirectory(prefix='wt901-fab-',
                     dir='/dev/shm' if Path('/dev/shm').is_dir() else None) as folder:
                 self._stream(proc, receive, Path(folder).resolve())
