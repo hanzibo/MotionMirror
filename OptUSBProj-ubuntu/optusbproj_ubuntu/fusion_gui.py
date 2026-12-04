@@ -101,9 +101,13 @@ class FusionWindow(BodyWindow):
         self._last_pose_observation_ns = None
         self.mesh_client = None
         self.viewport_display_mode = 'stl'
-        from .studio_mesh_stage import MeshStageActor
+        from .studio_mesh_stage import MeshStageActor, SceneMeshFilter
         self.mesh_stage_actor = MeshStageActor(self.plotter)
+        self.scene_mesh_filter = SceneMeshFilter()
+        self.mesh_filter_display_enabled = True
         self.standalone_mesh_window = None
+        self.last_raw_mesh_frame = None
+        self.last_filtered_mesh_frame = None
         self.last_mesh_frame = None
         self._scene_mesh_signal.connect(self._on_scene_mesh_frame)
         self.palm_visual_dialog = None
@@ -1002,6 +1006,7 @@ class FusionWindow(BodyWindow):
             dialog = StandaloneMeshWindow(self)
             dialog.visibility_changed.connect(lambda _visible: self.sync_scene_mesh_sink())
             self.standalone_mesh_window = dialog
+        self.standalone_mesh_window.sync_filter_toggle(*self.mesh_filter_status())
         self.standalone_mesh_window.show()
         self.standalone_mesh_window.raise_()
         self.standalone_mesh_window.activateWindow()
@@ -1009,20 +1014,105 @@ class FusionWindow(BodyWindow):
         if self.last_mesh_frame is not None:
             self.standalone_mesh_window.consume_frame(self.last_mesh_frame)
 
-    @QtCore.Slot(object)
-    def _on_scene_mesh_frame(self, frame) -> None:
+    def mesh_filter_status(self) -> tuple[bool, bool, str]:
+        """Return (available, active, mode) for the 3D mesh raw-vs-filtered toggle."""
+        vfilter = getattr(self, 'visual_pose_filter', None)
+        if vfilter is None or getattr(self, 'replay_mode', False):
+            return False, False, 'raw'
+        mode = vfilter.selection[0]
+        if mode == 'visual_gate':
+            return True, bool(self.mesh_filter_display_enabled), mode
+        if mode == 'one_euro':
+            settings = vfilter.settings
+            enabled = bool(settings.get('rotation', (False,))[0] or settings.get('translation', (False,))[0])
+            return enabled, bool(enabled and self.mesh_filter_display_enabled), mode
+        return False, False, 'raw'
+
+    def _active_mesh_frame(self):
+        available, active, _mode = self.mesh_filter_status()
+        if available and active and self.last_filtered_mesh_frame is not None:
+            return self.last_filtered_mesh_frame
+        return self.last_raw_mesh_frame
+
+    def sync_mesh_filter_ui(self) -> None:
+        status = self.mesh_filter_status()
+        stage = getattr(self, 'viewport_stage', None)
+        if stage is not None and hasattr(stage, 'sync_mesh_filter_toggle'):
+            stage.sync_mesh_filter_toggle(*status)
+        standalone = getattr(self, 'standalone_mesh_window', None)
+        if standalone is not None and hasattr(standalone, 'sync_filter_toggle'):
+            standalone.sync_filter_toggle(*status)
+
+    def _present_mesh_frame(self, frame) -> None:
         self.last_mesh_frame = frame
-        if self.viewport_display_mode in ('mesh', 'side_by_side'):
-            try:
-                self.mesh_stage_actor.update_frame(frame, render=True)
-            except ValueError:
-                pass
-        standalone = self.standalone_mesh_window
-        if standalone is not None and standalone.isVisible():
-            standalone.consume_frame(frame)
+        if frame is not None:
+            if self.viewport_display_mode in ('mesh', 'side_by_side'):
+                try:
+                    self.mesh_stage_actor.update_frame(frame, render=True)
+                except ValueError:
+                    pass
+            standalone = self.standalone_mesh_window
+            if standalone is not None and standalone.isVisible():
+                standalone.consume_frame(frame)
         stage = getattr(self, 'viewport_stage', None)
         if stage is not None:
             stage.refresh_footer()
+
+    def set_mesh_filter_display(self, enabled: bool) -> None:
+        self.mesh_filter_display_enabled = bool(enabled)
+        self.sync_mesh_filter_ui()
+        active_frame = self._active_mesh_frame()
+        if active_frame is not None:
+            self._present_mesh_frame(active_frame)
+        else:
+            stage = getattr(self, 'viewport_stage', None)
+            if stage is not None:
+                stage.refresh_footer()
+
+    def on_visual_filter_changed(self) -> None:
+        self.scene_mesh_filter.reset()
+        self.last_filtered_mesh_frame = None
+        self.sync_mesh_filter_ui()
+        if self.last_raw_mesh_frame is not None:
+            available, _active, mode = self.mesh_filter_status()
+            if available:
+                studio = (self.vision_metadata or {}).get('studio')
+                vfilter = getattr(self, 'visual_pose_filter', None)
+                try:
+                    self.last_filtered_mesh_frame = self.scene_mesh_filter.apply(
+                        self.last_raw_mesh_frame,
+                        mode=mode,
+                        one_euro_settings=vfilter.settings if vfilter is not None else None,
+                        studio=studio,
+                    )
+                except (ValueError, TypeError, OSError):
+                    self.last_filtered_mesh_frame = None
+            self._present_mesh_frame(self._active_mesh_frame())
+        else:
+            stage = getattr(self, 'viewport_stage', None)
+            if stage is not None:
+                stage.refresh_footer()
+
+    @QtCore.Slot(object)
+    def _on_scene_mesh_frame(self, frame) -> None:
+        self.last_raw_mesh_frame = frame
+        available, _active, mode = self.mesh_filter_status()
+        if available:
+            studio = (self.vision_metadata or {}).get('studio')
+            vfilter = getattr(self, 'visual_pose_filter', None)
+            try:
+                self.last_filtered_mesh_frame = self.scene_mesh_filter.apply(
+                    frame,
+                    mode=mode,
+                    one_euro_settings=vfilter.settings if vfilter is not None else None,
+                    studio=studio,
+                )
+            except (ValueError, TypeError, OSError):
+                self.last_filtered_mesh_frame = None
+        else:
+            self.scene_mesh_filter.reset()
+            self.last_filtered_mesh_frame = None
+        self._present_mesh_frame(self._active_mesh_frame())
 
     def _make_pose_worker(self, *args, **kwargs):
         mesh_sink = self._emit_scene_mesh if self.needs_scene_mesh() else None
@@ -1069,6 +1159,7 @@ class FusionWindow(BodyWindow):
             return
         self.last_pose_estimate = None
         self.visual_pose_filter.reset()
+        self.scene_mesh_filter.reset()
         unavailable = self.sam_pose_runtime.note_unavailable(epoch, captured_ns, reason)
         if unavailable:
             self._render_dirty = True
@@ -1092,6 +1183,7 @@ class FusionWindow(BodyWindow):
         if self.sender() is self.pose_worker and epoch == self.vision_epoch and self.rgbd_pose_enabled.isChecked():
             if self.visual_pose_filter.stamp is None or captured_ns > self.visual_pose_filter.stamp:
                 self.visual_pose_filter.reset()
+                self.scene_mesh_filter.reset()
             vrm = getattr(self, 'vrm_preview', None)
             if vrm is not None and vrm.bridge.live_enabled:
                 vrm.bridge.interrupt_live("SAM 本帧无效 · 保持画面", captured_ns)
@@ -1198,6 +1290,10 @@ class FusionWindow(BodyWindow):
         self.vision_metadata=metadata
         self.vision_epoch=uuid.uuid4().hex
         self.last_pose_estimate = None
+        self.scene_mesh_filter.reset()
+        self.last_raw_mesh_frame = None
+        self.last_filtered_mesh_frame = None
+        self.last_mesh_frame = None
         self.sam_pose_runtime.invalidate('视觉来源已切换；请重新采集视觉参考')
         self.live_fusion.invalidate(f'视觉来源已切换为 {name}；需重新视觉标定')
         self._vision_changed=True

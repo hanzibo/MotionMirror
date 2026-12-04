@@ -18,6 +18,7 @@ from PySide6 import QtWidgets
 from optusbproj_ubuntu.fusion_gui import FusionWindow
 from optusbproj_ubuntu.studio_mesh_stage import (
     MeshFrame,
+    SceneMeshFilter,
     camera_vertices_to_stage,
     validate_mesh_frame,
 )
@@ -186,6 +187,160 @@ class StudioMeshStageTests(unittest.TestCase):
                 self.assertIsNone(worker.scene_mesh_sink)
             finally:
                 window.pose_worker = None
+                window.close()
+
+    def test_scene_mesh_filter_one_euro_and_visual_gate(self):
+        filt = SceneMeshFilter()
+        base = _sample_mesh_frame(model_kind="mhr", source="fab", cam_t=[0.0, 0.0, 2.0])
+        self.assertIsNone(filt.apply(base, mode="raw"))
+
+        # One Euro attenuates high-frequency vertex jitter while keeping raw frame immutable
+        one_euro_cfg = {"rotation": (True, 0.5, 0.0, 1.0), "translation": (True, 0.5, 0.0, 1.0)}
+        f0 = MeshFrame(
+            vertices=base.vertices.copy(),
+            faces=base.faces,
+            model_kind="mhr",
+            source="fab",
+            captured_mono_ns=1_000_000_000,
+            cam_t=np.array([0.0, 0.0, 2.0], dtype=np.float32),
+        )
+        out0 = filt.apply(f0, mode="one_euro", one_euro_settings=one_euro_cfg)
+        self.assertIsNotNone(out0)
+        self.assertEqual(out0.filter_mode, "one_euro")
+        np.testing.assert_allclose(out0.vertices, f0.vertices)
+
+        jittered_verts = base.vertices.copy()
+        jittered_verts[1, 0] += 0.10
+        f1 = MeshFrame(
+            vertices=jittered_verts,
+            faces=base.faces,
+            model_kind="mhr",
+            source="fab",
+            captured_mono_ns=1_033_333_333,
+            cam_t=np.array([0.10, 0.0, 2.0], dtype=np.float32),
+        )
+        out1 = filt.apply(f1, mode="one_euro", one_euro_settings=one_euro_cfg)
+        self.assertIsNotNone(out1)
+        self.assertEqual(out1.filter_mode, "one_euro")
+        # Filtered delta must be strictly smaller than raw 0.10m step
+        self.assertLess(abs(float(out1.vertices[1, 0] - f0.vertices[1, 0])), 0.05)
+        self.assertLess(abs(float(out1.cam_t[0] - f0.cam_t[0])), 0.05)
+        # Raw input frame remains untouched
+        self.assertAlmostEqual(float(f1.vertices[1, 0] - f0.vertices[1, 0]), 0.10, places=5)
+
+        # Visual gate mode attenuates jitter under static gates (0.0 across all 7 body parts)
+        studio_root = Path("/home/hzb/Work/sam3d-body-deploy")
+        studio_arg = str(studio_root) if (studio_root / "studio/body/temporal_stabilizer.py").is_file() else None
+        g0 = MeshFrame(
+            vertices=base.vertices.copy(),
+            faces=base.faces,
+            model_kind="mhr",
+            source="fab",
+            captured_mono_ns=2_000_000_000,
+            cam_t=np.array([0.0, 0.0, 2.0], dtype=np.float32),
+            visual_gates=np.zeros(7, dtype=np.float64),
+        )
+        g1 = MeshFrame(
+            vertices=jittered_verts.copy(),
+            faces=base.faces,
+            model_kind="mhr",
+            source="fab",
+            captured_mono_ns=2_033_333_333,
+            cam_t=np.array([0.08, 0.0, 2.0], dtype=np.float32),
+            visual_gates=np.zeros(7, dtype=np.float64),
+        )
+        vg0 = filt.apply(g0, mode="visual_gate", studio=studio_arg)
+        vg1 = filt.apply(g1, mode="visual_gate", studio=studio_arg)
+        self.assertIsNotNone(vg0)
+        self.assertIsNotNone(vg1)
+        self.assertEqual(vg1.filter_mode, "visual_gate")
+        self.assertLess(abs(float(vg1.vertices[1, 0] - g0.vertices[1, 0])), 0.05)
+
+    def test_viewport_hud_mesh_raw_vs_filtered_toggle_and_standalone_sync(self):
+        class FakeSource:
+            def seen_devices(self, max_age=3):
+                return {}
+
+            def seen_endpoints(self, max_age=3):
+                return {}
+
+            def poll_timed(self):
+                return []
+
+            def close(self):
+                pass
+
+        with TemporaryDirectory() as directory, patch.object(FusionWindow, "start_camera"):
+            window = FusionWindow(
+                FakeSource(), Path(directory) / "settings.json", {}, {}, camera_source="orbbec"
+            )
+            window.poll_timer.stop()
+            window.stats_timer.stop()
+            window.workspace_status_timer.stop()
+            try:
+                hud_btn = window.viewport_stage.mesh_filter_button
+                # Hidden in STL mode, shown in mesh / side_by_side modes
+                self.assertTrue(hud_btn.isHidden())
+                window.viewport_stage.display_mode_buttons["mesh"].click()
+                self.assertFalse(hud_btn.isHidden())
+
+                # Default visual_pose_filter is one_euro -> button enabled & checked
+                self.assertTrue(hud_btn.isEnabled())
+                self.assertTrue(hud_btn.isChecked())
+                self.assertEqual(hud_btn.text(), "网格：One Euro")
+
+                # Feed two frames with a step jump
+                f0 = _sample_mesh_frame(model_kind="mhr", source="fab")
+                f1_verts = f0.vertices.copy()
+                f1_verts[1, 0] += 0.20
+                f1 = MeshFrame(
+                    vertices=f1_verts,
+                    faces=f0.faces,
+                    model_kind="mhr",
+                    source="fab",
+                    captured_mono_ns=1_033_333_333,
+                )
+                window._on_scene_mesh_frame(f0)
+                window._on_scene_mesh_frame(f1)
+                self.assertEqual(window.last_mesh_frame.filter_mode, "one_euro")
+                self.assertIn("One Euro", window.viewport_stage.footer_left.text())
+                filtered_x = float(window.last_mesh_frame.vertices[1, 0])
+                self.assertLess(abs(filtered_x - float(f0.vertices[1, 0])), 0.19)
+
+                # Open standalone window and verify toggle stays synchronized
+                window.open_standalone_mesh_window()
+                standalone = window.standalone_mesh_window
+                self.assertTrue(standalone.filter_toggle_button.isChecked())
+                self.assertEqual(standalone.filter_toggle_button.text(), "网格：One Euro")
+
+                # Toggle off via main HUD -> instant switch to raw without waiting for next frame
+                hud_btn.click()
+                self.assertFalse(hud_btn.isChecked())
+                self.assertEqual(hud_btn.text(), "网格：原始预测")
+                self.assertFalse(standalone.filter_toggle_button.isChecked())
+                self.assertEqual(window.last_mesh_frame.filter_mode, "raw")
+                self.assertAlmostEqual(float(window.last_mesh_frame.vertices[1, 0]), float(f1.vertices[1, 0]), places=5)
+                self.assertIn("原始预测", window.viewport_stage.footer_left.text())
+
+                # Toggle back on via standalone window -> main HUD follows immediately
+                standalone.filter_toggle_button.click()
+                self.assertTrue(hud_btn.isChecked())
+                self.assertEqual(window.last_mesh_frame.filter_mode, "one_euro")
+
+                # Switch downstream filter mode to visual_gate -> label updates to 门控滤波
+                window.visual_pose_filter.configure({**window.visual_pose_filter.settings, "mode": "visual_gate"})
+                window.on_visual_filter_changed()
+                self.assertTrue(hud_btn.isEnabled())
+                self.assertEqual(hud_btn.text(), "网格：门控滤波")
+
+                # Switch downstream filter mode to raw -> button disabled and falls back to raw
+                window.visual_pose_filter.configure({**window.visual_pose_filter.settings, "mode": "raw"})
+                window.on_visual_filter_changed()
+                self.assertFalse(hud_btn.isEnabled())
+                self.assertFalse(hud_btn.isChecked())
+                self.assertEqual(hud_btn.text(), "网格：原始预测")
+                self.assertEqual(window.last_mesh_frame.filter_mode, "raw")
+            finally:
                 window.close()
 
 

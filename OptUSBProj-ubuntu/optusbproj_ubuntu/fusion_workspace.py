@@ -135,6 +135,8 @@ def visual_filter_controls(window):
             QtWidgets.QMessageBox.warning(window, '视觉姿态滤波', str(exc))
             return
         stage.configure(settings)
+        if hasattr(window, 'on_visual_filter_changed'):
+            window.on_visual_filter_changed()
         if mode_changed:
             window.last_pose_estimate = None
             window.sam_pose_runtime.invalidate('视觉滤波方案已切换，请重新采集参考')
@@ -158,6 +160,8 @@ def visual_filter_controls(window):
 
     apply.clicked.connect(save)
     defaults.clicked.connect(restore)
+    if hasattr(window, 'sync_mesh_filter_ui'):
+        window.sync_mesh_filter_ui()
     return body
 
 

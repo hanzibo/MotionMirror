@@ -262,6 +262,15 @@ class ViewportStage(QtWidgets.QFrame):
             hud_layout.addWidget(btn)
             self.display_mode_buttons[mode_key] = btn
 
+        self.mesh_filter_button = QtWidgets.QPushButton("网格：原始预测")
+        self.mesh_filter_button.setCheckable(True)
+        set_widget_role(self.mesh_filter_button, "hudChip")
+        self.mesh_filter_button.toggled.connect(self._sync_mesh_filter_from_hud)
+        hud_layout.addWidget(self.mesh_filter_button)
+        self.mesh_filter_button.setVisible(getattr(window, "viewport_display_mode", "stl") in ("mesh", "side_by_side"))
+        if hasattr(window, "mesh_filter_status"):
+            self.sync_mesh_filter_toggle(*window.mesh_filter_status())
+
         self.axes_button = QtWidgets.QPushButton("坐标轴 A")
         self.axes_button.setCheckable(True)
         self.axes_button.setChecked(window.axes_checkbox.isChecked())
@@ -380,10 +389,27 @@ class ViewportStage(QtWidgets.QFrame):
                 self.pip_preview._original = QtGui.QPixmap(source_pixmap)
                 self.pip_preview._rescale()
 
+    def _sync_mesh_filter_from_hud(self, checked: bool) -> None:
+        if hasattr(self.window_ref, "set_mesh_filter_display"):
+            self.window_ref.set_mesh_filter_display(checked)
+
+    def sync_mesh_filter_toggle(self, available: bool, active: bool, mode: str) -> None:
+        from .studio_mesh_stage import format_mesh_filter_toggle
+
+        text, tip = format_mesh_filter_toggle(available, active, mode)
+        with QtCore.QSignalBlocker(self.mesh_filter_button):
+            self.mesh_filter_button.setEnabled(bool(available))
+            self.mesh_filter_button.setChecked(bool(available and active))
+            self.mesh_filter_button.setText(text)
+            self.mesh_filter_button.setToolTip(tip)
+
     def sync_display_mode(self, mode: str) -> None:
         for key, button in self.display_mode_buttons.items():
             with QtCore.QSignalBlocker(button):
                 button.setChecked(key == mode)
+        self.mesh_filter_button.setVisible(mode in ("mesh", "side_by_side"))
+        if hasattr(self.window_ref, "mesh_filter_status"):
+            self.sync_mesh_filter_toggle(*self.window_ref.mesh_filter_status())
 
     def refresh_footer(self) -> None:
         window = self.window_ref
@@ -392,10 +418,11 @@ class ViewportStage(QtWidgets.QFrame):
         if mode in ("mesh", "side_by_side"):
             frame = getattr(window, "last_mesh_frame", None)
             if frame is not None:
-                from .studio_mesh_stage import MODEL_KIND_LABELS
+                from .studio_mesh_stage import MESH_FILTER_STATE_LABELS, MODEL_KIND_LABELS
                 src = MODEL_SOURCES.get(frame.source, frame.source.upper())
                 kind = MODEL_KIND_LABELS.get(frame.model_kind, frame.model_kind.upper())
-                parts.append(f"{src} {kind} · {len(frame.vertices):,} 顶点")
+                state = MESH_FILTER_STATE_LABELS.get(frame.filter_mode, "原始预测")
+                parts.append(f"{src} {kind} · {state} · {len(frame.vertices):,} 顶点")
             else:
                 parts.append("等待 MHR/SMPL 网格帧（请启动 SAM / InstantHMR / FAB）")
         timing = getattr(window, "_pose_timing_text", "")

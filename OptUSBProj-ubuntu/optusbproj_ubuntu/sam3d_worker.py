@@ -42,6 +42,19 @@ class SAM3DWorker(RGBDPoseWorker):
             self.visual_gate.apply(result, pose, bgr, (
                 selection, result.diagnostics['vision_epoch'], geometry), box)
 
+    def _mesh_gate_metadata(self, captured_mono_ns, pose, selection):
+        if selection[0] != 'visual_gate':
+            return {}
+        if self.visual_gate.last_stamp != captured_mono_ns or self.visual_gate.last_gates is None:
+            return {}
+        meta = {'visual_gates': self.visual_gate.last_gates.copy()}
+        if self.visual_gate.last_box is not None:
+            meta['bbox'] = self.visual_gate.last_box.copy()
+        kp2d = pose.get('pred_keypoints_2d')
+        if kp2d is not None:
+            meta['keypoints_2d'] = np.asarray(kp2d, dtype=np.float32).copy()
+        return meta
+
     def trace(self, stage, **values):
         if stage == 'prepare':self.last_timing = {}
         self.last_timing = dict(self.last_timing, stage=stage, stage_mono_ns=time.monotonic_ns(), **values)
@@ -259,6 +272,7 @@ class SAM3DWorker(RGBDPoseWorker):
                                     captured_mono_ns=frame.captured_mono_ns,
                                     cam_t=translation,
                                     vertices_in_camera_world=False,
+                                    **self._mesh_gate_metadata(frame.captured_mono_ns, pose, selection),
                                 ))
                             self.trace('mesh_submitted', mesh_prepare_ms=(time.monotonic()-began)*1000)
                         except Exception as exc:

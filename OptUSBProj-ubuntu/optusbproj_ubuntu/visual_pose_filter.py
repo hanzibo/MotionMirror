@@ -146,12 +146,16 @@ class VisualGate:
         self.filters = None
         self.key = None
         self.box = None
+        self.last_gates = None
+        self.last_stamp = None
+        self.last_box = None
 
     def reset(self):
         if self.filters is not None:
             for stage in self.filters:
                 stage.reset()
         self.key = self.box = None
+        self.last_gates = self.last_stamp = self.last_box = None
 
     def apply(self, estimate, pose, bgr, key, box=None):
         from .person_target import overlap
@@ -189,6 +193,9 @@ class VisualGate:
             points, external_gates=pose_filter.last_gates)
         if not all(np.isfinite(v).all() for v in (joints, rotations, camera, landmarks)):
             raise ValueError('视觉门控输出无效')
+        self.last_gates = np.asarray(pose_filter.last_gates, dtype=np.float64).copy()
+        self.last_stamp = stamp
+        self.last_box = box.copy()
         from .sam_visual_preview import JOINTS
 
         estimate.diagnostics['visual_pose_filter'] = dict(

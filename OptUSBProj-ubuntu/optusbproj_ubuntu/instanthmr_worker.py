@@ -219,6 +219,7 @@ class InstantHMRWorker(SAM3DWorker):
                                 captured_mono_ns=frame.captured_mono_ns,
                                 cam_t=translation,
                                 vertices_in_camera_world=False,
+                                **self._mesh_gate_metadata(frame.captured_mono_ns, pose, selection),
                             ))
                 except Exception:
                     pass

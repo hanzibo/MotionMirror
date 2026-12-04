@@ -72,7 +72,8 @@ def read_pose(event, job, folder, rgb_shape, expected_matrix):
     return pose
 
 
-def read_mesh(event, folder, faces_cache, pose, captured_mono_ns):
+def read_mesh(event, folder, faces_cache, pose, captured_mono_ns, *,
+              visual_gates=None, bbox=None, keypoints_2d=None):
     """Read on-demand FAB MHR/SMPL mesh frame with cached static topology."""
     mesh_raw = event.get('mesh_path')
     faces_raw = event.get('faces_path')
@@ -107,6 +108,9 @@ def read_mesh(event, folder, faces_cache, pose, captured_mono_ns):
         captured_mono_ns=int(captured_mono_ns),
         cam_t=np.asarray(pose['pred_cam_t'], dtype=np.float32).reshape(3).copy(),
         vertices_in_camera_world=False,
+        visual_gates=visual_gates,
+        bbox=bbox,
+        keypoints_2d=keypoints_2d,
     )
     validate_mesh_frame(frame)
     return frame
@@ -288,7 +292,10 @@ class FabWorker(SAM3DWorker):
                     self.publish_result(result, epoch)
             if scene_sink is not None and event.get('mesh_path'):
                 try:
-                    mesh_frame = read_mesh(event, output, faces_cache, pose, frame.captured_mono_ns)
+                    mesh_frame = read_mesh(
+                        event, output, faces_cache, pose, frame.captured_mono_ns,
+                        **self._mesh_gate_metadata(frame.captured_mono_ns, pose, selection),
+                    )
                     if mesh_frame is not None:
                         scene_sink(mesh_frame)
                 except (KeyError, ValueError, TypeError, OSError):

@@ -8,6 +8,9 @@ for low-latency live rendering across SAM, InstantHMR, and FAB backends.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib.util import module_from_spec, spec_from_file_location
+import math
+from pathlib import Path
 import time
 import weakref
 
@@ -22,6 +25,12 @@ from .ui_theme import current_theme_scheme, register_theme_listener, set_widget_
 MODEL_KIND_LABELS = {
     "mhr": "MHR 网格",
     "smpl": "SMPL 网格",
+}
+
+MESH_FILTER_STATE_LABELS = {
+    "raw": "原始预测",
+    "one_euro": "One Euro 滤波",
+    "visual_gate": "门控滤波",
 }
 
 MATERIAL_MODES = (
@@ -55,6 +64,254 @@ class MeshFrame:
     captured_mono_ns: int
     cam_t: np.ndarray | None = None  # optional (3,) float32 translation
     vertices_in_camera_world: bool = False  # True if vertices already include cam_t
+    filter_mode: str = "raw"  # "raw" | "one_euro" | "visual_gate"
+    visual_gates: np.ndarray | None = None  # optional (7,) per-part motion gates
+    bbox: np.ndarray | None = None  # optional (4,) xyxy box in undistorted image
+    keypoints_2d: np.ndarray | None = None  # optional (70, 2) 2D keypoints
+
+
+_STUDIO_MESH_STABILIZER_CACHE: dict[str, type] = {}
+
+
+def _load_mesh_stabilizer_cls(studio: str | Path | None):
+    if not studio:
+        return None
+    root = str(Path(studio).expanduser().resolve())
+    cached = _STUDIO_MESH_STABILIZER_CACHE.get(root)
+    if cached is not None:
+        return cached
+    module_path = Path(root) / "studio/body/temporal_stabilizer.py"
+    if not module_path.is_file():
+        return None
+    spec = spec_from_file_location("_wt901_studio_mesh_stabilizer", module_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    cls = getattr(module, "VisualGatedMeshStabilizer", None)
+    if cls is not None:
+        _STUDIO_MESH_STABILIZER_CACHE[root] = cls
+    return cls
+
+
+def _one_euro_alpha(cutoff_hz: np.ndarray | float, dt: float) -> np.ndarray | float:
+    tau = 1.0 / (2.0 * math.pi * np.maximum(cutoff_hz, 1e-4))
+    return 1.0 / (1.0 + tau / dt)
+
+
+class MeshOneEuroFilter:
+    """Causal vectorized One Euro filter for (N, 3) mesh vertices or (3,) translation."""
+
+    def __init__(self, max_gap_s: float = 0.5) -> None:
+        self.max_gap_s = float(max_gap_s)
+        self.reset()
+
+    def reset(self) -> None:
+        self._stamp: float | None = None
+        self._prev_raw: np.ndarray | None = None
+        self._prev_filtered: np.ndarray | None = None
+        self._prev_deriv: np.ndarray | None = None
+
+    def step(
+        self,
+        values: np.ndarray,
+        timestamp_s: float,
+        *,
+        min_cutoff: float,
+        beta: float,
+        d_cutoff: float,
+    ) -> np.ndarray:
+        raw = np.asarray(values, dtype=np.float32)
+        ts = float(timestamp_s)
+        if (
+            self._stamp is None
+            or self._prev_raw is None
+            or self._prev_filtered is None
+            or self._prev_deriv is None
+            or self._prev_raw.shape != raw.shape
+            or not (0.0 < ts - self._stamp <= self.max_gap_s)
+        ):
+            self._stamp = ts
+            self._prev_raw = raw.copy()
+            self._prev_filtered = raw.copy()
+            self._prev_deriv = np.zeros_like(raw, dtype=np.float32)
+            return raw.copy()
+
+        dt = max(ts - self._stamp, 1e-4)
+        deriv = (raw - self._prev_raw) / dt
+        a_d = float(_one_euro_alpha(float(d_cutoff), dt))
+        dx_hat = self._prev_deriv + a_d * (deriv - self._prev_deriv)
+
+        if raw.ndim == 2:
+            speed = np.linalg.norm(dx_hat, axis=-1, keepdims=True)
+        else:
+            speed = float(np.linalg.norm(dx_hat))
+        cutoff = float(min_cutoff) + float(beta) * speed
+        a = _one_euro_alpha(cutoff, dt)
+        filtered = (self._prev_filtered + a * (raw - self._prev_filtered)).astype(np.float32, copy=False)
+
+        self._stamp = ts
+        self._prev_raw = raw.copy()
+        self._prev_filtered = filtered.copy()
+        self._prev_deriv = dx_hat.astype(np.float32, copy=False)
+        return filtered
+
+
+class SceneMeshFilter:
+    """Read-only display filter mirroring WT901's active One Euro or Visual Gate v2 mode."""
+
+    def __init__(self) -> None:
+        self._vertex_one_euro = MeshOneEuroFilter()
+        self._cam_one_euro = MeshOneEuroFilter()
+        self._gate_stabilizer = None
+        self._gate_studio: str | None = None
+        self._stream_sig: tuple | None = None
+
+    def reset(self) -> None:
+        self._vertex_one_euro.reset()
+        self._cam_one_euro.reset()
+        if self._gate_stabilizer is not None:
+            self._gate_stabilizer.reset()
+        self._stream_sig = None
+
+    def apply(
+        self,
+        frame: MeshFrame,
+        *,
+        mode: str,
+        one_euro_settings: dict | None = None,
+        studio: str | Path | None = None,
+    ) -> MeshFrame | None:
+        if mode not in ("one_euro", "visual_gate"):
+            if self._stream_sig is not None:
+                self.reset()
+            return None
+
+        verts, faces = validate_mesh_frame(frame)
+        sig = (mode, frame.source, frame.model_kind, len(verts), bool(frame.vertices_in_camera_world))
+        if sig != self._stream_sig:
+            self.reset()
+            self._stream_sig = sig
+
+        ts = float(frame.captured_mono_ns) / 1e9
+        cam_t = None
+        if frame.cam_t is not None:
+            c = np.asarray(frame.cam_t, dtype=np.float32).reshape(3)
+            if np.isfinite(c).all():
+                cam_t = c
+
+        if mode == "one_euro":
+            cfg = one_euro_settings or {}
+            rot_cfg = cfg.get("rotation", (True, 1.5, 5.0, 1.0))
+            trans_cfg = cfg.get("translation", (False, 1.5, 5.0, 1.0))
+            rot_on = bool(rot_cfg[0])
+            trans_on = bool(trans_cfg[0])
+            if not rot_on and not trans_on:
+                return None
+            if rot_on:
+                v_out = self._vertex_one_euro.step(
+                    verts, ts,
+                    min_cutoff=float(rot_cfg[1]),
+                    beta=float(rot_cfg[2]),
+                    d_cutoff=float(rot_cfg[3]),
+                )
+            else:
+                self._vertex_one_euro.reset()
+                v_out = verts.copy()
+            if trans_on and cam_t is not None:
+                c_out = self._cam_one_euro.step(
+                    cam_t, ts,
+                    min_cutoff=float(trans_cfg[1]),
+                    beta=float(trans_cfg[2]),
+                    d_cutoff=float(trans_cfg[3]),
+                )
+            else:
+                self._cam_one_euro.reset()
+                c_out = None if cam_t is None else cam_t.copy()
+            return MeshFrame(
+                vertices=np.ascontiguousarray(v_out, dtype=np.float32),
+                faces=faces,
+                model_kind=frame.model_kind,
+                source=frame.source,
+                captured_mono_ns=frame.captured_mono_ns,
+                cam_t=None if c_out is None else np.ascontiguousarray(c_out, dtype=np.float32),
+                vertices_in_camera_world=frame.vertices_in_camera_world,
+                filter_mode="one_euro",
+                visual_gates=frame.visual_gates,
+                bbox=frame.bbox,
+                keypoints_2d=frame.keypoints_2d,
+            )
+
+        # mode == "visual_gate"
+        studio_key = str(Path(studio).expanduser().resolve()) if studio else None
+        if self._gate_stabilizer is None or self._gate_studio != studio_key:
+            cls = _load_mesh_stabilizer_cls(studio_key)
+            self._gate_stabilizer = cls() if cls is not None else None
+            self._gate_studio = studio_key
+        if self._gate_stabilizer is not None:
+            v_f, c_f = self._gate_stabilizer.step(
+                None,
+                verts,
+                cam_t,
+                frame.bbox,
+                ts,
+                frame.keypoints_2d,
+                external_gates=frame.visual_gates,
+            )
+            if np.isfinite(v_f).all() and (c_f is None or np.isfinite(c_f).all()):
+                return MeshFrame(
+                    vertices=np.ascontiguousarray(v_f, dtype=np.float32),
+                    faces=faces,
+                    model_kind=frame.model_kind,
+                    source=frame.source,
+                    captured_mono_ns=frame.captured_mono_ns,
+                    cam_t=None if c_f is None else np.ascontiguousarray(c_f, dtype=np.float32).reshape(3),
+                    vertices_in_camera_world=frame.vertices_in_camera_world,
+                    filter_mode="visual_gate",
+                    visual_gates=frame.visual_gates,
+                    bbox=frame.bbox,
+                    keypoints_2d=frame.keypoints_2d,
+                )
+
+        # Graceful fallback when upstream temporal_stabilizer is unavailable
+        v_out = self._vertex_one_euro.step(verts, ts, min_cutoff=1.0, beta=4.0, d_cutoff=1.0)
+        c_out = (
+            self._cam_one_euro.step(cam_t, ts, min_cutoff=1.0, beta=4.0, d_cutoff=1.0)
+            if cam_t is not None else None
+        )
+        return MeshFrame(
+            vertices=np.ascontiguousarray(v_out, dtype=np.float32),
+            faces=faces,
+            model_kind=frame.model_kind,
+            source=frame.source,
+            captured_mono_ns=frame.captured_mono_ns,
+            cam_t=None if c_out is None else np.ascontiguousarray(c_out, dtype=np.float32),
+            vertices_in_camera_world=frame.vertices_in_camera_world,
+            filter_mode="visual_gate",
+            visual_gates=frame.visual_gates,
+            bbox=frame.bbox,
+            keypoints_2d=frame.keypoints_2d,
+        )
+
+
+def format_mesh_filter_toggle(available: bool, active: bool, mode: str) -> tuple[str, str]:
+    """Return (button_text, tooltip) for the viewport raw-vs-filtered mesh toggle."""
+    if not available:
+        return (
+            "网格：原始预测",
+            "当前下游视觉姿态滤波为“原始姿态”；在右侧“视觉观测 → 视觉姿态滤波”开启 One Euro 或视觉门控 v2 后，可在此一键切换网格原始预测态与滤波态。",
+        )
+    if active:
+        label = "网格：门控滤波" if mode == "visual_gate" else "网格：One Euro"
+        return (
+            label,
+            "当前 3D 网格显示下游滤波后状态；点击切换为视觉模型预测原始状态（实时对照防抖效果）。",
+        )
+    active_name = "视觉门控 v2" if mode == "visual_gate" else "One Euro"
+    return (
+        "网格：原始预测",
+        f"当前 3D 网格显示视觉模型原始预测状态；点击切换为 {active_name} 滤波状态。",
+    )
 
 
 def validate_mesh_frame(frame: MeshFrame) -> tuple[np.ndarray, np.ndarray]:
@@ -288,6 +545,12 @@ class StandaloneMeshWindow(QtWidgets.QDialog):
 
         hud_layout.addStretch(1)
 
+        self.filter_toggle_button = QtWidgets.QPushButton("网格：原始预测")
+        self.filter_toggle_button.setCheckable(True)
+        set_widget_role(self.filter_toggle_button, "hudChip")
+        self.filter_toggle_button.toggled.connect(self._on_filter_toggled)
+        hud_layout.addWidget(self.filter_toggle_button)
+
         self.material_combo = QtWidgets.QComboBox()
         for value, label in MATERIAL_MODES:
             self.material_combo.addItem(label, value)
@@ -344,6 +607,18 @@ class StandaloneMeshWindow(QtWidgets.QDialog):
         self.plotter.reset_camera()
         self.plotter.render()
 
+    def _on_filter_toggled(self, checked: bool) -> None:
+        if hasattr(self.owner, "set_mesh_filter_display"):
+            self.owner.set_mesh_filter_display(checked)
+
+    def sync_filter_toggle(self, available: bool, active: bool, mode: str) -> None:
+        text, tip = format_mesh_filter_toggle(available, active, mode)
+        with QtCore.QSignalBlocker(self.filter_toggle_button):
+            self.filter_toggle_button.setEnabled(bool(available))
+            self.filter_toggle_button.setChecked(bool(available and active))
+            self.filter_toggle_button.setText(text)
+            self.filter_toggle_button.setToolTip(tip)
+
     def consume_frame(self, frame: MeshFrame) -> None:
         try:
             self.stage_actor.update_frame(frame, render=self.isVisible())
@@ -352,9 +627,10 @@ class StandaloneMeshWindow(QtWidgets.QDialog):
             return
         src = MODEL_SOURCES.get(frame.source, frame.source.upper())
         kind = MODEL_KIND_LABELS.get(frame.model_kind, frame.model_kind.upper())
+        state = MESH_FILTER_STATE_LABELS.get(frame.filter_mode, "原始预测")
         mode = "相机位移" if not self.stage_actor.grounded else "原地贴地"
         self.status_label.setText(
-            f"{src} · {kind} · {len(frame.vertices):,} 顶点 / {len(frame.faces):,} 面 · "
+            f"{src} · {kind} · {state} · {len(frame.vertices):,} 顶点 / {len(frame.faces):,} 面 · "
             f"{mode} · 更新 {self.stage_actor.last_update_ms:.1f} ms"
         )
 
