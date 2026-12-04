@@ -8,7 +8,7 @@ from unittest import TestCase
 import numpy as np
 from PySide6.QtCore import QObject
 
-from optusbproj_ubuntu.fab_worker import FIELDS, FORMAT, STREAM, check_ready, read_pose
+from optusbproj_ubuntu.fab_worker import FIELDS, FORMAT, STREAM, check_ready, read_mesh, read_pose
 from optusbproj_ubuntu.rgbd_pose import RGBDPoseEstimate
 from optusbproj_ubuntu.roarm_retarget import WristFollower, shoulder_relative_points
 from optusbproj_ubuntu.sam3d_observation import observation_from_pose
@@ -106,3 +106,46 @@ class FabTests(TestCase):
         visual.note_unavailable(visual.epoch, estimate.captured_mono_ns+1, '多人入镜')
         with self.assertRaisesRegex(SamFrameUnavailable, '多人入镜'):
             runtime.sample(('left',), ('left',), now=now, allow_fab=True)
+
+    def test_fab_on_demand_mesh_contract_and_static_faces_cache(self):
+        pose = {name: np.zeros(shape, np.float32) for name, shape in FIELDS.items()}
+        pose['pred_global_rots'][:] = np.eye(3)
+        pose['pred_cam_t'][:] = [0.15, -0.05, 2.4]
+        with TemporaryDirectory() as directory:
+            folder = Path(directory).resolve()
+            faces_cache = {}
+            for kind, n_verts, n_faces in (('mhr', 12, 8), ('smpl', 9, 6)):
+                v_path = folder / f'mesh_{kind}_000001_1_p00.npy'
+                f_path = folder / f'faces_mesh_{kind}.npy'
+                verts = np.linspace(-0.5, 0.5, n_verts * 3, dtype=np.float32).reshape(n_verts, 3)
+                faces = np.arange(n_faces * 3, dtype=np.uint32).reshape(n_faces, 3) % n_verts
+                np.save(v_path, verts)
+                np.save(f_path, faces)
+                event = dict(
+                    mesh_path=str(v_path),
+                    faces_path=str(f_path),
+                    mesh_kind=kind,
+                    mesh_includes_cam_t=False,
+                    mesh_coordinate_frame='opencv_camera_local_m',
+                )
+                frame = read_mesh(event, folder, faces_cache, pose, 123456)
+                self.assertEqual(frame.model_kind, kind)
+                self.assertEqual(frame.source, 'fab')
+                self.assertFalse(frame.vertices_in_camera_world)
+                np.testing.assert_allclose(frame.cam_t, pose['pred_cam_t'])
+                self.assertIn(str(f_path), faces_cache)
+                # Remove faces file after first frame to prove static cache reuse
+                f_path.unlink()
+                frame2 = read_mesh(event, folder, faces_cache, pose, 123457)
+                self.assertEqual(frame2.faces.shape, (n_faces, 3))
+
+            # Absent mesh_path returns None (include_mesh=False path)
+            self.assertIsNone(read_mesh({'mesh_path': None, 'faces_path': None}, folder, faces_cache, pose, 1))
+
+            # Wrong translation convention or escaped path must be rejected
+            with self.assertRaisesRegex(ValueError, '平移约定'):
+                read_mesh(
+                    dict(mesh_path=str(v_path), faces_path=str(folder / 'faces_mesh_smpl.npy'),
+                         mesh_kind='smpl', mesh_includes_cam_t=True),
+                    folder, faces_cache, pose, 2,
+                )

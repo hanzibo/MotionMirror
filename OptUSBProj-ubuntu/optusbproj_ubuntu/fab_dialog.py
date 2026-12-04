@@ -23,17 +23,24 @@ class FabDialog(QtWidgets.QDialog):
         self.warmup = QtWidgets.QSpinBox()
         self.warmup.setRange(0, 20)
         self.warmup.setValue(config.get('warmup', 3))
+        self.mesh_mode = QtWidgets.QComboBox()
+        self.mesh_mode.addItem('MHR 原生网格（推荐 · 零拟合开销）', ('mhr', False))
+        self.mesh_mode.addItem('SMPL 拟合网格（开启 --fit，支持 MHR / SMPL）', ('smpl', True))
+        prev_pair = (config.get('mesh_kind', 'mhr'), bool(config.get('fit', False)))
+        self.mesh_mode.setCurrentIndex(max(0, self.mesh_mode.findData(prev_pair)))
+        self.mesh_mode.setToolTip('仅在打开 3D 网格视图时按需传输顶点；关闭网格视图时均零额外耗时。')
         form = QtWidgets.QFormLayout(self)
         form.addRow('Studio 源码目录', self.studio)
         form.addRow('模型', self.model)
         form.addRow('人体网络', self.execution)
+        form.addRow('3D 网格类型', self.mesh_mode)
         form.addRow('预热次数', self.warmup)
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Cancel)
         buttons.addButton('应用并预热', QtWidgets.QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.accepted.connect(self._apply)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
-        self.resize(480, self.sizeHint().height())
+        self.resize(500, self.sizeHint().height())
 
     def _apply(self):
         studio = Path(self.studio.text().strip()).expanduser().resolve()
@@ -41,7 +48,9 @@ class FabDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, 'FAB 配置', 'Studio 目录中找不到 studio_paths.py')
             return
         model, execution, warmup = self.model.currentData(), self.execution.currentData(), self.warmup.value()
+        mesh_kind, fit = self.mesh_mode.currentData()
+        sig_suffix = '-smpl' if fit else ''
         self.settings = dict(studio=str(studio), backend='fab', model=model,
-            imgsz=512, signature=f'{model}-{execution}-mhr127-v1',
-            config=dict(model=model, execution=execution, warmup=warmup))
+            imgsz=512, signature=f'{model}-{execution}-mhr127-v1{sig_suffix}',
+            config=dict(model=model, execution=execution, warmup=warmup, fit=fit, mesh_kind=mesh_kind))
         self.accept()

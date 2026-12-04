@@ -72,6 +72,46 @@ def read_pose(event, job, folder, rgb_shape, expected_matrix):
     return pose
 
 
+def read_mesh(event, folder, faces_cache, pose, captured_mono_ns):
+    """Read on-demand FAB MHR/SMPL mesh frame with cached static topology."""
+    mesh_raw = event.get('mesh_path')
+    faces_raw = event.get('faces_path')
+    mesh_kind = event.get('mesh_kind')
+    if not mesh_raw or not faces_raw:
+        return None
+    if mesh_kind not in ('mhr', 'smpl'):
+        raise ValueError(f'FAB 网格类型无效：{mesh_kind}')
+    if event.get('mesh_includes_cam_t') is not False:
+        raise ValueError('FAB 网格平移约定不匹配')
+    coord = event.get('mesh_coordinate_frame')
+    if coord is not None and coord != 'opencv_camera_local_m':
+        raise ValueError(f'FAB 网格坐标系不受支持：{coord}')
+    mesh_path = Path(mesh_raw).resolve()
+    faces_path = Path(faces_raw).resolve()
+    if mesh_path.parent != folder or mesh_path.suffix != '.npy':
+        raise ValueError('FAB 网格顶点路径超出本次会话目录')
+    if faces_path.parent != folder or faces_path.suffix != '.npy':
+        raise ValueError('FAB 网格拓扑路径超出本次会话目录')
+    vertices = np.ascontiguousarray(np.load(mesh_path, allow_pickle=False), dtype=np.float32)
+    faces_key = str(faces_path)
+    faces = faces_cache.get(faces_key)
+    if faces is None:
+        faces = np.ascontiguousarray(np.load(faces_path, allow_pickle=False), dtype=np.uint32)
+        faces_cache[faces_key] = faces
+    from .studio_mesh_stage import MeshFrame, validate_mesh_frame
+    frame = MeshFrame(
+        vertices=vertices,
+        faces=faces,
+        model_kind=mesh_kind,
+        source='fab',
+        captured_mono_ns=int(captured_mono_ns),
+        cam_t=np.asarray(pose['pred_cam_t'], dtype=np.float32).reshape(3).copy(),
+        vertices_in_camera_world=False,
+    )
+    validate_mesh_frame(frame)
+    return frame
+
+
 class FabWorker(SAM3DWorker):
     def __init__(self, parent=None, *, settings, **kwargs):
         super().__init__(parent, settings=settings, **kwargs)
@@ -85,9 +125,10 @@ class FabWorker(SAM3DWorker):
     def run(self):
         studio = Path(self.settings['studio'])
         config = self.settings['config']
+        fit_flag = '--fit' if config.get('fit') else '--no-fit'
         command = [sys.executable, '-u', str(studio / 'studio_paths.py'), '--launch', 'fab',
                    '--model', config['model'], '--execution', config['execution'],
-                   '--no-fit', '--max-people', '1', '--warmup', str(config['warmup'])]
+                   fit_flag, '--max-people', '1', '--warmup', str(config['warmup'])]
         events = queue.Queue()
         logs = deque(maxlen=12)
         proc = reader = None
@@ -168,6 +209,10 @@ class FabWorker(SAM3DWorker):
         rgb_path = folder / 'image.rgb'
         output = folder / 'pose'
         undistort = Undistorter()
+        faces_cache = {}
+        supports_mesh = bool((self.runtime_info or {}).get('supports_mesh'))
+        supported_kinds = tuple((self.runtime_info or {}).get('mesh_kinds') or ())
+        preferred_kind = self.settings.get('config', {}).get('mesh_kind', 'mhr')
         index = 0
         while self._running:
             with self._condition:
@@ -191,8 +236,13 @@ class FabWorker(SAM3DWorker):
                 distortion = distortion_coefficients(frame.calibration['color_distortion'])
                 rgb = undistort.apply(frame.frame_rgb, k, distortion)
                 rgb.tofile(rgb_path)
+                scene_sink = self.scene_mesh_sink
                 request = dict(type='stream', job=job, stream_format=STREAM, output=str(output),
                                raw_rgb=str(rgb_path), shape=rgb.shape, matrix=k.tolist())
+                if scene_sink is not None and supports_mesh and supported_kinds:
+                    chosen_kind = preferred_kind if preferred_kind in supported_kinds else supported_kinds[0]
+                    request['include_mesh'] = True
+                    request['mesh_kind'] = chosen_kind
                 sent = time.monotonic_ns()
                 proc.stdin.write(json.dumps(request) + '\n')
                 proc.stdin.flush()
@@ -234,3 +284,10 @@ class FabWorker(SAM3DWorker):
             with self._condition:
                 if stream_id == self.stream_id:
                     self.publish_result(result, epoch)
+            if scene_sink is not None and event.get('mesh_path'):
+                try:
+                    mesh_frame = read_mesh(event, output, faces_cache, pose, frame.captured_mono_ns)
+                    if mesh_frame is not None:
+                        scene_sink(mesh_frame)
+                except (KeyError, ValueError, TypeError, OSError):
+                    pass
