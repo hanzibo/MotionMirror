@@ -37,6 +37,8 @@ from .calibration_trace import trace_stage
 
 
 class FusionWindow(BodyWindow):
+    _scene_mesh_signal = QtCore.Signal(object)
+
     def __init__(self, source: object, settings_path: Path,
                  assignments: dict[str, str], axis_mappings: dict,
                  *, camera_index: int = 0, backend: str = "rtmw3d",
@@ -98,6 +100,12 @@ class FusionWindow(BodyWindow):
         self._pose_timing_text = ""
         self._last_pose_observation_ns = None
         self.mesh_client = None
+        self.viewport_display_mode = 'stl'
+        from .studio_mesh_stage import MeshStageActor
+        self.mesh_stage_actor = MeshStageActor(self.plotter)
+        self.standalone_mesh_window = None
+        self.last_mesh_frame = None
+        self._scene_mesh_signal.connect(self._on_scene_mesh_frame)
         self.palm_visual_dialog = None
         self._bridge_skipped_start = 0
         self.rgbd_timer = QtCore.QTimer(self)
@@ -644,8 +652,17 @@ class FusionWindow(BodyWindow):
                     status = status or "等待有效视觉姿态"
                 bridge.publish(vrm_source, None if status else matrices, status, expires)
             if matrices is not None:
+                display_mode = getattr(self, 'viewport_display_mode', 'stl')
+                stl_visible = display_mode != 'mesh'
+                axes_on = stl_visible and (not hasattr(self, 'axes_checkbox') or self.axes_checkbox.isChecked())
+                offset = np.eye(4)
+                offset[1, 3] = -0.60 if display_mode == 'side_by_side' else 0.0
                 for actor, axis, matrix in zip(self.actors, self.axis_actors, matrices):
-                    actor.user_matrix=matrix; axis.user_matrix=matrix
+                    positioned = offset @ matrix if display_mode == 'side_by_side' else matrix
+                    actor.user_matrix = positioned
+                    axis.user_matrix = positioned
+                    actor.SetVisibility(stl_visible)
+                    axis.SetVisibility(axes_on)
                 self.plotter.render()
             self._render_dirty=False; self._last_render=time.monotonic()
             return
@@ -671,10 +688,21 @@ class FusionWindow(BodyWindow):
             self._last_render = time.monotonic()
             return
         if getattr(self, "candidate_engine", None) is None:
-            if imu_matrices is None:
-                super()._render_pose()
-            else:
-                self._body_view._render_pose(imu_matrices)
+            display_mode = getattr(self, 'viewport_display_mode', 'stl')
+            stl_visible = display_mode != 'mesh'
+            axes_on = stl_visible and (not hasattr(self, 'axes_checkbox') or self.axes_checkbox.isChecked())
+            matrices = self.engine.transforms() if imu_matrices is None else imu_matrices
+            offset = np.eye(4)
+            offset[1, 3] = -0.60 if display_mode == 'side_by_side' else 0.0
+            for actor, axis, matrix in zip(self.actors, self.axis_actors, matrices):
+                positioned = offset @ matrix if display_mode == 'side_by_side' else matrix
+                actor.user_matrix = positioned
+                axis.user_matrix = positioned
+                actor.SetVisibility(stl_visible)
+                axis.SetVisibility(axes_on)
+            self.plotter.render()
+            self._render_dirty = False
+            self._last_render = time.monotonic()
             return
         spacing = 1.0 if self.visual_wearing_candidates else .8
         for actors, axis_actors, engine, offset_y in (
@@ -921,17 +949,95 @@ class FusionWindow(BodyWindow):
         self.live_fusion.invalidate('视觉来源已切换；需重新视觉标定')
         self._vision_changed=True
 
+    def _toggle_axes(self, visible: bool) -> None:
+        show = bool(visible) and getattr(self, 'viewport_display_mode', 'stl') != 'mesh'
+        for actor in self.axis_actors:
+            actor.SetVisibility(show)
+        self._render_dirty = True
+
+    def needs_scene_mesh(self) -> bool:
+        standalone = getattr(self, 'standalone_mesh_window', None)
+        return (
+            self.viewport_display_mode in ('mesh', 'side_by_side')
+            or (standalone is not None and standalone.isVisible())
+        )
+
+    def _emit_scene_mesh(self, frame) -> None:
+        self._scene_mesh_signal.emit(frame)
+
+    def sync_scene_mesh_sink(self) -> None:
+        worker = getattr(self, 'pose_worker', None)
+        if worker is not None and hasattr(worker, 'scene_mesh_sink'):
+            worker.scene_mesh_sink = self._emit_scene_mesh if self.needs_scene_mesh() else None
+
+    def set_viewport_display_mode(self, mode: str) -> None:
+        if mode not in ('stl', 'mesh', 'side_by_side'):
+            return
+        if mode != 'stl' and getattr(self, '_live_compare_enabled', False):
+            self.live_compare_checkbox.setChecked(False)
+        self.viewport_display_mode = mode
+        show_stl = mode != 'mesh'
+        show_mesh = mode != 'stl'
+        for actor, axis in zip(self.actors, self.axis_actors):
+            actor.SetVisibility(show_stl)
+            axis.SetVisibility(show_stl and self.axes_checkbox.isChecked())
+        self.mesh_stage_actor.set_y_offset(0.60 if mode == 'side_by_side' else 0.0, render=False)
+        self.mesh_stage_actor.set_visible(show_mesh, render=False)
+        if show_mesh and self.last_mesh_frame is not None:
+            try:
+                self.mesh_stage_actor.update_frame(self.last_mesh_frame, render=False)
+            except ValueError:
+                pass
+        self.sync_scene_mesh_sink()
+        stage = getattr(self, 'viewport_stage', None)
+        if stage is not None:
+            stage.sync_display_mode(mode)
+            stage.refresh_footer()
+        self._render_dirty = True
+        self._render_pose()
+
+    def open_standalone_mesh_window(self) -> None:
+        if self.standalone_mesh_window is None:
+            from .studio_mesh_stage import StandaloneMeshWindow
+            dialog = StandaloneMeshWindow(self)
+            dialog.visibility_changed.connect(lambda _visible: self.sync_scene_mesh_sink())
+            self.standalone_mesh_window = dialog
+        self.standalone_mesh_window.show()
+        self.standalone_mesh_window.raise_()
+        self.standalone_mesh_window.activateWindow()
+        self.sync_scene_mesh_sink()
+        if self.last_mesh_frame is not None:
+            self.standalone_mesh_window.consume_frame(self.last_mesh_frame)
+
+    @QtCore.Slot(object)
+    def _on_scene_mesh_frame(self, frame) -> None:
+        self.last_mesh_frame = frame
+        if self.viewport_display_mode in ('mesh', 'side_by_side'):
+            try:
+                self.mesh_stage_actor.update_frame(frame, render=True)
+            except ValueError:
+                pass
+        standalone = self.standalone_mesh_window
+        if standalone is not None and standalone.isVisible():
+            standalone.consume_frame(frame)
+        stage = getattr(self, 'viewport_stage', None)
+        if stage is not None:
+            stage.refresh_footer()
+
     def _make_pose_worker(self, *args, **kwargs):
+        mesh_sink = self._emit_scene_mesh if self.needs_scene_mesh() else None
         if self.vision_metadata.get('backend') == 'fab':
             from .fab_worker import FabWorker
             worker = FabWorker(*args, settings=self.vision_metadata, **kwargs)
             worker.filter_selection = lambda: self.visual_pose_filter.selection
+            worker.scene_mesh_sink = mesh_sink
             worker.frame_unavailable.connect(self._preview_frame_unavailable)
             return worker
         if self._using_instanthmr():
             from .instanthmr_worker import InstantHMRWorker
             worker = InstantHMRWorker(*args, settings=self.vision_metadata, **kwargs)
             worker.filter_selection = lambda: self.visual_pose_filter.selection
+            worker.scene_mesh_sink = mesh_sink
             worker.frame_unavailable.connect(self._preview_frame_unavailable)
             return worker
         if self.sam_settings is not None and self.sam_source.isChecked():
@@ -939,6 +1045,7 @@ class FusionWindow(BodyWindow):
             worker = SAM3DWorker(*args,settings=self.sam_settings,**kwargs)
             worker.filter_selection = lambda: self.visual_pose_filter.selection
             worker.mesh_sink = self.mesh_client.submit if self.mesh_client is not None else None
+            worker.scene_mesh_sink = mesh_sink
             worker.diagnostic_sink = self._sam_diagnostic
             worker.frame_unavailable.connect(self._sam_frame_unavailable)
             return worker
@@ -1584,6 +1691,10 @@ class FusionWindow(BodyWindow):
         if getattr(self, 'vrm_preview', None) is not None:
             self.vrm_preview.close()
         if getattr(self,'sam_stl_window',None) is not None:self.sam_stl_window.close()
+        if getattr(self, 'standalone_mesh_window', None) is not None:
+            self.standalone_mesh_window.hide()
+            self.standalone_mesh_window.deleteLater()
+            self.standalone_mesh_window = None
         self.sam_mesh_enabled.setChecked(False)
         if self.mesh_client is not None and not self.mesh_client.wait(2000):
             self.statusBar().showMessage('网格显示正在退出，请稍后关闭')

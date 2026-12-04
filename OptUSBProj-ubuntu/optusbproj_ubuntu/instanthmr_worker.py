@@ -201,3 +201,24 @@ class InstantHMRWorker(SAM3DWorker):
             with self._condition:
                 if stream_id == self.stream_id:
                     self.publish_result(result, epoch)
+            scene_sink = self.scene_mesh_sink
+            if scene_sink is not None:
+                try:
+                    with np.load(path, allow_pickle=False) as data:
+                        if 'pred_vertices' in data and 'faces' in data:
+                            local_vertices = np.asarray(data['pred_vertices'], dtype=np.float32).copy()
+                            translation = (np.asarray(data['pred_cam_t'], dtype=np.float32).reshape(3).copy()
+                                           if 'pred_cam_t' in data else None)
+                            faces = np.asarray(data['faces'], dtype=np.uint32).copy()
+                            from .studio_mesh_stage import MeshFrame
+                            scene_sink(MeshFrame(
+                                vertices=local_vertices,
+                                faces=faces,
+                                model_kind='mhr',
+                                source='instanthmr',
+                                captured_mono_ns=frame.captured_mono_ns,
+                                cam_t=translation,
+                                vertices_in_camera_world=False,
+                            ))
+                except Exception:
+                    pass

@@ -29,6 +29,7 @@ class SAM3DWorker(RGBDPoseWorker):
         self.settings = settings
         self.process = None
         self.mesh_sink = None
+        self.scene_mesh_sink = None
         self.diagnostic_sink = None
         self.last_timing = {}
         self.runtime_info = {}
@@ -235,18 +236,30 @@ class SAM3DWorker(RGBDPoseWorker):
                     self.trace('published', completed_mono_ns=result.completed_mono_ns,
                                published_mono_ns=time.monotonic_ns())
                     sink = self.mesh_sink
-                    if sink is not None:
+                    scene_sink = self.scene_mesh_sink
+                    if sink is not None or scene_sink is not None:
                         # Publish control observation first. Read mesh only on demand,
                         # and copy it before the next job overwrites mesh.npz.
                         began = time.monotonic()
                         try:
                             with np.load(Path(folder)/'mesh.npz',allow_pickle=False) as data:
-                                vertices = np.asarray(data['pred_vertices'],dtype=np.float32).copy()
-                                translation = np.asarray(data['pred_cam_t'],dtype=np.float32).reshape(3)
-                                vertices += translation
+                                local_vertices = np.asarray(data['pred_vertices'],dtype=np.float32).copy()
+                                translation = np.asarray(data['pred_cam_t'],dtype=np.float32).reshape(3).copy()
                                 faces = np.asarray(data['faces'],dtype=np.uint32).copy()
-                            sink(dict(rgb=rgb,vertices=vertices,faces=faces,k=k,
-                                      captured_mono_ns=frame.captured_mono_ns))
+                            if sink is not None:
+                                sink(dict(rgb=rgb,vertices=local_vertices + translation,faces=faces,k=k,
+                                          captured_mono_ns=frame.captured_mono_ns))
+                            if scene_sink is not None:
+                                from .studio_mesh_stage import MeshFrame
+                                scene_sink(MeshFrame(
+                                    vertices=local_vertices,
+                                    faces=faces,
+                                    model_kind='mhr',
+                                    source='sam3d',
+                                    captured_mono_ns=frame.captured_mono_ns,
+                                    cam_t=translation,
+                                    vertices_in_camera_world=False,
+                                ))
                             self.trace('mesh_submitted', mesh_prepare_ms=(time.monotonic()-began)*1000)
                         except Exception as exc:
                             self.trace('mesh_error', message=str(exc))

@@ -246,6 +246,22 @@ class ViewportStage(QtWidgets.QFrame):
 
         hud_layout.addStretch(1)
 
+        # Model display mode switcher: STL skeleton | MHR/SMPL mesh | Side-by-side
+        self.display_mode_buttons: dict[str, QtWidgets.QPushButton] = {}
+        for mode_key, label, tip in (
+            ("stl", "STL 骨架", "显示 15 段固定骨长 STL 人体模型"),
+            ("mesh", "MHR/SMPL", "在当前 3D 场景原地切换为 MHR 或 SMPL 人体网格"),
+            ("side_by_side", "并排对比", "左侧 STL 骨架与右侧 MHR/SMPL 网格同台对照"),
+        ):
+            btn = QtWidgets.QPushButton(label)
+            btn.setCheckable(True)
+            btn.setChecked(mode_key == getattr(window, "viewport_display_mode", "stl"))
+            btn.setToolTip(tip)
+            set_widget_role(btn, "hudChip")
+            btn.clicked.connect(lambda _checked=False, m=mode_key: window.set_viewport_display_mode(m))
+            hud_layout.addWidget(btn)
+            self.display_mode_buttons[mode_key] = btn
+
         self.axes_button = QtWidgets.QPushButton("坐标轴 A")
         self.axes_button.setCheckable(True)
         self.axes_button.setChecked(window.axes_checkbox.isChecked())
@@ -262,6 +278,12 @@ class ViewportStage(QtWidgets.QFrame):
         set_widget_role(self.pip_button, "hudChip")
         self.pip_button.toggled.connect(self.set_pip_visible)
         hud_layout.addWidget(self.pip_button)
+
+        self.mesh_window_button = QtWidgets.QPushButton("独立网格 ↗")
+        self.mesh_window_button.setToolTip("打开独立的 MHR / SMPL 3D 人体网格场景窗口（可拖至副屏）")
+        set_widget_role(self.mesh_window_button, "hudChip")
+        self.mesh_window_button.clicked.connect(window.open_standalone_mesh_window)
+        hud_layout.addWidget(self.mesh_window_button)
 
         self.vrm_button = QtWidgets.QPushButton("VRM ↗")
         self.vrm_button.setToolTip("打开 VRM 虚拟角色实时动捕预览")
@@ -358,9 +380,24 @@ class ViewportStage(QtWidgets.QFrame):
                 self.pip_preview._original = QtGui.QPixmap(source_pixmap)
                 self.pip_preview._rescale()
 
+    def sync_display_mode(self, mode: str) -> None:
+        for key, button in self.display_mode_buttons.items():
+            with QtCore.QSignalBlocker(button):
+                button.setChecked(key == mode)
+
     def refresh_footer(self) -> None:
         window = self.window_ref
+        mode = getattr(window, "viewport_display_mode", "stl")
         parts = [f"来源 {window.motion_source.upper()}"]
+        if mode in ("mesh", "side_by_side"):
+            frame = getattr(window, "last_mesh_frame", None)
+            if frame is not None:
+                from .studio_mesh_stage import MODEL_KIND_LABELS
+                src = MODEL_SOURCES.get(frame.source, frame.source.upper())
+                kind = MODEL_KIND_LABELS.get(frame.model_kind, frame.model_kind.upper())
+                parts.append(f"{src} {kind} · {len(frame.vertices):,} 顶点")
+            else:
+                parts.append("等待 MHR/SMPL 网格帧（请启动 SAM / InstantHMR / FAB）")
         timing = getattr(window, "_pose_timing_text", "")
         if timing:
             parts.append(timing)

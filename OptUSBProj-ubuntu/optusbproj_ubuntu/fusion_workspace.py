@@ -516,11 +516,34 @@ def build_workspace(window, camera_layout, camera_sections):
     vrm_button.clicked.connect(lambda: open_preview(window))
     window.vrm_preview_button = vrm_button
     destinations['动捕预览'].addWidget(vrm_button)
+    from .studio_mesh_stage import MATERIAL_MODES
+    mesh_row = QtWidgets.QHBoxLayout()
+    mesh_open_button = QtWidgets.QPushButton('独立 MHR / SMPL 3D 场景…')
+    mesh_open_button.setToolTip('在独立 3D 窗口中查看实时 MHR / SMPL 人体网格，支持多视角拖动与副屏展示。')
+    mesh_open_button.clicked.connect(window.open_standalone_mesh_window)
+    window.standalone_mesh_button = mesh_open_button
+    mesh_material = QtWidgets.QComboBox()
+    mesh_material.setAccessibleName('3D 网格材质模式')
+    for value, label in MATERIAL_MODES:
+        mesh_material.addItem(label, value)
+    mesh_material.currentIndexChanged.connect(
+        lambda _i: window.mesh_stage_actor.set_material_mode(mesh_material.currentData())
+    )
+    window.mesh_material_combo = mesh_material
+    mesh_row.addWidget(mesh_open_button, 1)
+    mesh_row.addWidget(mesh_material)
+    destinations['动捕预览'].addLayout(mesh_row)
+    mesh_world_move = QtWidgets.QCheckBox('MHR / SMPL 网格保留相机空间位移（取消则原地贴地）')
+    mesh_world_move.setToolTip('默认关闭：原地居中贴合地面网格；开启后保留人体在相机坐标系中的三维移动。')
+    mesh_world_move.toggled.connect(lambda checked: window.mesh_stage_actor.set_grounded(not checked))
+    window.mesh_world_move_checkbox = mesh_world_move
+    destinations['动捕预览'].addWidget(mesh_world_move)
     filter_controls = visual_filter_controls(window)
     destinations['动捕预览'].addWidget(filter_controls)
     window.motion_sections = collect_motion_sections(destinations['动捕预览'], [
         ('source', '姿态来源与当前状态', [source, source_status], True),
-        ('preview', '人体模型预览', [vrm_button, window.sam_preview_button, window.axes_checkbox], True),
+        ('preview', '人体模型预览',
+         [vrm_button, window.sam_preview_button, mesh_row, mesh_world_move, window.axes_checkbox], True),
         ('visual_filter', '视觉姿态滤波', [filter_controls], False),
         ('reference', '参考采集与 IMU 中立位归零',
          [hand_reference_row, hand_hint, window.zero_delay, window.zero_countdown, direct_zero], True),
