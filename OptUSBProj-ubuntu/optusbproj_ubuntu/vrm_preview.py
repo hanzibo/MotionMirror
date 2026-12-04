@@ -198,9 +198,9 @@ class PoseBridge(QtCore.QObject):
             return
         diagnostics = estimate.diagnostics
         if (diagnostics.get("vision_epoch") != self.live_context[0]
-                or diagnostics.get("observation_source") not in ("sam3d", "fab")
+                or diagnostics.get("observation_source") not in ("sam3d", "fab", "instanthmr")
                 or not diagnostics.get("sam_single_person")):
-            self.interrupt_live("需要 Fast SAM 或 FAB 的单人结果 · 保持画面")
+            self.interrupt_live("需要 Fast SAM、InstantHMR 或 FAB 的单人结果 · 保持画面")
             return
         if not 0 <= now - estimate.captured_mono_ns <= 500_000_000:
             self.interrupt_live("姿态过期 · 保持画面")

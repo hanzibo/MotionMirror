@@ -25,7 +25,15 @@ def input_deadline(sample, now=None):
 
 def read_visual_sample(viewer, sides, config, *, hold_stale_hands=False):
     from .sam_pose_runtime import selected_sample
-    sample, signature = selected_sample(viewer, sides, sides, hold_stale_hands=hold_stale_hands)
+    sample, signature = selected_sample(
+        viewer, sides, sides,
+        hold_stale_hands=hold_stale_hands,
+        allow_instanthmr=True, allow_fab=True,
+    )
+    backend = sample.get('visual_backend')
+    if backend in ('instanthmr', 'fab') and sample.get('sam_single_person') is not True:
+        name = 'InstantHMR' if backend == 'instanthmr' else 'FAB'
+        raise ValueError(f'{name} 缺少单人入镜校验（请更新 Studio），不能驱动真机')
     return sample, (signature, tuple(sorted(config.items())), sample.get('hold_stale_hands', False))
 
 
@@ -82,9 +90,9 @@ def build_task_options(dialog, layout):
     dialog.task_widgets['backend'] = backend
     backend.currentIndexChanged.connect(dialog._invalidate_capture)
     form.addRow('IK 调度', backend)
-    hold = QtWidgets.QCheckBox('IMU 断流保持掌向／SAM 掉帧后自动恢复（演示）')
-    hold.setToolTip('仅用于 SAM＋手背 IMU。断流期间保持该侧最后手掌朝向与扭转补偿，'
-                    'SAM 仍驱动手臂。Fast SAM 无有效单人观测时，手臂减速保持。'
+    hold = QtWidgets.QCheckBox('IMU 断流保持掌向／视觉掉帧后自动恢复（演示）')
+    hold.setToolTip('仅用于视觉＋手背 IMU（Fast SAM / InstantHMR / FAB 单人观测）。断流期间保持该侧最后手掌朝向与扭转补偿，'
+                    '视觉仍驱动手臂。无有效单人观测或多人入镜时，手臂减速保持。'
                     '单人观测恢复后按随动限速和限加速度自动继续，请让原佩戴者留在画面内。')
     dialog.task_widgets['hold_stale_hands'] = hold
     hold.toggled.connect(dialog._invalidate_capture)

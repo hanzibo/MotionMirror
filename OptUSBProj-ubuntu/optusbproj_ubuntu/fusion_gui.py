@@ -898,8 +898,12 @@ class FusionWindow(BodyWindow):
                 self.person_combo.addItem(f"本帧人物 #{person['index']+1}"+suffix,person.copy())
                 if person['index']==chosen:self.person_combo.setCurrentIndex(self.person_combo.count()-1)
             self.person_combo.blockSignals(False)
-        if info.get('observation_source') == 'fab':
-            self.person_status.setText('FAB 单人观测，保持同一人入镜')
+        if info.get('observation_source') in ('fab', 'instanthmr'):
+            name = MODEL_SOURCES.get(info.get('observation_source'), '视觉')
+            if info.get('sam_single_person') is True:
+                self.person_status.setText(f'{name} 单人观测，保持同一人入镜')
+            else:
+                self.person_status.setText(f'{name} 预览观测（缺少多人拦截，仅支持预览/仿真）')
             return
         self.person_status.setText('人物：'+info.get('target_state','历史记录未保存人物选择')+
             (f" · 当前框 #{chosen+1}" if chosen is not None else '')+
@@ -1164,13 +1168,17 @@ class FusionWindow(BodyWindow):
         if unavailable:
             self._render_dirty = True
         model = MODEL_SOURCES[self.vision_metadata['backend']]
-        if model == 'FAB':
+        if model in ('FAB', 'InstantHMR'):
             vrm = getattr(self, 'vrm_preview', None)
             if vrm is not None and vrm.bridge.live_enabled:
-                vrm.bridge.interrupt_live('FAB 本帧无效 · 保持画面', captured_ns)
-            scene = self.scene_robot_dialog
-            if unavailable and scene is not None:
-                scene.on_sam_frame_unavailable(reason, invalid_frame_ns=captured_ns)
+                vrm.bridge.interrupt_live(f'{model} 本帧无效 · 保持画面', captured_ns)
+            if unavailable:
+                dialog = self.real_robot_dialog
+                if dialog is not None:
+                    dialog.on_sam_frame_unavailable(reason, invalid_frame_ns=captured_ns)
+                scene = self.scene_robot_dialog
+                if scene is not None:
+                    scene.on_sam_frame_unavailable(reason, invalid_frame_ns=captured_ns)
         self.pose_status.setText(f'{model} 本帧无效：{reason}')
         if self.pose_dialog is not None:
             self.pose_dialog.canvas.estimate = None

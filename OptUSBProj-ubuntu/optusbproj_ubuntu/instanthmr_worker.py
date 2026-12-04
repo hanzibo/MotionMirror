@@ -39,6 +39,25 @@ def load_pose(path):
     return pose
 
 
+def validate_single_person(report):
+    """Validate InstantHMR single-person contract when upstream reports candidate counts.
+
+    Returns True when the frame explicitly passed strict single-person checks
+    (detected_candidates == 1 and truncated is False), or False when talking to
+    an older Studio that does not report candidate counts (safe for simulation
+    preview, rejected for physical robot control). Raises ValueError when a
+    multi-person or zero-person frame is detected.
+    """
+    if 'detected_candidates' not in report:
+        return False
+    candidates = report['detected_candidates']
+    if candidates == 0:
+        raise ValueError('InstantHMR 未检测到人体')
+    if type(candidates) is not int or candidates != 1 or report.get('truncated') is not False:
+        raise ValueError('InstantHMR 需要单人入镜')
+    return True
+
+
 class InstantHMRWorker(SAM3DWorker):
     def __init__(self, parent=None, *, settings, **kwargs):
         super().__init__(parent, settings=settings, **kwargs)
@@ -143,9 +162,11 @@ class InstantHMRWorker(SAM3DWorker):
                 epoch = self.vision_epoch
                 stream_id = self.stream_id
                 selection = self.filter_selection()
+                input_ns = self._input_submitted_ns
                 if frame.captured_mono_ns < self.stream_started_ns:
                     continue
-            if time.monotonic_ns() - frame.captured_mono_ns > 500_000_000:
+            prepared = time.monotonic_ns()
+            if prepared - frame.captured_mono_ns > 500_000_000:
                 continue
             index += 1
             job = str(index)
@@ -168,6 +189,7 @@ class InstantHMRWorker(SAM3DWorker):
             event = receive(30, job)
             if event is None:
                 return
+            received = time.monotonic_ns()
             try:
                 if event['type'] != 'result':
                     raise ValueError(event.get('message', '未检测到人体'))
@@ -176,6 +198,7 @@ class InstantHMRWorker(SAM3DWorker):
                     raise ValueError('MHR127 输出格式不匹配')
                 if (report['image_height'], report['image_width']) != rgb.shape[:2]:
                     raise ValueError('回传与输入图像尺寸不一致')
+                single_person = validate_single_person(report)
                 pose = load_pose(path)
                 result = observation_from_pose(pose, frame, self.settings,
                                                report['hmr_ms'], epoch, source='instanthmr')
@@ -187,9 +210,35 @@ class InstantHMRWorker(SAM3DWorker):
                                         (uv[:, 1] - k[1, 2]) / k[1, 1], np.ones(len(uv))))
                 result.keypoints_xy[INDICES] = cv2.projectPoints(
                     rays, np.zeros(3), np.zeros(3), k, distortion)[0].reshape(-1, 2)
-                result.diagnostics['instanthmr'] = dict(
-                    report, overlay_2d_source='model',
-                    request_mono_ns=sent, loaded_mono_ns=time.monotonic_ns())
+                loaded = time.monotonic_ns()
+                result.diagnostics.update(
+                    sam_single_person=single_person,
+                    target_state='InstantHMR 单人观测' if single_person else 'InstantHMR 预览观测',
+                    instanthmr=dict(
+                        report, overlay_2d_source='model',
+                        request_mono_ns=sent, loaded_mono_ns=loaded,
+                    ),
+                    sam_transport=dict(
+                        job=job, session_id=stream_id,
+                        inference_ms=float(report.get('hmr_ms', 0.0)),
+                        worker_ms=float(report.get('worker_ms', 0.0)),
+                        input_submitted_mono_ns=input_ns,
+                        prepare_mono_ns=prepared,
+                        encoded_mono_ns=sent,
+                        submitted_mono_ns=sent,
+                        result_mono_ns=received,
+                        published_mono_ns=loaded,
+                        input_skipped=self.input_skipped,
+                        result_skipped=self.result_skipped,
+                        capture_timing=frame.timing,
+                        worker_timing=dict(
+                            decode_ms=report.get('decode_ms'),
+                            detector_ms=report.get('detector_ms'),
+                            mhr127_ms=report.get('mhr127_ms'),
+                            npz_write_ms=report.get('npz_write_ms'),
+                        ),
+                    ),
+                )
             except (KeyError, ValueError, TypeError, OSError, ImportError, AttributeError, cv2.error) as exc:
                 self.visual_gate.reset()
                 with self._condition:

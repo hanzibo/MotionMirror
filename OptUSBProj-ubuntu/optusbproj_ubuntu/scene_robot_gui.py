@@ -362,7 +362,8 @@ class SceneRobotDialog(QtWidgets.QDialog):
             sides,hands=self.selected()
             demo = self.visual_demo_enabled()
             data,self.signature=selected_sample(self.viewer,sides,hands,self.manual.isChecked(),
-                                                hold_stale_hands=demo, demo_visual_hold=demo, allow_fab=True)
+                                                hold_stale_hands=demo, demo_visual_hold=demo,
+                                                allow_instanthmr=True, allow_fab=True)
             if demo:
                 import ruckig  # Validate the opt-in trajectory dependency before enabling output.
             data.update(visual_demo=demo, task=self.task.currentData(),scale=self.scale.currentData(),
@@ -397,7 +398,8 @@ class SceneRobotDialog(QtWidgets.QDialog):
         try:
             sides,hands=self.selected()
             data,signature=selected_sample(self.viewer,sides,hands,self.manual.isChecked(),
-                                           hold_stale_hands=demo, demo_visual_hold=demo, allow_fab=True)
+                                           hold_stale_hands=demo, demo_visual_hold=demo,
+                                           allow_instanthmr=True, allow_fab=True)
             if signature!=self.signature:raise ValueError('设备分配、姿态模式或标定已改变，请重新启动')
             data['gui_interval_ms']=(data['at']-self.last_sample_at)*1000
             self.last_sample_at=data['at']

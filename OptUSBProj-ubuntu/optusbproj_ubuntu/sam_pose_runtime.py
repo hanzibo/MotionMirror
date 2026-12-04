@@ -114,13 +114,18 @@ class SamPoseRuntime:
         return sample, ('sam', self.epoch, self.revision)
 
 
-def selected_sample(viewer, sides, hands, manual=False, *, hold_stale_hands=False, demo_visual_hold=False, allow_fab=False):
+def selected_sample(viewer, sides, hands, manual=False, *, hold_stale_hands=False, demo_visual_hold=False,
+                    allow_instanthmr=False, allow_fab=False):
     if getattr(viewer, 'motion_source', 'imu') in ('sam', 'sam_hand_imu'):
         if getattr(viewer, 'replay_mode', False):
             raise ValueError('回放姿态仅用于显示，不能驱动机器人')
         from .sam_hand_imu import selected_runtime
         runtime = selected_runtime(viewer)
-        options = {'allow_fab': True} if allow_fab else {}
+        options = {}
+        if allow_instanthmr:
+            options['allow_instanthmr'] = True
+        if allow_fab:
+            options['allow_fab'] = True
         if hold_stale_hands and viewer.motion_source == 'sam_hand_imu':
             return runtime.sample(sides, hands, hold_stale_hands=True, **options)
         if demo_visual_hold and viewer.motion_source == 'sam':

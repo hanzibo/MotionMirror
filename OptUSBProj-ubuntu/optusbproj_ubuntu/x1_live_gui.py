@@ -778,8 +778,10 @@ class X1PreviewDialog(QtWidgets.QDialog):
             input_stage = 'after_ik'
             if visual:
                 # Do not commit an expired solve; reanchor to last published q.
-                self.retargeter.pose_runtime.sample(('left', 'right'), list(self.retargeter.hands),
-                                                   max_age_s=self.retargeter.max_age_s, allow_fab=True)
+                self.retargeter.pose_runtime.sample(
+                    ('left', 'right'), list(self.retargeter.hands),
+                    max_age_s=self.retargeter.max_age_s, allow_instanthmr=True, allow_fab=True,
+                )
                 self.retargeter.accept_published(q)
                 if getattr(self, '_vision_waiting', False):
                     if self.recorder is not None:self.recorder.event('vision_input_resumed')

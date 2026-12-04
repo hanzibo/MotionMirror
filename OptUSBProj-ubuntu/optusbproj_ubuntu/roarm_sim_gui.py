@@ -533,7 +533,9 @@ class RoArmSimulationDialog(QtWidgets.QDialog):
                 sample, signature = self.viewer.sam_pose_runtime.sample(
                     (side,), (), now=now, allow_instanthmr=True, allow_fab=True)
             else:
-                sample, signature = selected_sample(self.viewer, (side,), ())
+                sample, signature = selected_sample(
+                    self.viewer, (side,), (), allow_instanthmr=True, allow_fab=True,
+                )
             deadline_base = time.monotonic()
             deadline = input_deadline(sample, now=deadline_base)
             checked = time.monotonic()
