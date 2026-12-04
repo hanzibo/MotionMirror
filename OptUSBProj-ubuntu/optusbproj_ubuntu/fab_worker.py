@@ -73,7 +73,8 @@ def read_pose(event, job, folder, rgb_shape, expected_matrix):
 
 
 def read_mesh(event, folder, faces_cache, pose, captured_mono_ns, *,
-              visual_gates=None, bbox=None, keypoints_2d=None):
+              visual_gates=None, bbox=None, keypoints_2d=None,
+              pelvis_local=None, gated_pelvis_local=None):
     """Read on-demand FAB MHR/SMPL mesh frame with cached static topology."""
     mesh_raw = event.get('mesh_path')
     faces_raw = event.get('faces_path')
@@ -100,6 +101,12 @@ def read_mesh(event, folder, faces_cache, pose, captured_mono_ns, *,
         faces = np.ascontiguousarray(np.load(faces_path, allow_pickle=False), dtype=np.uint32)
         faces_cache[faces_key] = faces
     from .studio_mesh_stage import MeshFrame, validate_mesh_frame
+    if pelvis_local is None:
+        jc = pose.get('pred_joint_coords')
+        if jc is not None and len(jc) > 1:
+            p = np.asarray(jc[1], dtype=np.float32).reshape(3)
+            if np.isfinite(p).all():
+                pelvis_local = p.copy()
     frame = MeshFrame(
         vertices=vertices,
         faces=faces,
@@ -111,6 +118,8 @@ def read_mesh(event, folder, faces_cache, pose, captured_mono_ns, *,
         visual_gates=visual_gates,
         bbox=bbox,
         keypoints_2d=keypoints_2d,
+        pelvis_local=pelvis_local,
+        gated_pelvis_local=gated_pelvis_local,
     )
     validate_mesh_frame(frame)
     return frame

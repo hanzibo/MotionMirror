@@ -43,13 +43,21 @@ class SAM3DWorker(RGBDPoseWorker):
                 selection, result.diagnostics['vision_epoch'], geometry), box)
 
     def _mesh_gate_metadata(self, captured_mono_ns, pose, selection):
+        meta = {}
+        jc = pose.get('pred_joint_coords')
+        if jc is not None and len(jc) > 1:
+            pelvis = np.asarray(jc[1], dtype=np.float32).reshape(3)
+            if np.isfinite(pelvis).all():
+                meta['pelvis_local'] = pelvis.copy()
         if selection[0] != 'visual_gate':
-            return {}
+            return meta
         if self.visual_gate.last_stamp != captured_mono_ns or self.visual_gate.last_gates is None:
-            return {}
-        meta = {'visual_gates': self.visual_gate.last_gates.copy()}
+            return meta
+        meta['visual_gates'] = self.visual_gate.last_gates.copy()
         if self.visual_gate.last_box is not None:
             meta['bbox'] = self.visual_gate.last_box.copy()
+        if self.visual_gate.last_pelvis is not None:
+            meta['gated_pelvis_local'] = self.visual_gate.last_pelvis.copy()
         kp2d = pose.get('pred_keypoints_2d')
         if kp2d is not None:
             meta['keypoints_2d'] = np.asarray(kp2d, dtype=np.float32).copy()

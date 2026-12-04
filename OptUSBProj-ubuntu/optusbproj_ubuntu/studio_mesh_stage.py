@@ -68,6 +68,8 @@ class MeshFrame:
     visual_gates: np.ndarray | None = None  # optional (7,) per-part motion gates
     bbox: np.ndarray | None = None  # optional (4,) xyxy box in undistorted image
     keypoints_2d: np.ndarray | None = None  # optional (70, 2) 2D keypoints
+    pelvis_local: np.ndarray | None = None  # optional (3,) float32 pelvis anchor in local camera coords
+    gated_pelvis_local: np.ndarray | None = None  # optional (3,) float32 visual-gate filtered pelvis
 
 
 _STUDIO_MESH_STABILIZER_CACHE: dict[str, type] = {}
@@ -163,6 +165,7 @@ class SceneMeshFilter:
     def __init__(self) -> None:
         self._vertex_one_euro = MeshOneEuroFilter()
         self._cam_one_euro = MeshOneEuroFilter()
+        self._pelvis_one_euro = MeshOneEuroFilter()
         self._gate_stabilizer = None
         self._gate_studio: str | None = None
         self._stream_sig: tuple | None = None
@@ -170,6 +173,7 @@ class SceneMeshFilter:
     def reset(self) -> None:
         self._vertex_one_euro.reset()
         self._cam_one_euro.reset()
+        self._pelvis_one_euro.reset()
         if self._gate_stabilizer is not None:
             self._gate_stabilizer.reset()
         self._stream_sig = None
@@ -199,6 +203,11 @@ class SceneMeshFilter:
             c = np.asarray(frame.cam_t, dtype=np.float32).reshape(3)
             if np.isfinite(c).all():
                 cam_t = c
+        pelvis_local = None
+        if frame.pelvis_local is not None:
+            p = np.asarray(frame.pelvis_local, dtype=np.float32).reshape(3)
+            if np.isfinite(p).all():
+                pelvis_local = p
 
         if mode == "one_euro":
             cfg = one_euro_settings or {}
@@ -215,9 +224,20 @@ class SceneMeshFilter:
                     beta=float(rot_cfg[2]),
                     d_cutoff=float(rot_cfg[3]),
                 )
+                p_out = (
+                    self._pelvis_one_euro.step(
+                        pelvis_local, ts,
+                        min_cutoff=float(rot_cfg[1]),
+                        beta=float(rot_cfg[2]),
+                        d_cutoff=float(rot_cfg[3]),
+                    )
+                    if pelvis_local is not None else None
+                )
             else:
                 self._vertex_one_euro.reset()
+                self._pelvis_one_euro.reset()
                 v_out = verts.copy()
+                p_out = None if pelvis_local is None else pelvis_local.copy()
             if trans_on and cam_t is not None:
                 c_out = self._cam_one_euro.step(
                     cam_t, ts,
@@ -240,6 +260,8 @@ class SceneMeshFilter:
                 visual_gates=frame.visual_gates,
                 bbox=frame.bbox,
                 keypoints_2d=frame.keypoints_2d,
+                pelvis_local=None if p_out is None else np.ascontiguousarray(p_out, dtype=np.float32),
+                gated_pelvis_local=frame.gated_pelvis_local,
             )
 
         # mode == "visual_gate"
@@ -259,6 +281,19 @@ class SceneMeshFilter:
                 external_gates=frame.visual_gates,
             )
             if np.isfinite(v_f).all() and (c_f is None or np.isfinite(c_f).all()):
+                gated_p = None
+                if frame.gated_pelvis_local is not None:
+                    gp = np.asarray(frame.gated_pelvis_local, dtype=np.float32).reshape(3)
+                    if np.isfinite(gp).all():
+                        gated_p = gp.copy()
+                if gated_p is None:
+                    torso_w = getattr(self._gate_stabilizer, "_torso_anchor_w", None)
+                    if torso_w is not None and len(torso_w) == len(v_f):
+                        gated_p = np.asarray(torso_w @ v_f, dtype=np.float32).reshape(3)
+                    elif pelvis_local is not None:
+                        gated_p = self._pelvis_one_euro.step(
+                            pelvis_local, ts, min_cutoff=0.6, beta=3.0, d_cutoff=1.0
+                        )
                 return MeshFrame(
                     vertices=np.ascontiguousarray(v_f, dtype=np.float32),
                     faces=faces,
@@ -271,6 +306,8 @@ class SceneMeshFilter:
                     visual_gates=frame.visual_gates,
                     bbox=frame.bbox,
                     keypoints_2d=frame.keypoints_2d,
+                    pelvis_local=gated_p,
+                    gated_pelvis_local=frame.gated_pelvis_local,
                 )
 
         # Graceful fallback when upstream temporal_stabilizer is unavailable
@@ -278,6 +315,10 @@ class SceneMeshFilter:
         c_out = (
             self._cam_one_euro.step(cam_t, ts, min_cutoff=1.0, beta=4.0, d_cutoff=1.0)
             if cam_t is not None else None
+        )
+        p_out = (
+            self._pelvis_one_euro.step(pelvis_local, ts, min_cutoff=1.0, beta=4.0, d_cutoff=1.0)
+            if pelvis_local is not None else None
         )
         return MeshFrame(
             vertices=np.ascontiguousarray(v_out, dtype=np.float32),
@@ -291,6 +332,8 @@ class SceneMeshFilter:
             visual_gates=frame.visual_gates,
             bbox=frame.bbox,
             keypoints_2d=frame.keypoints_2d,
+            pelvis_local=None if p_out is None else np.ascontiguousarray(p_out, dtype=np.float32),
+            gated_pelvis_local=frame.gated_pelvis_local,
         )
 
 
@@ -329,35 +372,65 @@ def validate_mesh_frame(frame: MeshFrame) -> tuple[np.ndarray, np.ndarray]:
     return np.ascontiguousarray(vertices), np.ascontiguousarray(faces)
 
 
+def _stage_pelvis_point(
+    frame: MeshFrame,
+    staged: np.ndarray,
+    cam_offset: np.ndarray | None,
+) -> np.ndarray:
+    """Return pelvis anchor in stage coords (+X front, +Y left, +Z up).
+
+    Prefers explicit pelvis_local from the 127-joint skeleton; falls back to the
+    coordinate-wise median (dominated by torso vertices, robust to limb reach)
+    instead of AABB midpoint so extending arms never pushes the torso back/forth.
+    """
+    if frame.pelvis_local is not None:
+        p = np.asarray(frame.pelvis_local, dtype=np.float32).reshape(3)
+        if np.isfinite(p).all():
+            p_cam = p + cam_offset if cam_offset is not None else p
+            return np.array([-p_cam[2], p_cam[0], -p_cam[1]], dtype=np.float32)
+    return np.median(staged, axis=0).astype(np.float32)
+
+
 def camera_vertices_to_stage(
     frame: MeshFrame,
     *,
     grounded: bool = True,
     y_offset: float = 0.0,
     anchor: np.ndarray | None = None,
+    floor_height: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Convert OpenCV camera vertices into WT901 stage axes (+X front, +Y left, +Z up).
 
     The rotation M = [[0, 0, -1], [1, 0, 0], [0, -1, 0]] has det(M) = +1 so
     triangle winding and outward normals are preserved without mirroring.
+    In grounded mode, X/Y anchor to the pelvis (or robust torso median) and Z
+    uses a latched pelvis-to-floor height envelope so limb reach / leg lift
+    never causes apparent camera zooming or torso drift.
     Returns (staged_vertices_float32, anchor_used_float32).
     """
     vertices, _ = validate_mesh_frame(frame)
     v_cam = vertices
+    cam_offset = None
     if not grounded and frame.cam_t is not None and not frame.vertices_in_camera_world:
         cam_t = np.asarray(frame.cam_t, dtype=np.float32).reshape(3)
         if np.isfinite(cam_t).all():
             v_cam = vertices + cam_t
+            cam_offset = cam_t
 
     staged = np.empty_like(v_cam, dtype=np.float32)
     staged[:, 0] = -v_cam[:, 2]
     staged[:, 1] = v_cam[:, 0]
     staged[:, 2] = -v_cam[:, 1]
 
-    center_x = 0.5 * (float(staged[:, 0].min()) + float(staged[:, 0].max()))
-    center_y = 0.5 * (float(staged[:, 1].min()) + float(staged[:, 1].max()))
+    pelvis_stage = _stage_pelvis_point(frame, staged, cam_offset)
     min_z = float(staged[:, 2].min())
-    current_anchor = np.array([center_x, center_y, min_z], dtype=np.float32)
+    pelvis_to_foot = float(pelvis_stage[2]) - min_z
+    if grounded and floor_height is not None:
+        used_floor_height = max(float(floor_height), pelvis_to_foot)
+        anchor_z = float(pelvis_stage[2]) - used_floor_height
+    else:
+        anchor_z = min_z
+    current_anchor = np.array([float(pelvis_stage[0]), float(pelvis_stage[1]), anchor_z], dtype=np.float32)
 
     used_anchor = current_anchor if (grounded or anchor is None) else np.asarray(anchor, dtype=np.float32)
     staged -= used_anchor
@@ -379,12 +452,14 @@ class MeshStageActor:
         self.poly: pv.PolyData | None = None
         self.actor = None
         self._topology_sig: tuple[tuple[int, int], int] | None = None
+        self._source: str | None = None
         self._model_kind: str = "mhr"
         self.material_mode: str = "solid"
         self.grounded: bool = True
         self.y_offset: float = 0.0
         self.visible: bool = False
         self._anchor: np.ndarray | None = None
+        self._floor_height: float | None = None
         self.last_frame: MeshFrame | None = None
         self.last_update_ms: float = 0.0
 
@@ -401,6 +476,7 @@ class MeshStageActor:
 
     def reset_anchor(self) -> None:
         self._anchor = None
+        self._floor_height = None
         if self.last_frame is not None:
             self.update_frame(self.last_frame, render=self.visible)
 
@@ -422,6 +498,7 @@ class MeshStageActor:
         self.grounded = bool(grounded)
         if grounded:
             self._anchor = None
+            self._floor_height = None
         if self.last_frame is not None:
             self.update_frame(self.last_frame, render=render and self.visible)
 
@@ -453,21 +530,38 @@ class MeshStageActor:
 
     def update_frame(self, frame: MeshFrame, *, render: bool = True) -> None:
         started = time.perf_counter()
-        _verts, faces = validate_mesh_frame(frame)
+        verts, faces = validate_mesh_frame(frame)
+        # Topology signature: (faces.shape, cheap checksum on first/last indices)
+        sig = (
+            faces.shape,
+            int(faces[0, 0]) + int(faces[-1, -1]) * 31 + len(verts) * 997,
+        )
+        if self._topology_sig != sig or self._source != frame.source:
+            self._floor_height = None
+            self._anchor = None
+            self._source = frame.source
+
         staged, used_anchor = camera_vertices_to_stage(
             frame,
             grounded=self.grounded,
             y_offset=self.y_offset,
             anchor=None if self.grounded else self._anchor,
+            floor_height=self._floor_height if self.grounded else None,
         )
-        if not self.grounded and self._anchor is None:
+        if self.grounded:
+            pelvis_z_stage = None
+            if frame.pelvis_local is not None:
+                p = np.asarray(frame.pelvis_local, dtype=np.float32).reshape(3)
+                if np.isfinite(p).all():
+                    pelvis_z_stage = -float(p[1]) - float(used_anchor[2]) + float(STUDIO_FLOOR_Z)
+            if pelvis_z_stage is None:
+                pelvis_z_stage = float(np.median(staged[:, 2]))
+            latched_height = pelvis_z_stage - float(STUDIO_FLOOR_Z)
+            if self._floor_height is None or latched_height > self._floor_height:
+                self._floor_height = latched_height
+        elif self._anchor is None:
             self._anchor = used_anchor
 
-        # Topology signature: (faces.shape, cheap checksum on first/last indices)
-        sig = (
-            faces.shape,
-            int(faces[0, 0]) + int(faces[-1, -1]) * 31 + len(staged) * 997,
-        )
         self._model_kind = frame.model_kind if frame.model_kind in MODEL_KIND_LABELS else "mhr"
 
         if self.poly is None or self.actor is None or self._topology_sig != sig:

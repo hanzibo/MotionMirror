@@ -149,13 +149,14 @@ class VisualGate:
         self.last_gates = None
         self.last_stamp = None
         self.last_box = None
+        self.last_pelvis = None
 
     def reset(self):
         if self.filters is not None:
             for stage in self.filters:
                 stage.reset()
         self.key = self.box = None
-        self.last_gates = self.last_stamp = self.last_box = None
+        self.last_gates = self.last_stamp = self.last_box = self.last_pelvis = None
 
     def apply(self, estimate, pose, bgr, key, box=None):
         from .person_target import overlap
@@ -193,10 +194,12 @@ class VisualGate:
             points, external_gates=pose_filter.last_gates)
         if not all(np.isfinite(v).all() for v in (joints, rotations, camera, landmarks)):
             raise ValueError('视觉门控输出无效')
+        from .sam_visual_preview import JOINTS
+
         self.last_gates = np.asarray(pose_filter.last_gates, dtype=np.float64).copy()
         self.last_stamp = stamp
         self.last_box = box.copy()
-        from .sam_visual_preview import JOINTS
+        self.last_pelvis = np.asarray(joints[JOINTS['pelvis']], dtype=np.float32).reshape(3).copy()
 
         estimate.diagnostics['visual_pose_filter'] = dict(
             version=1, algorithm=GATE_VERSION, source_ns=stamp,

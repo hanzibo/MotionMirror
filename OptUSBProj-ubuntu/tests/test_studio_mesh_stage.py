@@ -343,6 +343,66 @@ class StudioMeshStageTests(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_pelvis_anchoring_prevents_arm_reach_zoom_and_leg_lift_bobbing(self):
+        import pyvista as pv
+        from optusbproj_ubuntu.studio_mesh_stage import MeshStageActor
+
+        plotter = pv.Plotter(off_screen=True)
+        try:
+            actor = MeshStageActor(plotter)
+            actor.set_visible(True, render=False)
+            actor.set_y_offset(0.60, render=False)
+            pelvis = np.array([0.0, 0.0, 2.0], dtype=np.float32)
+            base = _sample_mesh_frame(model_kind="mhr", source="fab")
+            f0 = MeshFrame(
+                vertices=base.vertices.copy(),
+                faces=base.faces,
+                model_kind="mhr",
+                source="fab",
+                captured_mono_ns=1_000_000_000,
+                pelvis_local=pelvis,
+            )
+            actor.update_frame(f0, render=False)
+            head_0 = np.asarray(actor.poly.points[0], dtype=np.float64).copy()
+            chest_0 = np.asarray(actor.poly.points[3], dtype=np.float64).copy()
+            self.assertAlmostEqual(float(actor.poly.points[:, 2].min()), STUDIO_FLOOR_Z, places=4)
+
+            # Reach left hand +0.6m toward camera (-z_cam) & +0.5m left (+x_cam), and lift feet +0.35m (-y_cam)
+            moved_verts = base.vertices.copy()
+            moved_verts[1, 2] -= 0.60  # arm reach toward camera (+X stage)
+            moved_verts[1, 0] += 0.50  # arm reach left (+Y stage)
+            moved_verts[4, 1] -= 0.35  # feet lifted upward (+Z stage)
+            f1 = MeshFrame(
+                vertices=moved_verts,
+                faces=base.faces,
+                model_kind="mhr",
+                source="fab",
+                captured_mono_ns=1_033_333_333,
+                pelvis_local=pelvis,
+            )
+            actor.update_frame(f1, render=False)
+            head_1 = np.asarray(actor.poly.points[0], dtype=np.float64).copy()
+            chest_1 = np.asarray(actor.poly.points[3], dtype=np.float64).copy()
+            # Head and chest must not drift along camera depth (X), lateral (Y), or vertical (Z)
+            np.testing.assert_allclose(head_1, head_0, atol=1e-4)
+            np.testing.assert_allclose(chest_1, chest_0, atol=1e-4)
+
+            # Standing taller than initial frame extends floor envelope so feet never clip under floor
+            taller_verts = base.vertices.copy()
+            taller_verts[4, 1] += 0.20  # foot 0.20m lower (+y_cam)
+            f2 = MeshFrame(
+                vertices=taller_verts,
+                faces=base.faces,
+                model_kind="mhr",
+                source="fab",
+                captured_mono_ns=1_066_666_666,
+                pelvis_local=pelvis,
+            )
+            actor.update_frame(f2, render=False)
+            self.assertAlmostEqual(float(actor.poly.points[:, 2].min()), STUDIO_FLOOR_Z, places=4)
+        finally:
+            plotter.close()
+
 
 if __name__ == "__main__":
     unittest.main()
