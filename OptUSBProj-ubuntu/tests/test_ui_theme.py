@@ -144,7 +144,7 @@ class StudioThemeAndViewportTests(unittest.TestCase):
                 apply_studio_theme(self.app, scheme="dark", force=True)
 
     def test_studio_viewport_palette_and_floor_grid(self):
-        self.assertFalse(STUDIO_MESH_KWARGS["smooth_shading"])
+        self.assertTrue(STUDIO_MESH_KWARGS["smooth_shading"])
         self.assertEqual(set(STUDIO_PART_COLORS), {part.key for part in PARTS})
         for part in PARTS:
             color = part_color(part)
@@ -154,6 +154,40 @@ class StudioThemeAndViewportTests(unittest.TestCase):
         self.assertGreater(minor_grid.n_points, 0)
         self.assertGreater(major_cross.n_points, 0)
         self.assertAlmostEqual(float(minor_grid.points[:, 2].mean()), STUDIO_FLOOR_Z, places=4)
+
+    def test_simplified_stl_assets_geometry_budget_and_fk_bounds(self):
+        import numpy as np
+        import pyvista as pv
+
+        model_dir = Path(__file__).resolve().parents[1] / "assets" / "models"
+        positions: list[np.ndarray] = []
+        total_cells = 0
+        z_min = float("inf")
+        z_max = float("-inf")
+        for part in PARTS:
+            path = model_dir / part.mesh
+            self.assertTrue(path.is_file(), f"Missing STL model: {path}")
+            mesh = pv.read(path)
+            self.assertGreater(mesh.n_points, 100, part.key)
+            self.assertGreaterEqual(mesh.n_cells, 400, part.key)
+            pts = np.asarray(mesh.points, dtype=np.float64)
+            self.assertTrue(np.isfinite(pts).all(), part.key)
+            total_cells += int(mesh.n_cells)
+
+            origin = np.asarray(part.offset, dtype=np.float64)
+            if part.parent is not None:
+                origin = positions[part.parent] + origin
+            positions.append(origin)
+            world_z = pts[:, 2] * 0.001 + origin[2]
+            z_min = min(z_min, float(world_z.min()))
+            z_max = max(z_max, float(world_z.max()))
+
+        self.assertGreaterEqual(total_cells, 8_000)
+        self.assertLessEqual(total_cells, 20_000)
+        self.assertGreaterEqual(z_min, -0.905)
+        self.assertLessEqual(z_min, -0.890)
+        self.assertGreaterEqual(z_max, 0.855)
+        self.assertLessEqual(z_max, 0.875)
 
     def test_phase2_studio_header_hud_and_pip_mirror(self):
         apply_studio_theme(self.app, force=True)

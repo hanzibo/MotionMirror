@@ -49,10 +49,10 @@ STUDIO_PART_COLORS: dict[str, str] = {
 }
 
 STUDIO_MESH_KWARGS: dict[str, object] = {
-    "smooth_shading": False,
+    "smooth_shading": True,
     "show_edges": False,
-    "specular": 0.14,
-    "specular_power": 18.0,
+    "specular": 0.16,
+    "specular_power": 20.0,
     "ambient": 0.22,
     "diffuse": 0.76,
 }
