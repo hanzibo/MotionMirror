@@ -79,6 +79,9 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         self.plan=QtWidgets.QLabel();self.plan.setWordWrap(True);layout.addWidget(self.plan)
         for spin in self.spins:spin.valueChanged.connect(self.update_plan)
         from .ui_theme import set_widget_role
+        from .calibration_pose_guide import CalibrationPoseGuideWidget
+        self.pose_guide = CalibrationPoseGuideWidget(self)
+        layout.addWidget(self.pose_guide)
         self.step_label=QtWidgets.QLabel('等待开始');self.step_label.setWordWrap(True)
         set_widget_role(self.step_label, 'wizardBanner')
         layout.addWidget(self.step_label)
@@ -116,6 +119,17 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         if hasattr(self,'instruction') and self.state=='idle':
             arm={'right':'右臂','left':'左臂','bilateral':'双臂'}[self.scope_combo.currentData()]
             self.instruction.setText(f'先启动 Gemini 和三维观测，确认{arm}上臂、前臂设备在线且均选择陀螺＋加计。')
+        if hasattr(self, 'pose_guide') and self.state == 'idle':
+            scope = self.scope_combo.currentData() if hasattr(self, 'scope_combo') else 'right'
+            self.pose_guide.set_state(
+                phase='idle',
+                step_key=steps[0][0],
+                step_title=f'共 {len(steps)} 步 · 准备开始',
+                scope=scope,
+                step_index=0,
+                total_steps=len(steps),
+                next_title=steps[0][1],
+            )
 
     def capture_parts(self):
         return CAPTURE_SCOPES[self.scope_combo.currentData()]
@@ -217,8 +231,21 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         if error:self.abort(error);return
         now=time.monotonic()
         if self.state=='delay':
-            self.step_label.setText(f'开始倒计时：{max(0,self.deadline-now):.1f} 秒')
+            remaining = max(0.0, self.deadline-now)
+            self.step_label.setText(f'开始倒计时：{remaining:.1f} 秒')
             self.instruction.setText('离开电脑，进入画面，站直；准备中立姿态。此阶段还未录制。')
+            self.pose_guide.set_state(
+                phase='delay',
+                step_key='neutral',
+                step_title='离开电脑，站入相机画面',
+                scope=self.capture_scope,
+                step_index=0,
+                total_steps=len(self.steps),
+                remaining_s=remaining,
+                duration_s=max(0.1, float(self.delay.value())),
+                next_title=self.steps[0][1] if self.steps else '',
+                cue_text='面向相机站直，肩髋完整入镜；倒计时结束后自动开始录制。',
+            )
             if now<self.deadline:return
             if not self.owner._start_session():self.abort('无法创建联合录制');return
             self.started_ns=self.owner.session.started_mono_ns;self.recording_path=self.owner.session.path
@@ -234,6 +261,24 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         feedback=self.observation_feedback(key)
         self.status.setText(f'已录制 {elapsed:.1f} 秒；目录 {self.recording_path}'+('\n'+feedback if feedback else ''))
         self.progress.setRange(0,len(self.steps));self.progress.setValue(self.index)
+        guide_phase = 'prepare' if self.state == 'prepare' else (
+            'validation' if key == 'validation' else 'tail' if key == 'tail' else 'hold')
+        next_title = self.steps[self.index + 1][1] if self.index + 1 < len(self.steps) else ''
+        sample_note = ''
+        if guide_phase == 'hold' and getattr(self, '_observed_counts', None):
+            sample_note = f'已采有效同期帧：{min(self._observed_counts.values())} 帧'
+        self.pose_guide.set_state(
+            phase=guide_phase,
+            step_key=key,
+            step_title=title,
+            scope=self.capture_scope,
+            step_index=self.index,
+            total_steps=len(self.steps),
+            remaining_s=remaining,
+            duration_s=float(prep if self.state == 'prepare' else hold),
+            next_title=next_title,
+            sample_note=sample_note,
+        )
         if now<self.deadline:return
         self.events[-1]['end_s']=elapsed
         if not self.save_guide('running'):return
@@ -260,6 +305,20 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         phase_text='准备' if phase=='prepare' else ('执行' if key in ('validation','tail') else '静止采样')
         self.step_label.setText(f'{self.index+1}/{len(self.steps)} · {title} · '+phase_text)
         self.instruction.setText(instruction)
+        guide_phase = 'prepare' if phase == 'prepare' else (
+            'validation' if key == 'validation' else 'tail' if key == 'tail' else 'hold')
+        next_title = self.steps[self.index + 1][1] if self.index + 1 < len(self.steps) else ''
+        self.pose_guide.set_state(
+            phase=guide_phase,
+            step_key=key,
+            step_title=title,
+            scope=self.capture_scope,
+            step_index=self.index,
+            total_steps=len(self.steps),
+            remaining_s=float(prep if phase == 'prepare' else hold),
+            duration_s=float(prep if phase == 'prepare' else hold),
+            next_title=next_title,
+        )
         QtWidgets.QApplication.beep()
 
     def observation_feedback(self,key):
@@ -311,6 +370,15 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         self.save_guide('cancelled',reason);self.set_controls(False)
         self.step_label.setText('本轮已停止');self.status.setText(str(reason)+('；已有原始数据保留。' if self.recording_path else '；未创建录制。')
             + ('\n诊断：'+self.diagnostic_path if getattr(self,'diagnostic_path',None) else ''))
+        self.pose_guide.set_state(
+            phase='cancelled',
+            step_key='neutral',
+            step_title='本轮标定已停止',
+            scope=getattr(self, 'capture_scope', 'bilateral'),
+            step_index=self.index,
+            total_steps=len(self.steps),
+            cue_text=str(reason),
+        )
 
     def _finish_trace(self, reason):
         trace = getattr(self, 'trace', None)
@@ -324,6 +392,15 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         self.set_controls(False);self.progress.setValue(len(self.steps))
         if not self.save_guide('complete'):return
         self.step_label.setText('录制完成');self.status.setText(f'已保存 {self.recording_path}；末尾3秒已截断。')
+        self.pose_guide.set_state(
+            phase='complete',
+            step_key='neutral',
+            step_title='全部标定动作录制完成',
+            scope=getattr(self, 'capture_scope', 'bilateral'),
+            step_index=len(self.steps),
+            total_steps=len(self.steps),
+            cue_text='录制已完成，可查看自动计算结果或打开回放对比。',
+        )
         try:manifest=json.loads((self.recording_path/'manifest.json').read_text())
         except (OSError,ValueError) as exc:
             self.state='failed';self.status.setText('无法检查录制完整性：'+str(exc));return

@@ -129,6 +129,22 @@ class BilateralWearingWorkflow(GuidedWearingWorkflow):
                 f"第 {dialog.index + 1}/{len(STEPS)} 步：{BILATERAL_STEP_LABELS[step]}\n"
                 f"{'摆好姿势' if dialog.phase == 'prepare' else '保持静止'} · "
                 f"{remaining:.1f} 秒" + (f" · {counts} 包" if dialog.phase == "hold" else ""))
+            if hasattr(dialog, "pose_guide"):
+                dur = dialog.prepare_seconds.value() if dialog.phase == "prepare" else dialog.hold_seconds.value()
+                next_title = BILATERAL_STEP_LABELS[STEPS[dialog.index + 1]] if dialog.index + 1 < len(STEPS) else ""
+                min_cnt = min((len(dialog.samples_by_part[k][step]) for k in dialog._participants), default=0)
+                dialog.pose_guide.set_state(
+                    phase=dialog.phase,
+                    step_key=step,
+                    step_title=BILATERAL_STEP_LABELS[step],
+                    scope="bilateral",
+                    step_index=dialog.index,
+                    total_steps=len(STEPS),
+                    remaining_s=remaining,
+                    duration_s=float(dur),
+                    next_title=next_title,
+                    sample_note=f"各部位最少已收 {min_cnt} 包" if dialog.phase == "hold" else "",
+                )
             return
         if dialog.phase == "prepare":
             dialog.phase = "hold"

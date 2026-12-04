@@ -127,6 +127,25 @@ class GuidedWearingWorkflow:
                 f"第 {dialog.index + 1}/{len(dialog.steps)} 步：{step_label}\n"
                 f"{verb} · {remaining:.1f} 秒" +
                 (f" · 已收 {count} 包" if dialog.phase == "hold" else ""))
+            if hasattr(dialog, "pose_guide"):
+                from .calibration_pose_guide import scope_from_part
+                prep_dur = (dialog.first_prepare_seconds.value()
+                            if dialog.index == 0 and dialog.part in HAND_PARTS
+                            else dialog.prepare_seconds.value())
+                dur = prep_dur if dialog.phase == "prepare" else dialog.hold_seconds.value()
+                next_title = labels[dialog.steps[dialog.index + 1]] if dialog.index + 1 < len(dialog.steps) else ""
+                dialog.pose_guide.set_state(
+                    phase=dialog.phase,
+                    step_key=step,
+                    step_title=step_label,
+                    scope=scope_from_part(dialog.part),
+                    step_index=dialog.index,
+                    total_steps=len(dialog.steps),
+                    remaining_s=remaining,
+                    duration_s=float(dur),
+                    next_title=next_title,
+                    sample_note=f"已收 {count} 包" if dialog.phase == "hold" else "",
+                )
             return
         if dialog.phase == "prepare":
             dialog.phase = "hold"
@@ -152,6 +171,16 @@ class GuidedWearingWorkflow:
     def _finish(self) -> None:
         dialog = self.dialog
         dialog.phase = "done"
+        if hasattr(dialog, "pose_guide"):
+            from .calibration_pose_guide import scope_from_part
+            dialog.pose_guide.set_state(
+                phase="complete",
+                step_key="neutral",
+                step_title="穿戴标定采样完成",
+                scope=scope_from_part(dialog.part),
+                step_index=len(dialog.steps),
+                total_steps=len(dialog.steps),
+            )
         from .calibration_options import set_prior_enabled
         set_prior_enabled(dialog, True)
         dialog.timer.stop()

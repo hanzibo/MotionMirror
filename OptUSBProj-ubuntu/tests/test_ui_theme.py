@@ -412,6 +412,93 @@ class StudioThemeAndViewportTests(unittest.TestCase):
             finally:
                 reopened.close()
 
+    def test_calibration_pose_guide_renders_all_poses_and_tracks_combined_steps(self):
+        from optusbproj_ubuntu.calibration_pose_guide import (
+            CalibrationPoseGuideWidget,
+            canonical_pose,
+        )
+        from optusbproj_ubuntu.combined_calibration_gui import CombinedCalibrationDialog
+        from test_camera_calibration_gui import Owner
+
+        guide = CalibrationPoseGuideWidget()
+        guide.resize(720, 248)
+        try:
+            for scheme in ("dark", "light"):
+                apply_studio_theme(self.app, scheme=scheme, force=True)
+                for phase in ("idle", "delay", "prepare", "hold", "validation", "tail", "complete", "cancelled"):
+                    for step_key, scope in (
+                        ("neutral", "bilateral"),
+                        ("forward", "right"),
+                        ("oblique", "bilateral"),
+                        ("lateral", "left"),
+                        ("validation", "bilateral"),
+                        ("forward", "torso"),
+                        ("lateral", "torso"),
+                    ):
+                        guide.set_state(
+                            phase=phase,
+                            step_key=step_key,
+                            step_title=f"{step_key}",
+                            scope=scope,
+                            step_index=2,
+                            total_steps=11,
+                            remaining_s=2.4,
+                            duration_s=4.0,
+                            next_title="侧平举",
+                            sample_note="已采有效同期帧：42 帧" if phase == "hold" else "",
+                        )
+                        pixmap = guide.grab()
+                        self.assertFalse(pixmap.isNull())
+            self.assertEqual(canonical_pose("oblique_repeat"), "oblique")
+            self.assertEqual(canonical_pose("forward_repeat"), "forward")
+        finally:
+            guide.deleteLater()
+            apply_studio_theme(self.app, scheme="dark", force=True)
+
+        # Verify CombinedCalibrationDialog drives pose_guide through delay -> prepare -> hold -> complete
+        with TemporaryDirectory() as folder:
+            clock = [100.0]
+            owner = Owner(Path(folder) / "record", clock)
+            owner.engine.assignments = {
+                "left_upper_arm": "LA",
+                "left_forearm": "LF",
+                "right_upper_arm": "RA",
+                "right_forearm": "RF",
+            }
+            owner.engine.algorithm_modes = {k: "gyro_tilt" for k in owner.engine.assignments}
+            owner._pose_change_error = lambda: None
+            owner.camera_worker = type("Cam", (), {"capture_epoch": "e1"})()
+            owner.x1_preview_dialog = None
+            dialog = CombinedCalibrationDialog(owner)
+            dialog.auto_analyze.setChecked(False)
+            try:
+                self.assertEqual(dialog.pose_guide.state.phase, "idle")
+                with (
+                    patch("optusbproj_ubuntu.camera_calibration_gui.time.monotonic", side_effect=lambda: clock[0]),
+                    patch("optusbproj_ubuntu.camera_calibration_gui.time.monotonic_ns", side_effect=lambda: int(clock[0] * 1e9)),
+                ):
+                    dialog.begin()
+                    dialog.timer.stop()
+                    self.assertEqual(dialog.pose_guide.state.phase, "delay")
+                    clock[0] += dialog.delay.value() + 0.1
+                    owner.refresh()
+                    dialog.tick()
+                    self.assertEqual(dialog.pose_guide.state.phase, "prepare")
+                    seen_phases = {dialog.pose_guide.state.phase}
+                    seen_steps = {dialog.pose_guide.state.step_key}
+                    while dialog.active:
+                        clock[0] = dialog.deadline + 0.1
+                        owner.refresh()
+                        dialog.tick()
+                        seen_phases.add(dialog.pose_guide.state.phase)
+                        seen_steps.add(dialog.pose_guide.state.step_key)
+                    self.assertIn("hold", seen_phases)
+                    self.assertIn("oblique", seen_steps)
+                    self.assertEqual(dialog.pose_guide.state.phase, "complete")
+            finally:
+                dialog.close()
+                owner.close()
+
     def test_fusion_window_under_studio_theme_preserves_actors_roles_and_readability(self):
         apply_studio_theme(self.app, force=True)
 

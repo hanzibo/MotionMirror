@@ -107,6 +107,9 @@ class GuidedCalibrationDialog(QtWidgets.QDialog):
         self.steps_label.setWordWrap(True)
         layout.addWidget(self.steps_label)
         from .ui_theme import set_widget_role
+        from .calibration_pose_guide import CalibrationPoseGuideWidget
+        self.pose_guide = CalibrationPoseGuideWidget(self)
+        layout.addWidget(self.pose_guide)
         self.progress = QtWidgets.QLabel("尚未开始")
         self.progress.setWordWrap(True)
         self.progress.setMinimumHeight(85)
@@ -206,6 +209,17 @@ class GuidedCalibrationDialog(QtWidgets.QDialog):
                 "动作：中立 → 前举 → 侧举 → 再次前举验证 → 回到中立验证。"
                 "每一步先倒计时准备，再自动采样。")
             self.details.setText("保持肩部、肘部和绑带稳定；前臂测试时肘部伸直。")
+        if hasattr(self, "pose_guide"):
+            from .calibration_pose_guide import scope_from_part
+            self.pose_guide.set_state(
+                phase="idle",
+                step_key=self.steps[0],
+                step_title=f"共 {len(self.steps)} 步 · 准备开始",
+                scope=scope_from_part(self.part),
+                step_index=0,
+                total_steps=len(self.steps),
+                next_title="中立位",
+            )
         self._read_device()
 
     def _read_device(self) -> None:

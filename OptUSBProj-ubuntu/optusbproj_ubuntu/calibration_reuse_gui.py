@@ -50,6 +50,9 @@ class CalibrationReuseDialog(QtWidgets.QDialog):
         self.skip_bias.toggled.connect(lambda checked: self.force_bias.setChecked(False) if checked else None)
         layout.addWidget(self.force_bias)
         from .ui_theme import set_widget_role
+        from .calibration_pose_guide import CalibrationPoseGuideWidget
+        self.pose_guide = CalibrationPoseGuideWidget(self)
+        layout.addWidget(self.pose_guide)
         self.label = QtWidgets.QLabel('等待开始');self.label.setWordWrap(True)
         set_widget_role(self.label, 'wizardBanner');layout.addWidget(self.label)
         self.instruction = QtWidgets.QLabel('流程：参考准备（可选零偏重估）→ 自然下垂 → 前举 → 侧举 → 再前举验收 → 回到中立位。微动导致重估失败不会停止恢复。');self.instruction.setWordWrap(True);set_widget_role(self.instruction, 'wizardInstruction');layout.addWidget(self.instruction)
@@ -177,11 +180,35 @@ class CalibrationReuseDialog(QtWidgets.QDialog):
         error = context_error(self.profile, self.owner, epochs=self.epochs, camera_epoch=self.camera_epoch, vision_epoch=self.vision_epoch)
         if error:self.abort(error);return
         remaining = max(0, self.deadline-time.monotonic())
-        if self.state == 'delay':self.label.setText(f'开始前 {remaining:.1f} 秒')
+        if self.state == 'delay':
+            self.label.setText(f'开始前 {remaining:.1f} 秒')
+            self.pose_guide.set_state(
+                phase='delay',
+                step_key=self.steps[0][0] if self.steps else 'neutral',
+                step_title='离开电脑，准备恢复动作',
+                scope='bilateral',
+                step_index=0,
+                total_steps=len(self.steps),
+                remaining_s=remaining,
+                duration_s=max(0.1, float(self.delay.value())),
+                next_title=self.steps[0][1] if self.steps else '',
+            )
         else:
             phase, title, instruction, duration = self.steps[self.index]
             self.label.setText(f'{title} · {"准备" if self.state == "prepare" else "静止采样"} {remaining:.1f} 秒')
             self.instruction.setText(instruction)
+            next_title = self.steps[self.index + 1][1] if self.index + 1 < len(self.steps) else ''
+            self.pose_guide.set_state(
+                phase='prepare' if self.state == 'prepare' else 'hold',
+                step_key=phase,
+                step_title=title,
+                scope='bilateral',
+                step_index=self.index,
+                total_steps=len(self.steps),
+                remaining_s=remaining,
+                duration_s=float(self.prep.value() if self.state == 'prepare' else duration),
+                next_title=next_title,
+            )
         if remaining > 0:return
         if self.state in ('delay', 'hold'):
             if self.state == 'hold':
@@ -234,6 +261,14 @@ class CalibrationReuseDialog(QtWidgets.QDialog):
             self.result['bias_outcomes'] = self.bias_outcomes
             write_json(run/'report.json', self.result);self.report_path = run/'report.json'
             self.show_result();self.state = 'complete';self.label.setText('恢复验证完成 · 尚未应用')
+            self.pose_guide.set_state(
+                phase='complete',
+                step_key='neutral',
+                step_title='快速恢复验证完成',
+                scope='bilateral',
+                step_index=len(self.steps),
+                total_steps=len(self.steps),
+            )
         except (ValueError, OSError, KeyError, TypeError) as exc:
             self.result = None;self.error(f'恢复失败：{exc}\n采样目录（若写入成功）：{run}');self.state = 'failed'
             if (run/'capture.json').exists() and not (run/'report.json').exists():
@@ -269,6 +304,15 @@ class CalibrationReuseDialog(QtWidgets.QDialog):
     def abort(self, reason='用户取消；未应用穿戴/相机标定，已完成的静止零偏学习保留'):
         self.timer.stop();self.state = 'idle';self.result = None;self.apply.setEnabled(False)
         self.label.setText('恢复已停止');self.error(reason if isinstance(reason, str) else '用户取消；未应用标定');self.busy(False)
+        self.pose_guide.set_state(
+            phase='cancelled',
+            step_key='neutral',
+            step_title='快速恢复已停止',
+            scope='bilateral',
+            step_index=self.index,
+            total_steps=len(self.steps),
+            cue_text=reason if isinstance(reason, str) else '用户取消',
+        )
 
     def shutdown(self):
         if self.active:self.abort()
