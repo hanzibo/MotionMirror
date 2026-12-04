@@ -23,9 +23,13 @@ from optusbproj_ubuntu.studio_viewport import (
     part_color,
 )
 from optusbproj_ubuntu.ui_theme import (
+    LIGHT_THEME_PATH,
+    THEME_DARK_NAME,
+    THEME_LIGHT_NAME,
     THEME_NAME,
     THEME_PATH,
     apply_studio_theme,
+    current_theme_scheme,
     load_stylesheet,
     set_widget_role,
 )
@@ -38,36 +42,106 @@ class StudioThemeAndViewportTests(unittest.TestCase):
 
     def test_qss_loads_and_applies_without_qt_stylesheet_warnings(self):
         self.assertTrue(THEME_PATH.is_file())
-        qss = load_stylesheet()
-        self.assertIn('QToolButton[role="sectionHeader"]', qss)
+        self.assertTrue(LIGHT_THEME_PATH.is_file())
+        dark_qss = load_stylesheet(scheme="dark")
+        light_qss = load_stylesheet(scheme="light")
+        self.assertIn('QToolButton[role="sectionHeader"]', dark_qss)
+        self.assertIn('QToolButton[role="sectionHeader"]', light_qss)
 
         warnings: list[str] = []
         previous = QtCore.qInstallMessageHandler(
             lambda _mode, _ctx, message: warnings.append(message)
         )
         try:
-            applied = apply_studio_theme(self.app, force=True)
+            applied = apply_studio_theme(self.app, scheme="dark", force=True)
             self.assertTrue(applied)
-            self.assertEqual(self.app.property("studio_theme"), THEME_NAME)
-            self.assertFalse(apply_studio_theme(self.app))
-            self.assertEqual(self.app.styleSheet(), qss)
-            window_bg = self.app.palette().color(QtGui.QPalette.ColorRole.Window)
-            self.assertLess(window_bg.lightness(), 64)
+            self.assertEqual(self.app.property("studio_theme"), THEME_DARK_NAME)
+            self.assertEqual(current_theme_scheme(self.app), "dark")
+            self.assertFalse(apply_studio_theme(self.app, scheme="dark"))
+            self.assertEqual(self.app.styleSheet(), dark_qss)
+            dark_bg = self.app.palette().color(QtGui.QPalette.ColorRole.Window)
+            self.assertLess(dark_bg.lightness(), 64)
 
-            probe = QtWidgets.QPushButton("测试按钮")
-            set_widget_role(probe, "primary")
-            self.assertEqual(probe.property("role"), "primary")
-            probe.ensurePolished()
-            self.app.processEvents()
-            probe.deleteLater()
+            applied_light = apply_studio_theme(self.app, scheme="light")
+            self.assertTrue(applied_light)
+            self.assertEqual(self.app.property("studio_theme"), THEME_LIGHT_NAME)
+            self.assertEqual(current_theme_scheme(self.app), "light")
+            self.assertFalse(apply_studio_theme(self.app, scheme="light"))
+            self.assertEqual(self.app.styleSheet(), light_qss)
+            light_bg = self.app.palette().color(QtGui.QPalette.ColorRole.Window)
+            self.assertGreater(light_bg.lightness(), 200)
+
+            for role in ("primary", "danger", "dangerLarge", "warning"):
+                probe = QtWidgets.QPushButton("测试按钮")
+                set_widget_role(probe, role)
+                self.assertEqual(probe.property("role"), role)
+                probe.ensurePolished()
+                self.app.processEvents()
+                probe.deleteLater()
         finally:
             QtCore.qInstallMessageHandler(previous)
+            apply_studio_theme(self.app, scheme="dark", force=True)
 
         qss_warnings = [
             msg for msg in warnings
             if "Could not parse" in msg or "Unknown property" in msg
         ]
         self.assertEqual(qss_warnings, [], f"Unexpected QSS warnings: {qss_warnings}")
+
+    def test_auto_theme_follows_system_color_scheme_and_updates_live_window(self):
+        class FakeSource:
+            def seen_devices(self, max_age=3):
+                return {}
+
+            def seen_endpoints(self, max_age=3):
+                return {}
+
+            def poll_timed(self):
+                return []
+
+            def close(self):
+                pass
+
+        with TemporaryDirectory() as directory, patch.object(FusionWindow, "start_camera"):
+            with patch.object(
+                self.app.styleHints(),
+                "colorScheme",
+                return_value=QtCore.Qt.ColorScheme.Light,
+            ):
+                apply_studio_theme(self.app, scheme="auto", force=True)
+                self.assertEqual(current_theme_scheme(self.app), "light")
+                self.assertEqual(self.app.property("studio_theme_mode"), "auto")
+
+            window = FusionWindow(
+                FakeSource(), Path(directory) / "settings.json", {}, {},
+                camera_source="orbbec",
+            )
+            window.poll_timer.stop()
+            window.stats_timer.stop()
+            window.workspace_status_timer.stop()
+            try:
+                headings = window.findChildren(QtWidgets.QLabel, "bodySectionHeading")
+                self.assertTrue(headings)
+                self.assertTrue(all("#0369A1" in h.styleSheet() for h in headings))
+                light_bg = tuple(round(c, 2) for c in window.plotter.background_color.float_rgb)
+                self.assertGreater(sum(light_bg) / 3.0, 0.7)
+
+                # Simulate live OS switch from Light -> Dark while window is open.
+                watcher = self.app._studio_theme_watcher
+                watcher._on_qt_scheme_changed(QtCore.Qt.ColorScheme.Dark)
+                self.assertEqual(current_theme_scheme(self.app), "dark")
+                self.assertEqual(self.app.property("studio_theme"), THEME_DARK_NAME)
+                self.assertTrue(all("#7DD3FC" in h.styleSheet() for h in headings))
+                dark_bg = tuple(round(c, 2) for c in window.plotter.background_color.float_rgb)
+                self.assertLess(sum(dark_bg) / 3.0, 0.25)
+
+                # Simulate live OS switch back Dark -> Light.
+                watcher._on_qt_scheme_changed(QtCore.Qt.ColorScheme.Light)
+                self.assertEqual(current_theme_scheme(self.app), "light")
+                self.assertTrue(all("#0369A1" in h.styleSheet() for h in headings))
+            finally:
+                window.close()
+                apply_studio_theme(self.app, scheme="dark", force=True)
 
     def test_studio_viewport_palette_and_floor_grid(self):
         self.assertFalse(STUDIO_MESH_KWARGS["smooth_shading"])

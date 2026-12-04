@@ -1,6 +1,8 @@
 """Main-window panel construction; keeps widget attributes and layout order stable."""
+import weakref
+
 from PySide6 import QtCore, QtGui, QtWidgets
-from .ui_theme import set_widget_role
+from .ui_theme import current_theme_scheme, register_theme_listener, set_widget_role
 from .skeleton import PARTS
 from .pose import GYRO_TILT, VENDOR_RPY, GYRO_RGBD, MAHONY, VQF, MADGWICK
 from wt901_viz.imu_backends import vqf_available
@@ -132,9 +134,18 @@ def build_body_panel(window, layout):
             section = next_section
             heading = QtWidgets.QLabel(section)
             heading.setObjectName("bodySectionHeading")
-            heading.setStyleSheet(
-                "color: #7DD3FC; font-weight: bold; "
-                "padding-top: 10px; padding-bottom: 2px;")
+            heading_ref = weakref.ref(heading)
+            def _style_heading(scheme, ref=heading_ref):
+                lbl = ref()
+                if lbl is None:
+                    return False
+                color = "#0369A1" if scheme == "light" else "#7DD3FC"
+                lbl.setStyleSheet(
+                    f"color: {color}; font-weight: bold; "
+                    "padding-top: 10px; padding-bottom: 2px;")
+                return True
+            _style_heading(current_theme_scheme())
+            register_theme_listener(_style_heading)
             set_widget_role(heading, "sectionHeading")
             grid.addWidget(heading, row, 0, 1, 4)
             row += 1
