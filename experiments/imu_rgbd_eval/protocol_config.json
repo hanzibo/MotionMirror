@@ -1,0 +1,163 @@
+{
+  "format": "wt901-imu-rgbd-apriltag-protocol-v1",
+  "apriltag": {
+    "family": "tag36h11",
+    "detector": "apriltag3",
+    "quad_decimate": 1.0,
+    "decode_sharpening": 0.25,
+    "default_size_mm": 80.0,
+    "part_to_tag_id": {
+      "left_upper_arm": 23,
+      "right_upper_arm": 20,
+      "left_forearm": 22,
+      "right_forearm": 21
+    },
+    "tag_sizes_mm": {
+      "20": 80.0,
+      "21": 80.0,
+      "22": 80.0,
+      "23": 80.0
+    },
+    "hard_reject": {
+      "min_edge_px": 16.0,
+      "max_reproj_px": 3.0
+    },
+    "eval_quality": {
+      "min_edge_px": 24.0,
+      "max_reproj_px": 1.5,
+      "reject_ambiguous": true,
+      "checkpoint_max_gyro_dps": 15.0,
+      "checkpoint_min_frames": 8
+    }
+  },
+  "recording": {
+    "save_depth_maps": false,
+    "jpeg_quality": 92,
+    "tail_trim_seconds": 0.0,
+    "recommended_distance_m": [1.2, 1.6],
+    "data_root": "experiments/imu_rgbd_eval/data",
+    "hardware_extrinsics_path": "experiments/imu_rgbd_eval/hardware/tag_imu_extrinsics.json"
+  },
+  "fusion_frozen_params": {
+    "tau_s": 3.0,
+    "max_rate_deg_s": 3.0,
+    "max_offset_deg": 30.0,
+    "min_innovation_deg": 1.0,
+    "max_innovation_deg": 30.0,
+    "max_tilt_diff_deg": 15.0,
+    "min_horizontal_norm": 0.35,
+    "min_keypoint_confidence": 0.6,
+    "min_depth_support": 0.7,
+    "max_bone_length_rel_err": 0.25,
+    "max_visual_age_ms": 500.0,
+    "max_imu_gap_ms": 100.0
+  },
+  "recovery_criterion": {
+    "threshold_deg": 10.0,
+    "hold_seconds": 1.0
+  },
+  "protocol_5min_checkpoints": [
+    {
+      "id": "cp0_start",
+      "phase": "checkpoint",
+      "label": "CP0 起始定点校验（双臂斜前抬约40°，4个Tag清晰朝向相机，静止保持）",
+      "duration_s": 8
+    },
+    {
+      "id": "motion_1",
+      "phase": "motion_unobstructed",
+      "label": "第1段：无遮挡舒适上肢运动（前举、侧举、屈肘、伸展）",
+      "duration_s": 50
+    },
+    {
+      "id": "cp1_1min",
+      "phase": "checkpoint",
+      "label": "CP1 第1分钟定点校验（回到4-Tag可见校验姿势，静止保持）",
+      "duration_s": 6
+    },
+    {
+      "id": "occlusion_1",
+      "phase": "occlusion",
+      "label": "第2段A：遮挡测试（挡板遮挡手臂或转身自遮挡约15秒）",
+      "duration_s": 15
+    },
+    {
+      "id": "recovery_1",
+      "phase": "recovery",
+      "label": "第2段B：遮挡解除恢复（面向相机保持双臂斜前抬可见，观察纠偏恢复）",
+      "duration_s": 15
+    },
+    {
+      "id": "motion_2",
+      "phase": "motion_unobstructed",
+      "label": "第2段C：继续无遮挡自由上肢运动",
+      "duration_s": 24
+    },
+    {
+      "id": "cp2_2min",
+      "phase": "checkpoint",
+      "label": "CP2 第2分钟定点校验（回到4-Tag可见校验姿势，静止保持）",
+      "duration_s": 6
+    },
+    {
+      "id": "near_vertical_1",
+      "phase": "near_vertical",
+      "label": "第3段A：近竖直垂臂保持（双臂自然下垂微动，测试航向不可观测门控）",
+      "duration_s": 20
+    },
+    {
+      "id": "motion_3",
+      "phase": "motion_unobstructed",
+      "label": "第3段B：无遮挡上肢运动",
+      "duration_s": 34
+    },
+    {
+      "id": "cp3_3min",
+      "phase": "checkpoint",
+      "label": "CP3 第3分钟定点校验（回到4-Tag可见校验姿势，静止保持）",
+      "duration_s": 6
+    },
+    {
+      "id": "occlusion_2",
+      "phase": "occlusion",
+      "label": "第4段A：第二次遮挡测试（约15秒）",
+      "duration_s": 15
+    },
+    {
+      "id": "recovery_2",
+      "phase": "recovery",
+      "label": "第4段B：遮挡解除恢复（面向相机保持双臂斜前抬可见）",
+      "duration_s": 15
+    },
+    {
+      "id": "motion_4",
+      "phase": "motion_unobstructed",
+      "label": "第4段C：继续无遮挡上肢运动",
+      "duration_s": 24
+    },
+    {
+      "id": "cp4_4min",
+      "phase": "checkpoint",
+      "label": "CP4 第4分钟定点校验（回到4-Tag可见校验姿势，静止保持）",
+      "duration_s": 6
+    },
+    {
+      "id": "near_vertical_2",
+      "phase": "near_vertical",
+      "label": "第5段A：近竖直垂臂保持（15秒）",
+      "duration_s": 15
+    },
+    {
+      "id": "motion_5",
+      "phase": "motion_unobstructed",
+      "label": "第5段B：最后一段无遮挡上肢运动",
+      "duration_s": 33
+    },
+    {
+      "id": "cp5_end",
+      "phase": "checkpoint",
+      "label": "CP5 第5分钟终测校验（回到4-Tag可见校验姿势，静止保持）",
+      "duration_s": 8
+    }
+  ]
+}

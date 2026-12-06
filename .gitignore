@@ -50,3 +50,6 @@ OptUSBProj-ubuntu/config/real_robot_hand_checkpoints/
 
 # Downloaded MediaPipe task model (not source code).
 OptUSBProj-ubuntu/assets/mediapipe/*.task
+
+# Large local IMU-RGBD-AprilTag experiment recordings & generated outputs.
+experiments/imu_rgbd_eval/data/
