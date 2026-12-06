@@ -18,7 +18,8 @@ COND_META = {
     "imu_only": ("IMU-only", "#ef4444", "o", "--"),
     "rgbd_only": ("RGB-D-only", "#f59e0b", "s", ":"),
     "ungated_fusion": ("Ungated Fusion", "#8b5cf6", "^", "-."),
-    "gated_fusion": ("Gated Fusion (Ours)", "#10b981", "D", "-"),
+    "gated_fusion": ("Gated Fusion (±30°)", "#10b981", "D", "-"),
+    "gated_fusion_unlimited": ("Gated Fusion (Unlimited)", "#0ea5e9", "P", "-"),
     "ablation_no_visual_quality": ("No Visual-Quality Gate", "#ec4899", "v", "--"),
     "ablation_no_observability": ("No Observability Gate", "#06b6d4", "<", "--"),
     "ablation_no_consistency": ("No Consistency Gate", "#6366f1", ">", "--"),
@@ -34,7 +35,11 @@ def _save_fig(fig, out_dir: Path, stem: str) -> None:
 def plot_checkpoint_drift(summary: dict, out_dir: Path) -> None:
     """Fig 1: Periodic checkpoint (0..5 min) pooled segment-direction & heading error."""
     conds = summary.get("conditions", {})
-    main_keys = [k for k in ("imu_only", "rgbd_only", "ungated_fusion", "gated_fusion") if k in conds]
+    main_keys = [
+        k
+        for k in ("imu_only", "rgbd_only", "ungated_fusion", "gated_fusion", "gated_fusion_unlimited")
+        if k in conds
+    ]
     if not main_keys or not conds[main_keys[0]].get("pooled_checkpoints"):
         return
 
@@ -90,7 +95,11 @@ def plot_checkpoint_drift(summary: dict, out_dir: Path) -> None:
 def plot_condition_bars(summary: dict, out_dir: Path) -> None:
     """Fig 2: Pooled error comparison across the 4 main conditions (and ablations if present)."""
     conds = summary.get("conditions", {})
-    keys = [k for k in ("imu_only", "rgbd_only", "ungated_fusion", "gated_fusion") if k in conds]
+    keys = [
+        k
+        for k in ("imu_only", "rgbd_only", "ungated_fusion", "gated_fusion", "gated_fusion_unlimited")
+        if k in conds
+    ]
     if not keys:
         return
 
@@ -137,6 +146,7 @@ def plot_condition_bars(summary: dict, out_dir: Path) -> None:
         k
         for k in (
             "gated_fusion",
+            "gated_fusion_unlimited",
             "ablation_no_visual_quality",
             "ablation_no_observability",
             "ablation_no_consistency",

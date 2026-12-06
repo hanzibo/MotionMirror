@@ -224,6 +224,8 @@ class TagPose:
     min_edge_px: float
     mean_edge_px: float
     corners: np.ndarray
+    alt_rotation_c_t: np.ndarray | None = None
+    alt_error_px: float | None = None
 
 
 def estimate_tag_pose(
@@ -265,6 +267,8 @@ def estimate_tag_pose(
     if best_err > max_reproj_px:
         return None, f"reproj_too_large({best_err:.2f}>{max_reproj_px:g}px)"
     ambiguous = len(candidates) > 1 and candidates[1][0] <= max(0.15, best_err * 1.2)
+    alt_rot = candidates[1][3] if len(candidates) > 1 else None
+    alt_err = float(candidates[1][0]) if len(candidates) > 1 else None
     return (
         TagPose(
             tag_id=int(tag_id),
@@ -276,6 +280,8 @@ def estimate_tag_pose(
             min_edge_px=min_e,
             mean_edge_px=mean_e,
             corners=corners_arr,
+            alt_rotation_c_t=alt_rot,
+            alt_error_px=alt_err,
         ),
         "ambiguous" if ambiguous else "ok",
     )
@@ -399,6 +405,8 @@ def detect_tags_in_frame(
                 "tvec_m": pose.tvec.tolist(),
                 "rvec": pose.rvec.tolist(),
                 "R_camera_from_tag": pose.rotation_c_t.tolist(),
+                "alt_R_camera_from_tag": None if pose.alt_rotation_c_t is None else pose.alt_rotation_c_t.tolist(),
+                "alt_error_px": pose.alt_error_px,
                 "corners_px": pose.corners.tolist(),
             }
     return results

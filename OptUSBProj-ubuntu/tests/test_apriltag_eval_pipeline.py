@@ -98,7 +98,13 @@ class TestAprilTagHandEyeAndGeometry(unittest.TestCase):
 
 
 class TestSynthetic5MinCheckpointsAndEval(unittest.TestCase):
-    def _build_synthetic_session(self, root: Path) -> tuple[Path, Path]:
+    def _build_synthetic_session(
+        self,
+        root: Path,
+        *,
+        drift_deg_per_min: float = 4.0,
+        inject_ippe_flips: bool = False,
+    ) -> tuple[Path, Path]:
         from optusbproj_ubuntu.fusion_recording import IMU_FIELDS
         from optusbproj_ubuntu.rgbd_pose import NAMES
 
@@ -215,8 +221,8 @@ class TestSynthetic5MinCheckpointsAndEval(unittest.TestCase):
                 in_nv = near_vertical[0] <= t <= near_vertical[1]
                 in_cp = any(s <= t <= e for s, e, _ in checkpoints)
 
-                # Linear IMU heading drift: +4 deg/min => +20 deg at 5 min
-                drift_deg = 4.0 * (t / 60.0)
+                # Linear IMU heading drift: configurable deg/min
+                drift_deg = drift_deg_per_min * (t / 60.0)
                 drift_w = Rotation.from_rotvec(up_w * math.radians(drift_deg)).as_matrix()
 
                 # True segment pose in IMU world W:
@@ -310,7 +316,7 @@ class TestSynthetic5MinCheckpointsAndEval(unittest.TestCase):
                     for p in parts:
                         r_ct_true = q_mat @ true_r_ws @ r_st_map[p]
                         tid = str(DEFAULT_PART_TO_TAG_ID[p])
-                        tags_dict[tid] = {
+                        entry = {
                             "tag_id": int(tid),
                             "valid": True,
                             "status": "ok",
@@ -320,6 +326,19 @@ class TestSynthetic5MinCheckpointsAndEval(unittest.TestCase):
                             "mean_edge_px": 35.0,
                             "R_camera_from_tag": r_ct_true.tolist(),
                         }
+                        if inject_ippe_flips and p == "left_upper_arm" and t >= 60.0:
+                            # Simulate planar-mirror IPPE flip: primary flipped 55 deg, alt holds true pose
+                            r_ct_flip = r_ct_true @ Rotation.from_euler("x", 55.0, degrees=True).as_matrix()
+                            if vis_idx == 180:
+                                # Single unrecoverable tilt outlier (both candidates invalid)
+                                entry["R_camera_from_tag"] = r_ct_flip.tolist()
+                                entry["alt_R_camera_from_tag"] = r_ct_flip.tolist()
+                                entry["alt_error_px"] = 0.45
+                            else:
+                                entry["R_camera_from_tag"] = r_ct_flip.tolist()
+                                entry["alt_R_camera_from_tag"] = r_ct_true.tolist()
+                                entry["alt_error_px"] = 0.40
+                        tags_dict[tid] = entry
                 tag_f.write(json.dumps({"captured_mono_ns": stamp, "frame": f"frames/{vis_idx:08d}.jpg", "tags": tags_dict}) + "\n")
 
         return session, ext_path
@@ -384,6 +403,52 @@ class TestSynthetic5MinCheckpointsAndEval(unittest.TestCase):
             self.assertEqual(agg["participant_count"], 1)
             self.assertIn("gated_minus_imu_only", agg["paired_bootstrap_comparisons"])
             self.assertLess(agg["paired_bootstrap_comparisons"]["gated_minus_imu_only"]["mean_diff_deg"], -5.0)
+
+    def test_ippe_disambiguation_and_unlimited_cumulative_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # +12 deg/min => +60 deg drift at 5 min (exceeds default +/-30 deg bound)
+            session, ext_path = self._build_synthetic_session(
+                root,
+                drift_deg_per_min=12.0,
+                inject_ippe_flips=True,
+            )
+            out_dir = root / "analysis_opt_a"
+            summary = evaluate_session(
+                session,
+                out_dir,
+                config_path=EVAL_ROOT / "protocol_config.json",
+                extrinsics_path=ext_path,
+                include_ablations=True,
+                use_live_runtime=True,
+            )
+
+            # 1) IPPE gravity-tilt disambiguation rescues flipped frames and rejects unrecoverable outlier
+            ippe = summary["ippe_disambiguation_stats"]["left_upper_arm"]
+            self.assertGreater(ippe["disambiguated"], 200)
+            self.assertEqual(ippe["tilt_rejected"], 1)
+
+            conds = summary["conditions"]
+            self.assertIn("gated_fusion_unlimited", conds)
+            imu_lua_cp5 = conds["imu_only"]["parts"]["left_upper_arm"]["checkpoints"][-1]
+            # CP0 midpoint (3s) -> CP5 midpoint (297s) = 4.9 min => 4.9 * 12 = 58.8 deg relative drift
+            self.assertAlmostEqual(imu_lua_cp5["heading_drift_abs_median_deg"], 58.8, delta=0.5)
+            self.assertLess(imu_lua_cp5["tilt_error_median_deg"], 1.0)
+
+            # 2) Default +/-30 deg bound saturates near 28.8 deg residual while unlimited tracks full drift
+            gated_cp5 = conds["gated_fusion"]["parts"]["right_forearm"]["checkpoints"][-1]
+            unlim_cp5 = conds["gated_fusion_unlimited"]["parts"]["right_forearm"]["checkpoints"][-1]
+            self.assertGreater(
+                conds["gated_fusion"]["parts"]["right_forearm"]["gates"].get("cumulative_bound_reached", 0),
+                0,
+            )
+            self.assertEqual(
+                conds["gated_fusion_unlimited"]["parts"]["right_forearm"]["gates"].get("cumulative_bound_reached", 0),
+                0,
+            )
+            self.assertAlmostEqual(gated_cp5["heading_drift_abs_median_deg"], 28.8, delta=2.0)
+            self.assertLess(unlim_cp5["heading_drift_abs_median_deg"], 3.0)
+            self.assertLess(abs(unlim_cp5["fusion_offset_median_deg"] + 59.4), 3.0)
 
 
 class TestLightweightRecorderAndGUI(unittest.TestCase):

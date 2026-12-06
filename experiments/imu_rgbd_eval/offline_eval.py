@@ -31,7 +31,9 @@ from apriltag_ref import (  # noqa: E402
     DEFAULT_PART_TO_TAG_ID,
     DEFAULT_TAG_SIZE_MM,
     angle_deg,
+    camera_model,
     detect_session_apriltags,
+    estimate_tag_pose,
     project_so3,
     robust_mean_rotation,
     rotation_angle_deg,
@@ -42,6 +44,7 @@ from apriltag_ref import (  # noqa: E402
 
 MAIN_CONDITIONS = ("imu_only", "rgbd_only", "ungated_fusion", "gated_fusion")
 ABLATION_CONDITIONS = (
+    "gated_fusion_unlimited",
     "ablation_no_visual_quality",
     "ablation_no_observability",
     "ablation_no_consistency",
@@ -65,7 +68,7 @@ class GatePolicy:
     min_innovation_deg: float = 1.0
     tau_s: float = 3.0
     max_rate_deg_s: float = 3.0
-    max_offset_deg: float = 30.0
+    max_offset_deg: float | None = 30.0
     max_visual_age_ms: float = 500.0
 
 
@@ -97,8 +100,10 @@ def build_policies(params: dict, *, include_ablations: bool = False) -> list[Gat
         GatePolicy(name="gated_fusion", use_visual_updates=True, **common),
     ]
     if include_ablations:
+        unlimited_common = dict(common, max_offset_deg=None)
         policies.extend(
             [
+                GatePolicy(name="gated_fusion_unlimited", use_visual_updates=True, **unlimited_common),
                 GatePolicy(name="ablation_no_visual_quality", check_visual_quality=False, **common),
                 GatePolicy(name="ablation_no_observability", check_observability=False, **common),
                 GatePolicy(name="ablation_no_consistency", check_consistency=False, **common),
@@ -199,11 +204,12 @@ class PolicyHeadingCorrector:
         max_step = math.radians(self.policy.max_rate_deg_s) * dt
         delta = float(np.clip(alpha * innovation, -max_step, max_step))
         candidate = self.offset_rad + delta
-        max_off = math.radians(self.policy.max_offset_deg)
-        if abs(candidate) > max_off:
-            self.limit_reached = True
-            self.bound_exceeded_count += 1
-            return False, "cumulative_bound_reached", innov_deg
+        if self.policy.max_offset_deg is not None:
+            max_off = math.radians(self.policy.max_offset_deg)
+            if abs(candidate) > max_off:
+                self.limit_reached = True
+                self.bound_exceeded_count += 1
+                return False, "cumulative_bound_reached", innov_deg
 
         self.offset_rad = candidate
         self.limit_reached = False
@@ -473,8 +479,25 @@ def evaluate_session(
     if not imu_data:
         raise ValueError("没有可用的已标定上肢部位进行评估")
 
-    # Helper to fetch valid high-quality AprilTag pose at timestamp.
-    def valid_tag_rot(part: str, stamp_ns: int) -> tuple[np.ndarray | None, str]:
+    # Optional camera intrinsics for on-the-fly IPPE alt-candidate recovery on cached apriltag.jsonl
+    cam_k = cam_d = None
+    calib_file = session / "camera_calibration.json"
+    if calib_file.is_file():
+        try:
+            cam_cal = json.loads(calib_file.read_text(encoding="utf-8"))
+            intr = cam_cal.get("color_intrinsic") or {}
+            if intr.get("width") and intr.get("height"):
+                cam_k, cam_d = camera_model(cam_cal, (int(intr["height"]), int(intr["width"]), 3))
+        except Exception:
+            cam_k = cam_d = None
+
+    # Helper to fetch valid high-quality AprilTag pose with heading-free IPPE gravity-tilt disambiguation.
+    # Uses ONLY gravity tilt (accelerometer-stabilized vertical, identical across all 4 conditions)
+    # to reject/disambiguate planar-mirror IPPE flips on slightly bowed tags without circularity.
+    ippe_stats = {p: {"disambiguated": 0, "tilt_rejected": 0} for p in imu_data}
+    up_camera_true_by_part: dict[str, np.ndarray] = {}
+
+    def _raw_tag_entry(part: str, stamp_ns: int) -> tuple[dict | None, str]:
         tid = str(imu_data[part]["tag_id"])
         tags = tags_by_stamp.get(stamp_ns)
         if not tags or tid not in tags:
@@ -488,29 +511,77 @@ def evaluate_session(
             return None, "tag_edge_small"
         if float(info.get("error_px", 999.0)) > max_reproj_eval:
             return None, "tag_reproj_large"
-        r_ct = r_cam_align @ project_so3(np.asarray(info["R_camera_from_tag"], dtype=float))
-        return r_ct, "ok"
+        return info, "ok"
 
-    # Compute per-part CP0 (initial anchor) mean R_CT and mean R_CS_pure for relative drift & Method A fallback.
+    def _alt_tag_rot(part: str, tag_info: dict) -> tuple[np.ndarray | None, float | None]:
+        if tag_info.get("alt_R_camera_from_tag") is not None:
+            return (
+                r_cam_align @ project_so3(np.asarray(tag_info["alt_R_camera_from_tag"], dtype=float)),
+                tag_info.get("alt_error_px"),
+            )
+        if cam_k is not None and cam_d is not None and tag_info.get("corners_px") is not None:
+            tid = int(imu_data[part]["tag_id"])
+            pose, _ = estimate_tag_pose(
+                tid,
+                np.asarray(tag_info["corners_px"], dtype=float),
+                sizes[tid],
+                cam_k,
+                cam_d,
+                min_edge_px=min_edge_eval,
+                max_reproj_px=max(max_reproj_eval, 3.0),
+            )
+            if pose is not None and pose.alt_rotation_c_t is not None:
+                return r_cam_align @ project_so3(pose.alt_rotation_c_t), pose.alt_error_px
+        return None, None
+
+    def valid_tag_rot(part: str, stamp_ns: int, *, r_ws: np.ndarray | None = None, allow_disambig: bool = True) -> tuple[np.ndarray | None, str]:
+        tag_info, status = _raw_tag_entry(part, stamp_ns)
+        if tag_info is None:
+            return None, status
+        r_ct = r_cam_align @ project_so3(np.asarray(tag_info["R_camera_from_tag"], dtype=float))
+        if not allow_disambig or r_ws is None:
+            return r_ct, "ok"
+        r_st_eff = imu_data[part].get("R_ST_effective")
+        up_true = up_camera_true_by_part.get(part)
+        if r_st_eff is None or up_true is None:
+            return r_ct, "ok"
+        # Pure gravity vector in sensor frame S (depends only on accelerometer tilt, zero heading/fusion!)
+        g_sensor = unit(r_ws.T @ imu_data[part]["up_world"])
+        g_cam_primary = unit(r_ct @ r_st_eff.T @ g_sensor)
+        tilt_err_primary = angle_deg(g_cam_primary, up_true)
+        if tilt_err_primary <= 15.0:
+            return r_ct, "ok"
+        alt_r_ct, alt_err_px = _alt_tag_rot(part, tag_info)
+        if alt_r_ct is not None and (alt_err_px is None or float(alt_err_px) <= max(max_reproj_eval, 1.5)):
+            g_cam_alt = unit(alt_r_ct @ r_st_eff.T @ g_sensor)
+            if angle_deg(g_cam_alt, up_true) <= 12.0:
+                ippe_stats[part]["disambiguated"] += 1
+                return alt_r_ct, "ippe_disambiguated"
+        ippe_stats[part]["tilt_rejected"] += 1
+        return None, "tag_ippe_tilt_outlier"
+
+    # Compute per-part CP0 (initial anchor) mean R_CT, mean R_CS_pure, and true hardware gravity vertical in camera frame.
     cp0_window = (
         (checkpoints[0]["start_ns"], checkpoints[0]["end_ns"])
         if checkpoints
         else (origin_ns, origin_ns + 10_000_000_000)
     )
     for part, info in imu_data.items():
-        ct_rots, cs_rots = [], []
+        ct_rots, cs_rots, ws_rots = [], [], []
         for row in vision_rows:
             stamp = int(row["captured_mono_ns"])
             if not cp0_window[0] <= stamp <= cp0_window[1]:
                 continue
-            r_ct, _ = valid_tag_rot(part, stamp)
+            r_ct, _ = valid_tag_rot(part, stamp, allow_disambig=False)
             r_ws = info["series"].at(stamp)
             if r_ct is not None and r_ws is not None:
                 ct_rots.append(r_ct)
                 cs_rots.append(info["Q"] @ r_ws)
+                ws_rots.append(r_ws)
         if ct_rots:
             mean_ct, _ = robust_mean_rotation(ct_rots)
             mean_cs, _ = robust_mean_rotation(cs_rots)
+            mean_ws, _ = robust_mean_rotation(ws_rots)
             info["cp0_R_CT"] = mean_ct
             info["cp0_R_CS"] = mean_cs
             info["cp0_samples"] = len(ct_rots)
@@ -521,12 +592,24 @@ def evaluate_session(
             else:
                 info["R_ST_effective"] = info["R_ST"]
                 info["reference_mode"] = "hand_eye_r_st"
+            # True physical vertical in camera frame inferred from CP0 static tag + IMU gravity.
+            q_tag_cp0 = mean_ct @ info["R_ST_effective"].T @ mean_ws.T
+            up_camera_true_by_part[part] = unit(q_tag_cp0 @ info["up_world"])
         else:
             info["cp0_R_CT"] = None
             info["cp0_R_CS"] = None
             info["cp0_samples"] = 0
             info["R_ST_effective"] = info["R_ST"]
             info["reference_mode"] = "hand_eye_r_st" if info["R_ST"] is not None else "unavailable"
+            up_camera_true_by_part[part] = up_camera
+
+    # Pre-resolve reference AprilTag poses ONCE identically for all compared conditions!
+    resolved_tags: dict[str, dict[int, tuple[np.ndarray | None, str]]] = {p: {} for p in imu_data}
+    for part, info in imu_data.items():
+        for row in vision_rows:
+            stamp = int(row["captured_mono_ns"])
+            r_ws = info["series"].at(stamp)
+            resolved_tags[part][stamp] = valid_tag_rot(part, stamp, r_ws=r_ws, allow_disambig=True)
 
     policies = build_policies(fusion_params, include_ablations=include_ablations)
     condition_summaries: dict[str, dict] = {}
@@ -560,7 +643,7 @@ def evaluate_session(
                 completed = int(row.get("completed_mono_ns", stamp))
                 t_s = (stamp - origin_ns) / 1e9
                 r_ws = info["series"].at(stamp)
-                r_ct, tag_reason = valid_tag_rot(part, stamp)
+                r_ct, tag_reason = resolved_tags[part][stamp]
                 if r_ct is not None:
                     tag_valid_count += 1
 
@@ -784,6 +867,8 @@ def evaluate_session(
         "experiment_meta": manifest.get("experiment_meta"),
         "software_provenance": manifest.get("software_provenance"),
         "camera_up": up_camera.tolist(),
+        "camera_up_true_by_part": {p: up_camera_true_by_part[p].tolist() for p in imu_data},
+        "ippe_disambiguation_stats": ippe_stats,
         "parts_evaluated": list(imu_data.keys()),
         "part_to_tag_id": {p: imu_data[p]["tag_id"] for p in imu_data},
         "checkpoint_count": len(checkpoints),
