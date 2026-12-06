@@ -28,10 +28,9 @@ from scipy.spatial.transform import Rotation
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = REPO_ROOT / "OptUSBProj-ubuntu"
-if str(PKG_ROOT) not in sys.path:
-    sys.path.insert(0, str(PKG_ROOT))
-if str(Path(__file__).resolve().parent) not in sys.path:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+for _p in (REPO_ROOT, PKG_ROOT, Path(__file__).resolve().parent):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from apriltag_ref import (  # noqa: E402
     DEFAULT_PART_TO_TAG_ID,
