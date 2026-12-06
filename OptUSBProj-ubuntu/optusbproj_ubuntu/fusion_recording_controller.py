@@ -5,8 +5,52 @@ State stays on the window for dialog/replay compatibility; no GUI imports.
 from __future__ import annotations
 
 from pathlib import Path
+import platform
+import subprocess
+import sys
 import time
 import numpy as np
+
+
+def _collect_software_provenance() -> dict:
+    info = {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "numpy": getattr(np, "__version__", None),
+    }
+    try:
+        import cv2
+        info["opencv"] = getattr(cv2, "__version__", None)
+    except Exception:
+        info["opencv"] = None
+    try:
+        repo = Path(__file__).resolve().parents[2]
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=repo,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            text=True,
+        ).strip()
+        info["git_commit"] = sha
+    except Exception:
+        info["git_commit"] = None
+    return info
+
+
+def _collect_neutral_matrices(engine) -> dict:
+    result = {}
+    mode_neutral = getattr(engine, "mode_neutral", None) or {}
+    for device_id, by_mode in mode_neutral.items():
+        if not isinstance(by_mode, dict):
+            continue
+        encoded = {}
+        for mode, mat in by_mode.items():
+            if mat is not None:
+                encoded[str(mode)] = np.asarray(mat, dtype=float).tolist()
+        if encoded:
+            result[str(device_id)] = encoded
+    return result
 
 
 class FusionRecordingController:
@@ -47,12 +91,28 @@ class FusionRecordingController:
             window.record_schedule_status.setText("RGB-D 尚未就绪，请先启动相机并等待预热完成")
             return False
         default_parent = Path(__file__).resolve().parent.parent / "recordings"
+        exp_opts = dict(getattr(window, "_experiment_record_options", None) or {})
+        parent = Path(exp_opts["parent"]) if exp_opts.get("parent") else default_parent
+        recorder_kwargs = {
+            "max_pending_frames": 16 if window.camera_source in ("orbbec", "calibrated_webcam") else 64,
+            "assignments": window.engine.assignments,
+            "axis_mappings": window.engine.axis_mappings,
+            "algorithm_modes": window.engine.algorithm_modes,
+        }
+        if "jpeg_quality" in exp_opts:
+            recorder_kwargs["jpeg_quality"] = int(exp_opts["jpeg_quality"])
+        if "tail_trim_seconds" in exp_opts:
+            recorder_kwargs["tail_trim_seconds"] = float(exp_opts["tail_trim_seconds"])
+        if "save_depth_maps" in exp_opts:
+            recorder_kwargs["save_depth_maps"] = bool(exp_opts["save_depth_maps"])
+        if exp_opts.get("session_dir"):
+            recorder_kwargs["session_dir"] = Path(exp_opts["session_dir"])
+        if exp_opts.get("experiment_meta") is not None:
+            recorder_kwargs["experiment_meta"] = exp_opts["experiment_meta"]
+        if exp_opts.get("apriltag_config") is not None:
+            recorder_kwargs["apriltag_config"] = exp_opts["apriltag_config"]
         try:
-            window.session = self.recorder_factory(
-                default_parent, max_pending_frames=16 if window.camera_source in ("orbbec", "calibrated_webcam") else 64,
-                assignments=window.engine.assignments,
-                axis_mappings=window.engine.axis_mappings,
-                algorithm_modes=window.engine.algorithm_modes)
+            window.session = self.recorder_factory(parent, **recorder_kwargs)
         except OSError as exc:
             self.warn("无法开始录制", str(exc))
             return False
@@ -61,6 +121,10 @@ class FusionRecordingController:
         from copy import deepcopy
         window.session.natural_hand_references_at_start=deepcopy(window.engine.natural_hand_references)
         window.session.calibration_references_at_start=deepcopy(window.engine.calibration_references)
+        window.session.neutral_matrices_at_start=_collect_neutral_matrices(window.engine)
+        window.session.software_provenance=_collect_software_provenance()
+        if window.session.apriltag_config is None and hasattr(window, "apriltag_experiment_config"):
+            window.session.apriltag_config = deepcopy(window.apriltag_experiment_config)
         window.session.camera_epoch=getattr(window.camera_worker,'capture_epoch',None)
         window.session.vision_config=window.vision_metadata;window.session.vision_epoch=window.vision_epoch
         window.session.person_target_at_start=(None if window.last_pose_estimate is None else
@@ -184,10 +248,15 @@ class FusionRecordingController:
                     event_path.write_text(''.join(json.dumps(r,ensure_ascii=False)+'\n' for r in rows))
                 except (OSError,ValueError) as exc:
                     window.statusBar().showMessage('纠偏事件整理失败，原始数据保留：'+str(exc))
+            raw_trim = getattr(session, "tail_trim_seconds", 3.0)
+            trim_s = float(raw_trim) if isinstance(raw_trim, (int, float)) else 3.0
+            trim_text = (
+                f"；末尾 {trim_s:g} 秒已剔除（IMU {session.trimmed_imu_packets} 包、"
+                f"相机 {session.trimmed_camera_frames} 帧）"
+                if trim_s > 0 else "；保留完整尾段"
+            )
             window.record_schedule_status.setText(
-                ("定时录制完成" if auto else "录制已结束")
-                + f"；末尾 3 秒已剔除（IMU {session.trimmed_imu_packets} 包、"
-                f"相机 {session.trimmed_camera_frames} 帧）")
+                ("定时录制完成" if auto else "录制已结束") + trim_text)
             window.statusBar().showMessage(
                 f"已录制 {session.imu_count} 包 / {session.frame_count} 帧"
                 f"（丢 {session.dropped_frames} 帧）：{session.path}", 10000)

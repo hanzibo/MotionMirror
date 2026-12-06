@@ -200,7 +200,138 @@ def camera_diagnostics(vision, series, part, data, windows, check_phases):
     return diagnostic
 
 
-def build_joint_report(session, camera_report, method='imu', *, prior_weight=None, context=None):
+def analyze_apriltag_neutral(session, camera_report, *, tag_config=None, extrinsics_path=None, context=None):
+    """Read-only neutral-window AprilTag reference capture & Q cross-check.
+
+    Never feeds into wearing or RGB-D fusion calibration or acceptance.
+    """
+    import sys
+    session = Path(session)
+    context = context or AnalysisContext(session)
+    context.check_session(session)
+    manifest, guide, parts, windows = load_capture(session, context=context)
+    cfg = dict(tag_config or manifest.get('apriltag_config') or {})
+    part_to_tag = cfg.get('part_to_tag_id') or {
+        'left_upper_arm': 23, 'right_upper_arm': 20,
+        'left_forearm': 22, 'right_forearm': 21,
+    }
+    raw_sizes = cfg.get('tag_sizes_mm') or {}
+    default_size = float(cfg.get('default_size_mm', 80.0))
+    sizes = {
+        int(tid): float(raw_sizes.get(int(tid), raw_sizes.get(str(tid), default_size)))
+        for tid in part_to_tag.values()
+    }
+    detector_name = str(cfg.get('detector', 'apriltag3'))
+    calib_path = session / 'camera_calibration.json'
+    cam_jsonl = session / 'camera.jsonl'
+    if not calib_path.is_file() or not cam_jsonl.is_file():
+        return {'available': False, 'reason': '缺少 camera_calibration.json 或 camera.jsonl'}
+
+    eval_dir = Path(__file__).resolve().parents[2] / 'experiments' / 'imu_rgbd_eval'
+    if str(eval_dir) not in sys.path:
+        sys.path.insert(0, str(eval_dir))
+    import cv2
+    from apriltag_ref import (
+        camera_model, create_detector, detect_tags_in_frame,
+        robust_mean_rotation, rotation_angle_deg,
+    )
+
+    extrinsics_parts = {}
+    ext_file = Path(extrinsics_path) if extrinsics_path else (eval_dir / 'hardware' / 'tag_imu_extrinsics.json')
+    if ext_file.is_file():
+        try:
+            extrinsics_parts = json.loads(ext_file.read_text(encoding='utf-8')).get('parts', {})
+        except Exception:
+            extrinsics_parts = {}
+
+    calibration = json.loads(calib_path.read_text(encoding='utf-8'))
+    neutral_start, neutral_end = windows['neutral']
+    per_tag_rotations = {int(tid): [] for tid in part_to_tag.values()}
+    per_tag_reproj = {int(tid): [] for tid in part_to_tag.values()}
+    per_tag_edges = {int(tid): [] for tid in part_to_tag.values()}
+    per_tag_ambig = {int(tid): 0 for tid in part_to_tag.values()}
+    neutral_frames = 0
+    detector = create_detector(detector_name)
+    k = d = None
+    try:
+        with cam_jsonl.open(encoding='utf-8') as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                stamp = int(row['captured_mono_ns'])
+                if not neutral_start <= stamp <= neutral_end:
+                    continue
+                bgr = cv2.imread(str(session / row['frame']))
+                if bgr is None:
+                    continue
+                neutral_frames += 1
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                if k is None:
+                    k, d = camera_model(calibration, rgb.shape)
+                found = detect_tags_in_frame(rgb, detector, k, d, sizes)
+                for tid, info in found.items():
+                    if not info.get('valid'):
+                        continue
+                    if info.get('ambiguous'):
+                        per_tag_ambig[tid] += 1
+                        continue
+                    per_tag_rotations[tid].append(np.asarray(info['R_camera_from_tag'], dtype=float))
+                    per_tag_reproj[tid].append(float(info['error_px']))
+                    per_tag_edges[tid].append(float(info['min_edge_px']))
+    finally:
+        detector.close()
+
+    summary_parts = {}
+    for part in parts:
+        if part not in part_to_tag:
+            continue
+        tid = int(part_to_tag[part])
+        rots = per_tag_rotations.get(tid, [])
+        entry = {
+            'tag_id': tid,
+            'size_mm': sizes[tid],
+            'neutral_frames': neutral_frames,
+            'valid_frames': len(rots),
+            'ambiguous_frames': per_tag_ambig.get(tid, 0),
+        }
+        if rots:
+            mean_r_ct, spread = robust_mean_rotation(rots)
+            entry.update({
+                'R_camera_from_tag_neutral': mean_r_ct.tolist(),
+                'spread_p90_deg': float(np.percentile(spread, 90)),
+                'median_reproj_px': float(np.median(per_tag_reproj[tid])),
+                'median_min_edge_px': float(np.median(per_tag_edges[tid])),
+            })
+            # Optional independent cross-check against fusion Q when hardware R_ST exists.
+            cam_part = (camera_report or {}).get('parts', {}).get(part, {})
+            ext_part = extrinsics_parts.get(part, {})
+            if cam_part.get('accepted') and ext_part.get('accepted'):
+                try:
+                    series, _, _, _ = load_live_series(session, guide['devices'][part], windows['neutral'], context=context)
+                    stamps = np.linspace(neutral_start, neutral_end, min(20, max(5, len(rots))), dtype=np.int64)
+                    ws_rots = [r for s in stamps if (r := series.at(int(s))) is not None]
+                    if ws_rots:
+                        mean_r_ws, _ = robust_mean_rotation(ws_rots)
+                        r_st = proper(ext_part['R_sensor_from_tag'])
+                        q_tag = mean_r_ct @ r_st.T @ mean_r_ws.T
+                        q_fusion = proper(cam_part['Q_camera_from_imu_world'])
+                        entry['Q_tag_from_imu_world'] = q_tag.tolist()
+                        entry['Q_consistency_deg'] = float(rotation_angle_deg(q_tag, q_fusion))
+                except Exception as exc:
+                    entry['Q_consistency_error'] = str(exc)
+        summary_parts[part] = entry
+    return {
+        'available': True,
+        'detector': detector_name,
+        'neutral_window_ns': [int(neutral_start), int(neutral_end)],
+        'neutral_frames': neutral_frames,
+        'parts': summary_parts,
+        'note': '只读 AprilTag 中立位基准与独立一致性检查；绝不参与穿戴或融合拟合',
+    }
+
+
+def build_joint_report(session, camera_report, method='imu', *, prior_weight=None, context=None, tag_config=None):
     context = context or AnalysisContext(session)
     context.check_session(session)
     if method not in ('imu','visual'):raise ValueError('未知穿戴标定方法')
@@ -216,8 +347,14 @@ def build_joint_report(session, camera_report, method='imu', *, prior_weight=Non
         for data in camera['parts'].values():data.update(accepted=False,reason='相机独立复测失败：'+str(exc))
     for data in wearing['parts'].values():
         if method == 'visual':data['accepted'] = data.get('status') in (PASS,REVIEW) and not data.get('hard_failures')
-    return {'format': FORMAT, 'session': str(Path(session).resolve()), 'wearing_method': method,
-            'wearing': wearing, 'camera': camera, 'note': '同一次采集，两路独立拟合和验收；不自动应用'}
+    result = {'format': FORMAT, 'session': str(Path(session).resolve()), 'wearing_method': method,
+              'wearing': wearing, 'camera': camera, 'note': '同一次采集，两路独立拟合和验收；不自动应用'}
+    if tag_config is not None or context.manifest.get('apriltag_config'):
+        try:
+            result['apriltag_neutral'] = analyze_apriltag_neutral(session, camera, tag_config=tag_config, context=context)
+        except Exception as exc:
+            result['apriltag_neutral'] = {'available': False, 'reason': str(exc)}
+    return result
 
 
 def apply_joint(owner, report, wearing_parts, camera_parts, *, review_acknowledged=False):

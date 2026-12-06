@@ -1,0 +1,898 @@
+"""Configurable AprilTag (tag36h11) experiment manager inside MotionMirror Studio.
+
+Provides:
+1. Configurable Part <-> AprilTag ID & size table (default: L-UA 23, R-UA 20, L-FA 22, R-FA 21, 80 mm)
+2. Live low-rate (4 Hz) 4-Tag visibility monitor (edge px, reproj RMS, IPPE ambiguity)
+3. Stage 0 independent small-amplitude AX=XB hand-eye calibration (Tag <-> IMU R_ST)
+4. Structured 5-minute periodic-checkpoint experiment recorder with phase_markers.jsonl
+5. One-click offline 4-condition causal evaluation & report figure generation
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from PySide6 import QtCore, QtGui, QtWidgets
+import numpy as np
+
+from .rgbd_fusion import ARM_SEGMENTS
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+EVAL_ROOT = REPO_ROOT / "experiments" / "imu_rgbd_eval"
+DEFAULT_CONFIG_PATH = EVAL_ROOT / "protocol_config.json"
+DEFAULT_EXTRINSICS_PATH = EVAL_ROOT / "hardware" / "tag_imu_extrinsics.json"
+DEFAULT_DATA_ROOT = EVAL_ROOT / "data"
+
+PART_ORDER = ("left_upper_arm", "right_upper_arm", "left_forearm", "right_forearm")
+PART_LABELS = {
+    "left_upper_arm": "左上臂",
+    "right_upper_arm": "右上臂",
+    "left_forearm": "左前臂",
+    "right_forearm": "右前臂",
+}
+DEFAULT_PART_TO_TAG = {
+    "left_upper_arm": 23,
+    "right_upper_arm": 20,
+    "left_forearm": 22,
+    "right_forearm": 21,
+}
+AXIS_CHOICES = ("+X", "-X", "+Y", "-Y", "+Z", "-Z")
+
+
+def _ensure_eval_path() -> None:
+    if str(EVAL_ROOT) not in sys.path:
+        sys.path.insert(0, str(EVAL_ROOT))
+
+
+def load_protocol_config(path: Path = DEFAULT_CONFIG_PATH) -> dict:
+    if path.is_file():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {
+        "format": "wt901-imu-rgbd-apriltag-protocol-v1",
+        "apriltag": {
+            "family": "tag36h11",
+            "detector": "apriltag3",
+            "quad_decimate": 1.0,
+            "decode_sharpening": 0.25,
+            "default_size_mm": 80.0,
+            "part_to_tag_id": dict(DEFAULT_PART_TO_TAG),
+            "tag_sizes_mm": {str(tid): 80.0 for tid in DEFAULT_PART_TO_TAG.values()},
+        },
+        "recording": {
+            "save_depth_maps": False,
+            "jpeg_quality": 92,
+            "tail_trim_seconds": 0.0,
+            "data_root": "experiments/imu_rgbd_eval/data",
+            "hardware_extrinsics_path": "experiments/imu_rgbd_eval/hardware/tag_imu_extrinsics.json",
+        },
+        "protocol_5min_checkpoints": [],
+    }
+
+
+def save_protocol_config(config: dict, path: Path = DEFAULT_CONFIG_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+class _BackgroundWorker(QtCore.QThread):
+    finished_result = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+
+    def __init__(self, fn, parent=None) -> None:
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+            self.finished_result.emit(res)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class AprilTagExperimentDialog(QtWidgets.QDialog):
+    """Studio dialog for AprilTag-validated IMU+RGB-D heading-correction experiments."""
+
+    def __init__(self, owner, *, config_path: Path = DEFAULT_CONFIG_PATH, parent=None) -> None:
+        qparent = (
+            parent
+            if isinstance(parent, QtWidgets.QWidget)
+            else (owner if isinstance(owner, QtWidgets.QWidget) else None)
+        )
+        super().__init__(qparent)
+        self.owner = owner
+        self.config_path = Path(config_path)
+        self.config = load_protocol_config(self.config_path)
+        self.extrinsics_path = DEFAULT_EXTRINSICS_PATH
+        self._detector = None
+        self._detector_key = None
+        self._monitor_timer = QtCore.QTimer(self)
+        self._monitor_timer.setInterval(250)  # 4 Hz live visibility monitor
+        self._monitor_timer.timeout.connect(self._poll_live_tags)
+
+        # Scripted / Hand-eye capture timers
+        self._mode: str | None = None  # None | 'hand_eye' | 'trial'
+        self._script_steps: list[dict] = []
+        self._script_index = -1
+        self._script_step_end = 0.0
+        self._script_started = 0.0
+        self._script_total_s = 0.0
+        self._hand_eye_end = 0.0
+        self._hand_eye_parts: list[str] = []
+        self._active_session_path: Path | None = None
+        self._last_trial_path: Path | None = None
+        self._bg_worker: _BackgroundWorker | None = None
+        self._manual_cp_active = False
+
+        self._script_timer = QtCore.QTimer(self)
+        self._script_timer.setInterval(100)
+        self._script_timer.timeout.connect(self._tick_script)
+
+        self.setWindowTitle("AprilTag 融合验证实验 · 手眼标定与 5 分钟定点评估")
+        self.resize(960, 740)
+        self._build_ui()
+        self._sync_config_to_owner()
+        self._refresh_extrinsics_display()
+
+    def _build_ui(self) -> None:
+        root = QtWidgets.QVBoxLayout(self)
+        root.setSpacing(10)
+
+        header = QtWidgets.QLabel(
+            "独立光学基准验证（AprilTag 仅用于离线评估与中立位体检，绝不输入融合纠偏算法）。"
+            "建议相机距离 1.2–1.6 m，使 80×80 mm 标签边长保持 ≥ 30 px。"
+        )
+        header.setWordWrap(True)
+        root.addWidget(header)
+
+        self.tabs = QtWidgets.QTabWidget()
+        root.addWidget(self.tabs, 1)
+
+        self.tabs.addTab(self._build_config_tab(), "1. 标签配置与实时可见性")
+        self.tabs.addTab(self._build_hand_eye_tab(), "2. Stage 0 手眼标定 (Tag↔IMU)")
+        self.tabs.addTab(self._build_trial_tab(), "3. 5分钟定点录制与离线评估")
+
+        self.status_bar = QtWidgets.QLabel("就绪：先完成一次 Stage 0 手眼标定，再做双臂一体标定，最后运行 5 分钟定点评估。")
+        self.status_bar.setWordWrap(True)
+        root.addWidget(self.status_bar)
+
+    # ── Tab 1: Configurable Tag Mapping & Live Monitor ────────────────────────
+    def _build_config_tab(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(QtWidgets.QLabel("检测器："))
+        self.detector_combo = QtWidgets.QComboBox()
+        self.detector_combo.addItem("AprilTag3 (pupil-apriltags · 推荐)", "apriltag3")
+        self.detector_combo.addItem("OpenCV ArUco (tag36h11)", "opencv")
+        cur_det = self.config.get("apriltag", {}).get("detector", "apriltag3")
+        idx = self.detector_combo.findData(cur_det)
+        if idx >= 0:
+            self.detector_combo.setCurrentIndex(idx)
+        top.addWidget(self.detector_combo)
+
+        self.live_monitor_check = QtWidgets.QCheckBox("开启实时 4-Tag 可见性监测 (4 Hz)")
+        self.live_monitor_check.toggled.connect(self._toggle_live_monitor)
+        top.addWidget(self.live_monitor_check)
+        top.addStretch(1)
+
+        save_btn = QtWidgets.QPushButton("保存配置")
+        save_btn.clicked.connect(self._on_save_config)
+        reset_btn = QtWidgets.QPushButton("恢复默认 (23/20/22/21 · 80mm)")
+        reset_btn.clicked.connect(self._on_reset_defaults)
+        top.addWidget(save_btn)
+        top.addWidget(reset_btn)
+        layout.addLayout(top)
+
+        self.mapping_table = QtWidgets.QTableWidget(len(PART_ORDER), 6)
+        self.mapping_table.setHorizontalHeaderLabels(
+            ["身体部位", "绑定 IMU", "Tag ID", "黑框尺寸 (mm)", "Tag↔IMU 标定状态", "实时可见性"]
+        )
+        self.mapping_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.mapping_table.verticalHeader().setVisible(False)
+        self.mapping_table.setMinimumHeight(210)
+
+        tag_cfg = self.config.get("apriltag", {})
+        part_map = tag_cfg.get("part_to_tag_id", DEFAULT_PART_TO_TAG)
+        size_map = tag_cfg.get("tag_sizes_mm", {})
+        default_size = float(tag_cfg.get("default_size_mm", 80.0))
+
+        self._id_spins: dict[str, QtWidgets.QSpinBox] = {}
+        self._size_spins: dict[str, QtWidgets.QDoubleSpinBox] = {}
+        self._imu_labels: dict[str, QtWidgets.QTableWidgetItem] = {}
+        self._ext_labels: dict[str, QtWidgets.QTableWidgetItem] = {}
+        self._vis_labels: dict[str, QtWidgets.QTableWidgetItem] = {}
+
+        assignments = getattr(getattr(self.owner, "engine", None), "assignments", {}) or {}
+        for row, part in enumerate(PART_ORDER):
+            part_item = QtWidgets.QTableWidgetItem(f"{PART_LABELS[part]} ({part})")
+            part_item.setFlags(part_item.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+            self.mapping_table.setItem(row, 0, part_item)
+
+            imu_item = QtWidgets.QTableWidgetItem(str(assignments.get(part) or "未绑定"))
+            imu_item.setFlags(imu_item.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+            self.mapping_table.setItem(row, 1, imu_item)
+            self._imu_labels[part] = imu_item
+
+            tid = int(part_map.get(part, DEFAULT_PART_TO_TAG[part]))
+            spin_id = QtWidgets.QSpinBox()
+            spin_id.setRange(0, 586)
+            spin_id.setValue(tid)
+            spin_id.valueChanged.connect(self._sync_config_to_owner)
+            self.mapping_table.setCellWidget(row, 2, spin_id)
+            self._id_spins[part] = spin_id
+
+            size_val = float(size_map.get(str(tid), size_map.get(tid, default_size)))
+            spin_size = QtWidgets.QDoubleSpinBox()
+            spin_size.setRange(10.0, 500.0)
+            spin_size.setDecimals(1)
+            spin_size.setSingleStep(1.0)
+            spin_size.setValue(size_val)
+            spin_size.valueChanged.connect(self._sync_config_to_owner)
+            self.mapping_table.setCellWidget(row, 3, spin_size)
+            self._size_spins[part] = spin_size
+
+            ext_item = QtWidgets.QTableWidgetItem("未标定")
+            ext_item.setFlags(ext_item.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+            self.mapping_table.setItem(row, 4, ext_item)
+            self._ext_labels[part] = ext_item
+
+            vis_item = QtWidgets.QTableWidgetItem("监测未开启")
+            vis_item.setFlags(vis_item.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+            self.mapping_table.setItem(row, 5, vis_item)
+            self._vis_labels[part] = vis_item
+
+        layout.addWidget(self.mapping_table)
+
+        note = QtWidgets.QLabel(
+            "说明：\n"
+            "• 默认映射：左上臂=23，右上臂=20，左前臂=22，右前臂=21，黑框 80.0 mm（不含白边），可随时修改并保存。\n"
+            "• 在“双臂一体标定”的 neutral 静止窗口中，程序会自动读取此处配置同步提取 AprilTag 中立位基准，绝不干扰原有穿戴或融合算法。\n"
+            "• 绿灯 = 边长≥24 px 且重投影≤1.5 px 且无平面双解；黄灯 = 检出但质量弱或双解；红灯 = 未检出。"
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layout.addStretch(1)
+        return page
+
+    # ── Tab 2: Stage 0 Independent Hand-Eye Calibration ───────────────────────
+    def _build_hand_eye_tab(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+
+        guide = QtWidgets.QLabel(
+            "【Stage 0 独立硬件手眼标定（AX = XB）】\n"
+            "1. 启动 Orbbec 相机并确保待标定 IMU 在线（可单独手持单个 IMU+Tag，或穿戴后面向相机）。\n"
+            "2. 点击“开始手眼标定采集”，在 15 秒内始终让 Tag 朝向相机（无自遮挡），缓慢做两个不共线方向的小幅转动"
+            "（先俯仰 ±30°，再左右摆动/滚转 ±30°）。\n"
+            "3. 系统自动计算连续刚体旋转 R_ST（消除手工粘贴偏角）、最近 90° 离散映射供核验，并保存长期复用（不撕标签无需重标）。"
+        )
+        guide.setWordWrap(True)
+        layout.addWidget(guide)
+
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("标定范围："))
+        self.he_scope = QtWidgets.QComboBox()
+        self.he_scope.addItem("全部已绑定部位（4 枚同时）", "all")
+        for part in PART_ORDER:
+            self.he_scope.addItem(f"仅 {PART_LABELS[part]}", part)
+        row.addWidget(self.he_scope)
+
+        row.addWidget(QtWidgets.QLabel("采集时长："))
+        self.he_duration = QtWidgets.QSpinBox()
+        self.he_duration.setRange(8, 45)
+        self.he_duration.setValue(15)
+        self.he_duration.setSuffix(" 秒")
+        row.addWidget(self.he_duration)
+
+        self.he_start_btn = QtWidgets.QPushButton("开始手眼标定采集")
+        self.he_start_btn.clicked.connect(self._start_hand_eye_capture)
+        self.he_stop_btn = QtWidgets.QPushButton("提前结束并解算")
+        self.he_stop_btn.setEnabled(False)
+        self.he_stop_btn.clicked.connect(self._finish_hand_eye_capture)
+        row.addWidget(self.he_start_btn)
+        row.addWidget(self.he_stop_btn)
+        layout.addLayout(row)
+
+        # Manual 90-degree fallback group
+        manual_box = QtWidgets.QGroupBox("备用：手动 90° 离散轴映射（仅在无法做手眼采集时临时使用）")
+        manual_grid = QtWidgets.QGridLayout(manual_box)
+        manual_grid.addWidget(QtWidgets.QLabel("部位"), 0, 0)
+        manual_grid.addWidget(QtWidgets.QLabel("Tag +X 对应 IMU 轴"), 0, 1)
+        manual_grid.addWidget(QtWidgets.QLabel("Tag +Y 对应 IMU 轴"), 0, 2)
+        manual_grid.addWidget(QtWidgets.QLabel("Tag +Z 对应 IMU 轴"), 0, 3)
+        self._manual_combos: dict[str, tuple[QtWidgets.QComboBox, QtWidgets.QComboBox, QtWidgets.QComboBox]] = {}
+        for r, part in enumerate(PART_ORDER, start=1):
+            manual_grid.addWidget(QtWidgets.QLabel(PART_LABELS[part]), r, 0)
+            combos = []
+            for c, default_axis in enumerate(("+X", "+Y", "+Z"), start=1):
+                cb = QtWidgets.QComboBox()
+                cb.addItems(AXIS_CHOICES)
+                cb.setCurrentText(default_axis)
+                manual_grid.addWidget(cb, r, c)
+                combos.append(cb)
+            self._manual_combos[part] = tuple(combos)  # type: ignore[assignment]
+        apply_manual_btn = QtWidgets.QPushButton("保存手动 90° 映射为外参")
+        apply_manual_btn.clicked.connect(self._apply_manual_mapping)
+        manual_grid.addWidget(apply_manual_btn, len(PART_ORDER) + 1, 0, 1, 4)
+        layout.addWidget(manual_box)
+
+        self.he_log = QtWidgets.QPlainTextEdit()
+        self.he_log.setReadOnly(True)
+        self.he_log.setPlaceholderText("手眼标定解算结果与残差报告将显示在此处…")
+        layout.addWidget(self.he_log, 1)
+        return page
+
+    # ── Tab 3: 5-Minute Periodic-Checkpoint Recorder & Offline Evaluator ─────
+    def _build_trial_tab(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+
+        meta_grid = QtWidgets.QGridLayout()
+        meta_grid.addWidget(QtWidgets.QLabel("数据集："), 0, 0)
+        self.dataset_combo = QtWidgets.QComboBox()
+        self.dataset_combo.addItem("dev（开发调试）", "dev")
+        self.dataset_combo.addItem("eval（正式评估）", "eval")
+        meta_grid.addWidget(self.dataset_combo, 0, 1)
+
+        meta_grid.addWidget(QtWidgets.QLabel("受试者："), 0, 2)
+        self.subject_edit = QtWidgets.QLineEdit("P01")
+        meta_grid.addWidget(self.subject_edit, 0, 3)
+
+        meta_grid.addWidget(QtWidgets.QLabel("穿戴会话："), 0, 4)
+        self.session_edit = QtWidgets.QLineEdit("session_01")
+        meta_grid.addWidget(self.session_edit, 0, 5)
+
+        meta_grid.addWidget(QtWidgets.QLabel("试次："), 1, 0)
+        self.trial_edit = QtWidgets.QLineEdit("trial_01")
+        meta_grid.addWidget(self.trial_edit, 1, 1)
+
+        meta_grid.addWidget(QtWidgets.QLabel("相机距离 (m)："), 1, 2)
+        self.distance_spin = QtWidgets.QDoubleSpinBox()
+        self.distance_spin.setRange(0.5, 4.0)
+        self.distance_spin.setSingleStep(0.1)
+        self.distance_spin.setValue(1.4)
+        meta_grid.addWidget(self.distance_spin, 1, 3)
+
+        self.lightweight_check = QtWidgets.QCheckBox("轻量录制（跳过逐帧深度 .npy，JPEG 92，推荐）")
+        self.lightweight_check.setChecked(True)
+        self.lightweight_check.setToolTip(
+            "保留完整的 vision.jsonl（含 3D 坐标/置信度/深度支持度/骨长）、imu.csv、runtime_pose.jsonl 与 RGB 帧，"
+            "5 分钟录制仅约 600 MB，避免写 15 GB 深度文件导致丢帧。"
+        )
+        meta_grid.addWidget(self.lightweight_check, 1, 4, 1, 2)
+        layout.addLayout(meta_grid)
+
+        # Prompt banner + progress bar
+        self.phase_banner = QtWidgets.QLabel("准备开始 5 分钟定点校验实验（每 1 分钟一次 4-Tag 可见静态校验）")
+        font = self.phase_banner.font()
+        font.setPointSize(13)
+        font.setBold(True)
+        self.phase_banner.setFont(font)
+        self.phase_banner.setWordWrap(True)
+        self.phase_banner.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.phase_banner.setMinimumHeight(56)
+        layout.addWidget(self.phase_banner)
+
+        self.trial_progress = QtWidgets.QProgressBar()
+        self.trial_progress.setRange(0, 1000)
+        self.trial_progress.setValue(0)
+        layout.addWidget(self.trial_progress)
+
+        self.live_tag_strip = QtWidgets.QLabel("实时 4-Tag 状态：开启页签1的可见性监测可同步显示")
+        self.live_tag_strip.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.live_tag_strip)
+
+        ctrl = QtWidgets.QHBoxLayout()
+        self.start_trial_btn = QtWidgets.QPushButton("开始 5 分钟定点校验录制")
+        self.start_trial_btn.clicked.connect(self._start_scripted_trial)
+        self.stop_trial_btn = QtWidgets.QPushButton("结束当前实验录制")
+        self.stop_trial_btn.setEnabled(False)
+        self.stop_trial_btn.clicked.connect(self._stop_scripted_trial)
+        ctrl.addWidget(self.start_trial_btn)
+        ctrl.addWidget(self.stop_trial_btn)
+        layout.addLayout(ctrl)
+
+        markers = QtWidgets.QHBoxLayout()
+        self.btn_mark_cp = QtWidgets.QPushButton("手动打点：开始定点校验 (CP)")
+        self.btn_mark_cp.setEnabled(False)
+        self.btn_mark_cp.clicked.connect(self._toggle_manual_checkpoint)
+        self.btn_mark_occ_s = QtWidgets.QPushButton("打点：遮挡开始")
+        self.btn_mark_occ_s.setEnabled(False)
+        self.btn_mark_occ_s.clicked.connect(lambda: self._emit_marker("occlusion_start", "手动标记遮挡开始"))
+        self.btn_mark_occ_e = QtWidgets.QPushButton("打点：遮挡结束")
+        self.btn_mark_occ_e.setEnabled(False)
+        self.btn_mark_occ_e.clicked.connect(lambda: self._emit_marker("occlusion_end", "手动标记遮挡结束"))
+        self.btn_mark_vert = QtWidgets.QPushButton("打点：近竖直保持")
+        self.btn_mark_vert.setEnabled(False)
+        self.btn_mark_vert.clicked.connect(lambda: self._emit_marker("near_vertical_start", "手动标记近竖直"))
+        for b in (self.btn_mark_cp, self.btn_mark_occ_s, self.btn_mark_occ_e, self.btn_mark_vert):
+            markers.addWidget(b)
+        layout.addLayout(markers)
+
+        # Offline evaluation launcher
+        eval_row = QtWidgets.QHBoxLayout()
+        self.eval_path_edit = QtWidgets.QLineEdit()
+        self.eval_path_edit.setPlaceholderText("选择或自动填入待评估的录制目录…")
+        browse_btn = QtWidgets.QPushButton("选择目录…")
+        browse_btn.clicked.connect(self._browse_eval_dir)
+        self.run_eval_btn = QtWidgets.QPushButton("一键运行离线四路对比 + 出图")
+        self.run_eval_btn.clicked.connect(self._run_offline_eval)
+        eval_row.addWidget(self.eval_path_edit, 1)
+        eval_row.addWidget(browse_btn)
+        eval_row.addWidget(self.run_eval_btn)
+        layout.addLayout(eval_row)
+
+        self.eval_log = QtWidgets.QPlainTextEdit()
+        self.eval_log.setReadOnly(True)
+        self.eval_log.setPlaceholderText("实验打点记录与离线四路对比摘要将显示在此处…")
+        layout.addWidget(self.eval_log, 1)
+        return page
+
+    # ── Config helpers ────────────────────────────────────────────────────────
+    def current_apriltag_config(self) -> dict:
+        part_to_tag = {part: int(self._id_spins[part].value()) for part in PART_ORDER}
+        tag_sizes = {str(part_to_tag[part]): float(self._size_spins[part].value()) for part in PART_ORDER}
+        return {
+            "family": "tag36h11",
+            "detector": str(self.detector_combo.currentData()),
+            "quad_decimate": 1.0,
+            "decode_sharpening": 0.25,
+            "default_size_mm": 80.0,
+            "part_to_tag_id": part_to_tag,
+            "tag_sizes_mm": tag_sizes,
+        }
+
+    def _sync_config_to_owner(self) -> None:
+        cfg = self.current_apriltag_config()
+        self.config.setdefault("apriltag", {}).update(cfg)
+        self.owner.apriltag_experiment_config = deepcopy(cfg)
+        assignments = getattr(getattr(self.owner, "engine", None), "assignments", {}) or {}
+        for part in PART_ORDER:
+            if part in self._imu_labels:
+                self._imu_labels[part].setText(str(assignments.get(part) or "未绑定"))
+
+    def _on_save_config(self) -> None:
+        cfg = self.current_apriltag_config()
+        if len(set(cfg["part_to_tag_id"].values())) != len(PART_ORDER):
+            QtWidgets.QMessageBox.warning(self, "配置重复", "四个部位的 Tag ID 不能重复。")
+            return
+        self._sync_config_to_owner()
+        save_protocol_config(self.config, self.config_path)
+        self.status_bar.setText(f"已保存 AprilTag 配置至 {self.config_path}")
+
+    def _on_reset_defaults(self) -> None:
+        for part, tid in DEFAULT_PART_TO_TAG.items():
+            self._id_spins[part].setValue(tid)
+            self._size_spins[part].setValue(80.0)
+        idx = self.detector_combo.findData("apriltag3")
+        if idx >= 0:
+            self.detector_combo.setCurrentIndex(idx)
+        self._sync_config_to_owner()
+        self.status_bar.setText("已恢复默认映射（左上臂 23 / 右上臂 20 / 左前臂 22 / 右前臂 21 · 80.0 mm）")
+
+    def _refresh_extrinsics_display(self) -> None:
+        data = {}
+        if self.extrinsics_path.is_file():
+            try:
+                data = json.loads(self.extrinsics_path.read_text(encoding="utf-8")).get("parts", {})
+            except Exception:
+                data = {}
+        for part in PART_ORDER:
+            entry = data.get(part)
+            item = self._ext_labels[part]
+            if not entry:
+                item.setText("未标定（可用中立位锚定）")
+                continue
+            mapping = "/".join(entry.get("nearest_axis_mapping", []))
+            if entry.get("accepted"):
+                mis = entry.get("gluing_misalignment_deg", 0.0)
+                res = entry.get("median_residual_deg", 0.0)
+                item.setText(f"已标定 ({mapping}) 粘歪 {mis:.1f}° / 残差 {res:.2f}°")
+                item.setForeground(QtGui.QColor("#22c55e"))
+            else:
+                item.setText(f"未通过：{entry.get('reason', '')}")
+                item.setForeground(QtGui.QColor("#f59e0b"))
+
+    # ── Live 4-Tag Visibility Monitor ─────────────────────────────────────────
+    def _toggle_live_monitor(self, enabled: bool) -> None:
+        if enabled:
+            self._monitor_timer.start()
+        else:
+            self._monitor_timer.stop()
+            self._close_detector()
+            for part in PART_ORDER:
+                self._vis_labels[part].setText("监测未开启")
+                self._vis_labels[part].setForeground(QtGui.QBrush())
+            self.live_tag_strip.setText("实时 4-Tag 状态：未开启监测")
+
+    def _close_detector(self) -> None:
+        if self._detector is not None:
+            try:
+                self._detector.close()
+            except Exception:
+                pass
+            self._detector = None
+            self._detector_key = None
+
+    def _poll_live_tags(self) -> None:
+        obs = getattr(self.owner, "last_rgbd_observation", None)
+        if obs is None or getattr(obs, "frame_rgb", None) is None or getattr(obs, "calibration", None) is None:
+            self.live_tag_strip.setText("实时 4-Tag 状态：等待 Orbbec 相机图像…")
+            return
+        _ensure_eval_path()
+        from apriltag_ref import camera_model, create_detector, detect_tags_in_frame
+
+        cfg = self.current_apriltag_config()
+        det_key = cfg["detector"]
+        if self._detector is None or self._detector_key != det_key:
+            self._close_detector()
+            self._detector = create_detector(det_key)
+            self._detector_key = det_key
+        try:
+            k, d = camera_model(obs.calibration, obs.frame_rgb.shape)
+            sizes = {int(tid): float(val) for tid, val in cfg["tag_sizes_mm"].items()}
+            found = detect_tags_in_frame(obs.frame_rgb, self._detector, k, d, sizes)
+        except Exception as exc:
+            self.live_tag_strip.setText(f"AprilTag 检测异常：{exc}")
+            return
+
+        strip_parts = []
+        good_count = 0
+        for part in PART_ORDER:
+            tid = cfg["part_to_tag_id"][part]
+            info = found.get(tid)
+            item = self._vis_labels[part]
+            if not info or not info.get("valid"):
+                reason = info.get("reason", "未检出") if info else "未检出"
+                item.setText(f"未检出 ({reason})")
+                item.setForeground(QtGui.QColor("#ef4444"))
+                strip_parts.append(f"{PART_LABELS[part]}[{tid}]: ✗")
+            elif info.get("ambiguous") or info["min_edge_px"] < 24.0 or info["error_px"] > 1.5:
+                tag_note = "双解" if info.get("ambiguous") else "偏弱"
+                item.setText(f"{tag_note} {info['min_edge_px']:.0f}px / {info['error_px']:.2f}px")
+                item.setForeground(QtGui.QColor("#f59e0b"))
+                strip_parts.append(f"{PART_LABELS[part]}[{tid}]: ⚠{info['min_edge_px']:.0f}px")
+            else:
+                good_count += 1
+                item.setText(f"清晰 {info['min_edge_px']:.0f}px / {info['error_px']:.2f}px")
+                item.setForeground(QtGui.QColor("#22c55e"))
+                strip_parts.append(f"{PART_LABELS[part]}[{tid}]: ✓{info['min_edge_px']:.0f}px")
+        self.live_tag_strip.setText(f"实时 4-Tag 可见 ({good_count}/4 清晰)：" + "  |  ".join(strip_parts))
+
+    # ── Stage 0 Hand-Eye Capture ──────────────────────────────────────────────
+    def _start_hand_eye_capture(self) -> None:
+        if self.owner.session is not None or self._mode is not None:
+            QtWidgets.QMessageBox.warning(self, "正在录制", "当前已有录制进行中，请先结束。")
+            return
+        self._sync_config_to_owner()
+        scope = self.he_scope.currentData()
+        self._hand_eye_parts = list(PART_ORDER) if scope == "all" else [str(scope)]
+        session_dir = DEFAULT_DATA_ROOT / "hand_eye" / datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.owner._experiment_record_options = {
+            "session_dir": str(session_dir),
+            "save_depth_maps": False,
+            "jpeg_quality": 92,
+            "tail_trim_seconds": 0.0,
+            "apriltag_config": self.current_apriltag_config(),
+            "experiment_meta": {"stage": "hand_eye_stage0", "parts": self._hand_eye_parts},
+        }
+        try:
+            ok = self.owner._start_session()
+        finally:
+            self.owner._experiment_record_options = None
+        if not ok:
+            self.status_bar.setText("无法启动手眼采集：请确认 Orbbec 相机已启动且预热完成。")
+            return
+        self._mode = "hand_eye"
+        self._active_session_path = self.owner.session.path
+        self._hand_eye_end = time.monotonic() + self.he_duration.value()
+        self.he_start_btn.setEnabled(False)
+        self.he_stop_btn.setEnabled(True)
+        self.start_trial_btn.setEnabled(False)
+        self.he_log.appendPlainText(f"开始 Stage 0 手眼采集（{self.he_duration.value()} 秒）：{self._active_session_path}")
+        self._script_timer.start()
+
+    def _finish_hand_eye_capture(self) -> None:
+        if self._mode != "hand_eye":
+            return
+        self._script_timer.stop()
+        self._mode = None
+        session_path = self._active_session_path
+        self.owner._stop_session(auto=True)
+        self.he_stop_btn.setEnabled(False)
+        self.he_start_btn.setEnabled(True)
+        self.start_trial_btn.setEnabled(True)
+        if session_path is None:
+            return
+        self.he_log.appendPlainText("采集结束，正在解算 AX=XB 手眼外参 R_ST…")
+        cfg = self.current_apriltag_config()
+        parts = list(self._hand_eye_parts)
+
+        def job():
+            _ensure_eval_path()
+            from hand_eye_calib import calibrate_session_hand_eye, save_extrinsics
+
+            bundle = calibrate_session_hand_eye(
+                session_path,
+                part_to_tag_id=cfg["part_to_tag_id"],
+                tag_sizes_mm={int(k): float(v) for k, v in cfg["tag_sizes_mm"].items()},
+                parts=parts,
+                detector_name=cfg["detector"],
+            )
+            save_extrinsics(bundle, self.extrinsics_path, merge_existing=True)
+            return bundle
+
+        self._run_bg(job, self._on_hand_eye_done)
+
+    def _on_hand_eye_done(self, bundle: dict) -> None:
+        self._refresh_extrinsics_display()
+        self.he_log.appendPlainText(f"解算完成并已保存至 {self.extrinsics_path}：")
+        for part, data in bundle.get("parts", {}).items():
+            self.he_log.appendPlainText(
+                f"  • {PART_LABELS.get(part, part)} (Tag {data['tag_id']}, IMU {data['device_id']}): "
+                f"{'通过' if data['accepted'] else '未通过'} | 近似轴={data['nearest_axis_mapping']} "
+                f"(粘歪 {data['gluing_misalignment_deg']:.2f}°) | "
+                f"残差={data['median_residual_deg']:.2f}°/P90 {data['p90_residual_deg']:.2f}° | {data['reason']}"
+            )
+        self.status_bar.setText("Stage 0 手眼外参已更新。")
+
+    def _apply_manual_mapping(self) -> None:
+        _ensure_eval_path()
+        from hand_eye_calib import make_manual_extrinsics, save_extrinsics
+
+        cfg = self.current_apriltag_config()
+        assignments = getattr(getattr(self.owner, "engine", None), "assignments", {}) or {}
+        axis_map = {
+            part: tuple(cb.currentText() for cb in self._manual_combos[part])
+            for part in PART_ORDER
+        }
+        try:
+            bundle = make_manual_extrinsics(
+                cfg["part_to_tag_id"],
+                assignments,
+                axis_map,
+                tag_sizes_mm={int(k): float(v) for k, v in cfg["tag_sizes_mm"].items()},
+            )
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self, "轴映射无效", str(exc))
+            return
+        save_extrinsics(bundle, self.extrinsics_path, merge_existing=False)
+        self._refresh_extrinsics_display()
+        self.he_log.appendPlainText(f"已保存手动 90° 映射至 {self.extrinsics_path}")
+
+    # ── Stage 2: 5-Minute Scripted Checkpoint Trial ───────────────────────────
+    def _start_scripted_trial(self) -> None:
+        if self.owner.session is not None or self._mode is not None:
+            QtWidgets.QMessageBox.warning(self, "正在录制", "当前已有录制进行中，请先结束。")
+            return
+        self._sync_config_to_owner()
+        dataset = str(self.dataset_combo.currentData())
+        subject = self.subject_edit.text().strip() or "P01"
+        sess_name = self.session_edit.text().strip() or "session_01"
+        trial_name = self.trial_edit.text().strip() or "trial_01"
+        base_dir = DEFAULT_DATA_ROOT / dataset / subject / sess_name / trial_name
+        if base_dir.exists():
+            base_dir = base_dir.with_name(f"{trial_name}_{datetime.now().strftime('%H%M%S')}")
+
+        self.owner._experiment_record_options = {
+            "session_dir": str(base_dir),
+            "save_depth_maps": not self.lightweight_check.isChecked(),
+            "jpeg_quality": 92 if self.lightweight_check.isChecked() else 85,
+            "tail_trim_seconds": 0.0,
+            "apriltag_config": self.current_apriltag_config(),
+            "experiment_meta": {
+                "dataset": dataset,
+                "subject": subject,
+                "session": sess_name,
+                "trial": trial_name,
+                "camera_distance_m": float(self.distance_spin.value()),
+                "protocol": "5min_periodic_checkpoints_v1",
+            },
+        }
+        try:
+            ok = self.owner._start_session()
+        finally:
+            self.owner._experiment_record_options = None
+        if not ok:
+            self.status_bar.setText("无法启动实验录制：请确认 Orbbec 相机和视觉观测已启动。")
+            return
+
+        self._mode = "trial"
+        self._active_session_path = self.owner.session.path
+        self._script_steps = list(self.config.get("protocol_5min_checkpoints") or [])
+        self._script_total_s = float(sum(float(s.get("duration_s", 0)) for s in self._script_steps))
+        self._script_started = time.monotonic()
+        self._script_index = -1
+        self._manual_cp_active = False
+
+        self.start_trial_btn.setEnabled(False)
+        self.stop_trial_btn.setEnabled(True)
+        self.he_start_btn.setEnabled(False)
+        for b in (self.btn_mark_cp, self.btn_mark_occ_s, self.btn_mark_occ_e, self.btn_mark_vert):
+            b.setEnabled(True)
+        self.eval_log.appendPlainText(f"开始 5 分钟定点校验录制：{self._active_session_path}")
+        if self._script_steps:
+            self._advance_script_step()
+        else:
+            self.phase_banner.setText("自由录制中：请使用下方手动打点按钮标记定点校验与遮挡区间")
+        self._script_timer.start()
+
+    def _advance_script_step(self) -> None:
+        # Close previous step marker if needed
+        if 0 <= self._script_index < len(self._script_steps):
+            prev = self._script_steps[self._script_index]
+            self._emit_marker(f"{prev['phase']}_end", prev.get("label", ""), {"step_id": prev.get("id")})
+        self._script_index += 1
+        if self._script_index >= len(self._script_steps):
+            self._stop_scripted_trial(auto=True)
+            return
+        step = self._script_steps[self._script_index]
+        dur = float(step.get("duration_s", 10))
+        self._script_step_end = time.monotonic() + dur
+        self._emit_marker(f"{step['phase']}_start", step.get("label", ""), {"step_id": step.get("id"), "duration_s": dur})
+        self.phase_banner.setText(f"[{self._script_index + 1}/{len(self._script_steps)}] {step.get('label', step['phase'])}")
+
+    def _tick_script(self) -> None:
+        now = time.monotonic()
+        if self._mode == "hand_eye":
+            rem = self._hand_eye_end - now
+            if rem <= 0:
+                self._finish_hand_eye_capture()
+            else:
+                self.status_bar.setText(f"Stage 0 手眼采集中：请缓慢小幅转动面向相机的 IMU+Tag（剩余 {rem:.1f} 秒）")
+            return
+        if self._mode == "trial":
+            if self.owner.session is None:
+                self._stop_scripted_trial(auto=False)
+                return
+            if self._script_steps and self._script_index >= 0:
+                elapsed = now - self._script_started
+                if self._script_total_s > 0:
+                    self.trial_progress.setValue(int(min(1000, round(1000 * elapsed / self._script_total_s))))
+                rem = self._script_step_end - now
+                step = self._script_steps[self._script_index]
+                self.phase_banner.setText(
+                    f"[{self._script_index + 1}/{len(self._script_steps)}] {step.get('label', step['phase'])}  ·  剩余 {max(0.0, rem):.1f} s"
+                )
+                if rem <= 0:
+                    self._advance_script_step()
+
+    def _emit_marker(self, phase: str, label: str, extra: dict | None = None) -> None:
+        session = getattr(self.owner, "session", None)
+        if session is None or not hasattr(session, "write_marker"):
+            return
+        try:
+            entry = session.write_marker(phase, label, extra)
+            self.eval_log.appendPlainText(f"  [t={entry['elapsed_s']:6.1f}s] {phase}: {label}")
+        except Exception as exc:
+            self.eval_log.appendPlainText(f"  打点失败：{exc}")
+
+    def _toggle_manual_checkpoint(self) -> None:
+        if not self._manual_cp_active:
+            self._manual_cp_active = True
+            self.btn_mark_cp.setText("手动打点：结束定点校验 (CP)")
+            self._emit_marker("checkpoint_start", "手动定点校验开始")
+        else:
+            self._manual_cp_active = False
+            self.btn_mark_cp.setText("手动打点：开始定点校验 (CP)")
+            self._emit_marker("checkpoint_end", "手动定点校验结束")
+
+    def _stop_scripted_trial(self, *, auto: bool = False) -> None:
+        self._script_timer.stop()
+        if self._mode != "trial":
+            return
+        if self._manual_cp_active:
+            self._toggle_manual_checkpoint()
+        elif not auto and 0 <= self._script_index < len(self._script_steps):
+            cur = self._script_steps[self._script_index]
+            self._emit_marker(f"{cur['phase']}_end", "提前结束阶段", {"step_id": cur.get("id")})
+        self._mode = None
+        session_path = self._active_session_path
+        if self.owner.session is not None:
+            self.owner._stop_session(auto=auto)
+        self.start_trial_btn.setEnabled(True)
+        self.stop_trial_btn.setEnabled(False)
+        self.he_start_btn.setEnabled(True)
+        for b in (self.btn_mark_cp, self.btn_mark_occ_s, self.btn_mark_occ_e, self.btn_mark_vert):
+            b.setEnabled(False)
+        if session_path is not None:
+            self._last_trial_path = session_path
+            self.eval_path_edit.setText(str(session_path))
+            self.phase_banner.setText("录制已完成，可点击下方“一键运行离线四路对比 + 出图”分析结果。")
+            self.status_bar.setText(f"实验录制已保存至 {session_path}")
+
+    # ── Stage 3: One-Click Offline Eval & Plot ────────────────────────────────
+    def _browse_eval_dir(self) -> None:
+        start_dir = str(DEFAULT_DATA_ROOT if DEFAULT_DATA_ROOT.exists() else REPO_ROOT)
+        chosen = QtWidgets.QFileDialog.getExistingDirectory(self, "选择实验录制目录", start_dir)
+        if chosen:
+            self.eval_path_edit.setText(chosen)
+
+    def _run_offline_eval(self) -> None:
+        path_text = self.eval_path_edit.text().strip()
+        if not path_text or not Path(path_text).is_dir():
+            QtWidgets.QMessageBox.warning(self, "目录无效", "请先选择有效的实验录制目录。")
+            return
+        trial_dir = Path(path_text)
+        out_dir = DEFAULT_DATA_ROOT / "analysis" / f"{trial_dir.parent.name}_{trial_dir.name}_{datetime.now().strftime('%H%M%S')}"
+        self.run_eval_btn.setEnabled(False)
+        self.eval_log.appendPlainText(f"正在运行离线四路因果评估：{trial_dir} -> {out_dir}")
+
+        def job():
+            cmd = [
+                sys.executable,
+                str(EVAL_ROOT / "offline_eval.py"),
+                str(trial_dir),
+                "--output",
+                str(out_dir),
+                "--config",
+                str(self.config_path),
+                "--ablations",
+            ]
+            if self.extrinsics_path.is_file():
+                cmd.extend(["--extrinsics", str(self.extrinsics_path)])
+            res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            plot_cmd = [
+                sys.executable,
+                str(EVAL_ROOT / "plot_report.py"),
+                str(out_dir / "eval_summary.json"),
+                "--output",
+                str(out_dir / "figures"),
+            ]
+            plot_res = subprocess.run(plot_cmd, capture_output=True, text=True, check=True)
+            return {"stdout": res.stdout, "plot_stdout": plot_res.stdout, "output_dir": str(out_dir)}
+
+        self._run_bg(job, self._on_eval_done)
+
+    def _on_eval_done(self, result: dict) -> None:
+        self.run_eval_btn.setEnabled(True)
+        if result.get("stdout"):
+            self.eval_log.appendPlainText(result["stdout"].strip())
+        if result.get("plot_stdout"):
+            self.eval_log.appendPlainText(result["plot_stdout"].strip())
+        self.status_bar.setText(f"离线评估与图表生成完成：{result['output_dir']}")
+
+    def _run_bg(self, fn, on_done) -> None:
+        worker = _BackgroundWorker(fn, self)
+        worker.finished_result.connect(on_done)
+        worker.failed.connect(self._on_bg_failed)
+        worker.finished.connect(worker.deleteLater)
+        self._bg_worker = worker
+        worker.start()
+
+    def _on_bg_failed(self, msg: str) -> None:
+        self.run_eval_btn.setEnabled(True)
+        self.he_start_btn.setEnabled(True)
+        self.start_trial_btn.setEnabled(True)
+        self.eval_log.appendPlainText(f"执行失败：{msg}")
+        self.he_log.appendPlainText(f"执行失败：{msg}")
+        self.status_bar.setText(f"执行失败：{msg}")
+
+    def shutdown(self) -> None:
+        self._monitor_timer.stop()
+        self._script_timer.stop()
+        self._close_detector()
+        if self._mode == "trial":
+            self._stop_scripted_trial(auto=False)
+        elif self._mode == "hand_eye":
+            self._mode = None
+            if self.owner.session is not None:
+                self.owner._stop_session(auto=False)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._monitor_timer.stop()
+        self._close_detector()
+        super().closeEvent(event)

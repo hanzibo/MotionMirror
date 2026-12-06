@@ -44,24 +44,38 @@ class FusionSessionRecorder:
     def __init__(self, parent: Path, *, jpeg_quality: int = 85,
                  max_pending_frames: int = 64,
                  tail_trim_seconds: float = 3.0,
+                 save_depth_maps: bool = True,
+                 session_dir: Path | None = None,
                  assignments: dict[str, str] | None = None,
                  axis_mappings: dict[str, tuple[str, str, str]] | None = None,
-                 algorithm_modes: dict[str, str] | None = None) -> None:
+                 algorithm_modes: dict[str, str] | None = None,
+                 experiment_meta: dict | None = None,
+                 apriltag_config: dict | None = None) -> None:
         if (not 1 <= jpeg_quality <= 100 or max_pending_frames < 1
                 or tail_trim_seconds < 0):
             raise ValueError("录制参数无效")
-        self.path = parent / (datetime.now().strftime("%Y%m%d-%H%M%S")
-                              + "-" + uuid4().hex[:6])
+        if session_dir is not None:
+            self.path = Path(session_dir)
+        else:
+            self.path = parent / (datetime.now().strftime("%Y%m%d-%H%M%S")
+                                  + "-" + uuid4().hex[:6])
         self.path.mkdir(parents=True, exist_ok=False)
         (self.path / "frames").mkdir()
         self.started_mono_ns = time.monotonic_ns()
         self.started_wall_ns = time.time_ns()
         self.jpeg_quality = jpeg_quality
         self.tail_trim_seconds = tail_trim_seconds
+        self.save_depth_maps = bool(save_depth_maps)
         self.assignments = dict(assignments or {})
         self.axis_mappings = {key: list(value) for key, value in
                               (axis_mappings or {}).items()}
         self.algorithm_modes = dict(algorithm_modes or {})
+        self.experiment_meta = dict(experiment_meta) if experiment_meta is not None else None
+        self.apriltag_config = dict(apriltag_config) if apriltag_config is not None else None
+        self.neutral_matrices_at_start: dict = {}
+        self.software_provenance: dict = {}
+        self.marker_count = 0
+        self._markers_file = None
         self.tail_trim_ns = round(tail_trim_seconds * 1e9)
         self.imu_file = (self.path / "imu.csv").open("w", newline="", encoding="utf-8")
         self.imu_writer = csv.DictWriter(self.imu_file, fieldnames=IMU_FIELDS)
@@ -163,6 +177,27 @@ class FusionSessionRecorder:
             except Full:
                 self.dropped_vision += 1
 
+    def write_marker(self, phase: str, label: str = "", extra: dict | None = None,
+                     *, mono_ns: int | None = None) -> dict:
+        """Record a protocol phase/checkpoint event into phase_markers.jsonl."""
+        if self._closed:
+            raise RuntimeError("录制已结束")
+        stamp = time.monotonic_ns() if mono_ns is None else int(mono_ns)
+        entry = {
+            "mono_ns": stamp,
+            "elapsed_s": float((stamp - self.started_mono_ns) / 1e9),
+            "phase": str(phase),
+            "label": str(label),
+        }
+        if extra:
+            entry["extra"] = dict(extra)
+        if self._markers_file is None:
+            self._markers_file = (self.path / "phase_markers.jsonl").open("w", encoding="utf-8")
+        self._markers_file.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
+        self._markers_file.flush()
+        self.marker_count += 1
+        return entry
+
     def write_vision(self, estimate):
         """Only small numeric results; bind to the exact saved source frame."""
         if self._closed:
@@ -211,7 +246,7 @@ class FusionSessionRecorder:
                     if observation.calibration is not None:
                         row["camera"] = {"calibration": "camera_calibration.json",
                                          "timing": observation.timing}
-                    if observation.rgbd is not None:
+                    if observation.rgbd is not None and self.save_depth_maps:
                         (self.path / "depth").mkdir(exist_ok=True)
                         raw_path = f"depth/{number:08d}_raw.npy"
                         metric_path = f"depth/{number:08d}_aligned_mm.npy"
@@ -223,6 +258,8 @@ class FusionSessionRecorder:
                             "timing": observation.timing,
                         }
                         self.rgbd_count += 1
+                    elif observation.rgbd is not None:
+                        row["rgbd_depth_saved"] = False
                     output.write(json.dumps(row, ensure_ascii=False) + "\n")
                     self.frame_count += 1
                     if self.frame_count % 30 == 0:
@@ -254,7 +291,10 @@ class FusionSessionRecorder:
             except Full:
                 continue  # Writer failures must not leave close blocked on a full queue.
         self._worker.join()
-        for stream in (self.imu_file, self.runtime_file):
+        streams = [self.imu_file, self.runtime_file]
+        if self._markers_file is not None:
+            streams.append(self._markers_file)
+        for stream in streams:
             try:stream.close()
             except OSError as exc:self.error = self.error or f'关闭录制文件失败：{exc}'
         manifest = {
@@ -285,6 +325,13 @@ class FusionSessionRecorder:
             "heading_max_offset_deg":self.heading_max_offset_deg,
             "heading_dynamics":self.heading_dynamics,
             "fusion_at_start":self.fusion_at_start,
+            "neutral_matrices_at_start": self.neutral_matrices_at_start,
+            "save_depth_maps": self.save_depth_maps,
+            "jpeg_quality": self.jpeg_quality,
+            "phase_markers": self.marker_count,
+            "experiment_meta": self.experiment_meta,
+            "apriltag_config": self.apriltag_config,
+            "software_provenance": self.software_provenance,
             "rgbd_frames": self.rgbd_count,
             "camera_bridge_skipped": self.camera_bridge_skipped,
             "camera_last_timing": self.camera_last_timing,

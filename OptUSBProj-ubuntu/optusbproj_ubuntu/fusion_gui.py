@@ -89,6 +89,9 @@ class FusionWindow(BodyWindow):
         self._visual_wearing_dialog = None
         self._reuse_calibration_dialog = None
         self._combined_calibration_dialog = None
+        self._apriltag_experiment_dialog = None
+        self._experiment_record_options = None
+        self.apriltag_experiment_config = None
         self.live_fusion = LiveRGBDFusion(self.engine)
         self._fusion_events_file = None
         self._live_camera_epoch = None
@@ -397,6 +400,11 @@ class FusionWindow(BodyWindow):
         self.reuse_calibration_button.setEnabled(not self.replay_mode and camera_source in ('orbbec', 'calibrated_webcam'))
         self.reuse_calibration_button.clicked.connect(self._show_calibration_reuse)
         group_layout.addWidget(self.reuse_calibration_button)
+        self.apriltag_experiment_button = QtWidgets.QPushButton('AprilTag 融合验证实验（手眼标定 / 5分钟定点评估）')
+        self.apriltag_experiment_button.setEnabled(not self.replay_mode)
+        self.apriltag_experiment_button.setToolTip('配置 AprilTag(20-23) 部位映射、执行 Stage 0 手眼标定、运行 5 分钟定点校验录制与四路离线评估。')
+        self.apriltag_experiment_button.clicked.connect(self._show_apriltag_experiment)
+        group_layout.addWidget(self.apriltag_experiment_button)
         sections.append((group_layout.count(), "动捕预览"))
         self.freeze_fusion=QtWidgets.QCheckBox('冻结视觉纠偏（保留修正，继续IMU传播）')
         group_layout.addWidget(self.freeze_fusion)
@@ -1727,6 +1735,14 @@ class FusionWindow(BodyWindow):
         self.camera_calibration_dialog.show();self.camera_calibration_dialog.raise_()
         self.camera_calibration_dialog.activateWindow()
 
+    def _show_apriltag_experiment(self):
+        from .apriltag_experiment_gui import AprilTagExperimentDialog
+        if self._apriltag_experiment_dialog is None:
+            self._apriltag_experiment_dialog = AprilTagExperimentDialog(self)
+        self._apriltag_experiment_dialog.show()
+        self._apriltag_experiment_dialog.raise_()
+        self._apriltag_experiment_dialog.activateWindow()
+
     def _show_combined_calibration(self):
         if self._preview_only_model():
             self.statusBar().showMessage('此标定请选择 SAM 或二维＋深度。', 8000)
@@ -1788,7 +1804,7 @@ class FusionWindow(BodyWindow):
             event.ignore();return
         dialogs = {dialog for dialog in (self.camera_calibration_dialog,
                     self._heading_calibration_dialog, self._visual_wearing_dialog, self._reuse_calibration_dialog,
-                    self._combined_calibration_dialog) if dialog is not None}
+                    self._combined_calibration_dialog, self._apriltag_experiment_dialog) if dialog is not None}
         for dialog in dialogs:
             dialog.shutdown()
         self._cancel_record_schedule()
