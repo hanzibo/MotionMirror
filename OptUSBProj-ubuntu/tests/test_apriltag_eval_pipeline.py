@@ -590,10 +590,12 @@ class TestLightweightRecorderAndGUI(unittest.TestCase):
 
             def __init__(self, should_pass: bool) -> None:
                 super().__init__()
+                from optusbproj_ubuntu.calibration_pose_guide import CalibrationPoseGuideWidget
                 self.should_pass = should_pass
                 self.analysis_path = Path("/tmp/fake_calib")
                 self.auto_experiment_checkbox = QtWidgets.QCheckBox()
                 self.auto_experiment_checkbox.setChecked(True)
+                self.pose_guide = CalibrationPoseGuideWidget()
                 self.applied_called = False
                 self.hidden = False
                 self.shown = False
@@ -669,12 +671,18 @@ class TestLightweightRecorderAndGUI(unittest.TestCase):
                 self.assertTrue(bad_calib.shown)
                 self.assertEqual(len(started_sessions), 0)
 
-                # Case 2: All 4 parts pass -> unfreezes fusion, enables dual compare, starts 8s countdown -> starts trial
+                # Case 2: All 4 parts pass -> seamlessly hands off pose guide window -> AprilTag preview window
+                dlg.auto_popout_check.setChecked(True)
                 good_calib = FakeCombinedDialog(should_pass=True)
                 dlg.arm_calibration_handoff(good_calib)
+                self.assertIsNotNone(good_calib.pose_guide.standalone_window)
+                self.assertTrue(good_calib.pose_guide.standalone_window.isVisible())
                 good_calib.analysis_completed.emit({})
                 self.assertTrue(good_calib.applied_called)
                 self.assertTrue(good_calib.hidden)
+                self.assertFalse(good_calib.pose_guide.standalone_window.isVisible())
+                self.assertIsNotNone(dlg._standalone_preview)
+                self.assertTrue(dlg._standalone_preview.isVisible())
                 self.assertFalse(freeze_cb.isChecked())
                 self.assertTrue(live_cb.isChecked())
                 self.assertEqual(dlg._auto_stage, "post_calib_countdown")

@@ -139,26 +139,6 @@ class _BackgroundWorker(QtCore.QThread):
             self.failed.emit(str(exc))
 
 
-def _speak_or_beep(text: str, *, enabled: bool = True) -> None:
-    """Non-blocking audio/speech cue for a solo experimenter standing 1.4 m away."""
-    if not enabled or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
-        return
-    try:
-        QtWidgets.QApplication.beep()
-    except Exception:
-        pass
-    spd = shutil.which("spd-say")
-    if spd and text:
-        try:
-            subprocess.Popen(
-                [spd, "-l", "zh", "-r", "15", text],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            pass
-
-
 def annotate_apriltag_qimage(
     rgb: np.ndarray,
     found_tags: dict[int, dict],
@@ -168,6 +148,7 @@ def annotate_apriltag_qimage(
     d: np.ndarray | None = None,
     mirror: bool = False,
     banner_text: str = "",
+    progress_text: str = "",
 ) -> QtGui.QImage:
     """Render an annotated RGB QImage with tag quads, 3D axes, quality pills, and HUD."""
     import cv2
@@ -281,6 +262,17 @@ def annotate_apriltag_qimage(
         hud_text,
     )
 
+    # Top-right HUD badge: total elapsed / remaining time during 5-min trial
+    if progress_text:
+        p_rect = fm.boundingRect(progress_text)
+        p_w = min(w * 0.45, p_rect.width() + 24.0)
+        p_box = QtCore.QRectF(w - p_w - 12.0, 12.0, p_w, p_rect.height() + 14.0)
+        painter.setPen(QtGui.QPen(QtGui.QColor("#38bdf8"), 1.8))
+        painter.setBrush(QtGui.QColor(15, 23, 42, 215))
+        painter.drawRoundedRect(p_box, 7.0, 7.0)
+        painter.setPen(QtGui.QColor("#f8fafc"))
+        painter.drawText(p_box, QtCore.Qt.AlignmentFlag.AlignCenter, progress_text)
+
     # Large high-contrast bottom-center prompt banner (readable at 1.4-2.0 m distance)
     if banner_text:
         banner_font = QtGui.QFont()
@@ -352,14 +344,14 @@ class _AprilTagPreviewCanvas(QtWidgets.QWidget):
 
 
 class AprilTagPreviewWindow(QtWidgets.QDialog):
-    """Detachable standalone large-window live camera preview for AprilTag alignment."""
+    """Detachable standalone large-window / full-screen live camera preview for AprilTag alignment."""
 
     dock_requested = QtCore.Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent, QtCore.Qt.WindowType.Window)
-        self.setWindowTitle("AprilTag 实时相机预览（独立窗口）")
-        self.resize(960, 620)
+        self.setWindowTitle("AprilTag 实时相机预览（独立大窗 · 支持副屏与全屏）")
+        self.resize(1180, 680)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
@@ -367,22 +359,74 @@ class AprilTagPreviewWindow(QtWidgets.QDialog):
         bar = QtWidgets.QHBoxLayout()
         self.mirror_check = QtWidgets.QCheckBox("镜像显示")
         self.mirror_check.setChecked(True)
+        self.ontop_check = QtWidgets.QCheckBox("窗口置顶")
+        self.ontop_check.toggled.connect(self._toggle_on_top)
         self.status_label = QtWidgets.QLabel("等待实时相机图像…")
+        self.fullscreen_btn = QtWidgets.QPushButton("全屏显示 (F11)")
+        self.fullscreen_btn.clicked.connect(self._toggle_fullscreen)
         self.dock_btn = QtWidgets.QPushButton("收回至实验窗口")
         self.dock_btn.clicked.connect(self._request_dock)
         bar.addWidget(self.mirror_check)
+        bar.addWidget(self.ontop_check)
         bar.addWidget(self.status_label, 1)
+        bar.addWidget(self.fullscreen_btn)
         bar.addWidget(self.dock_btn)
         layout.addLayout(bar)
+
+        self.progress_bar = QtWidgets.QProgressBar()
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedHeight(10)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setVisible(False)
+        layout.addWidget(self.progress_bar)
 
         self.canvas = _AprilTagPreviewCanvas(self)
         layout.addWidget(self.canvas, 1)
 
+        QtGui.QShortcut(QtGui.QKeySequence("F11"), self, activated=self._toggle_fullscreen)
+        QtGui.QShortcut(QtGui.QKeySequence("Escape"), self, activated=self._exit_fullscreen)
+
+    def _toggle_on_top(self, checked: bool) -> None:
+        was_visible = self.isVisible()
+        self.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, checked)
+        if was_visible:
+            self.show()
+            self.raise_()
+
+    def _toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+            self.fullscreen_btn.setText("全屏显示 (F11)")
+        else:
+            self.showFullScreen()
+            self.fullscreen_btn.setText("退出全屏 (Esc)")
+
+    def _exit_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+            self.fullscreen_btn.setText("全屏显示 (F11)")
+
+    def apply_handoff_state(self, geom: QtCore.QRect | None, *, fullscreen: bool = False, on_top: bool = False) -> None:
+        self.ontop_check.setChecked(bool(on_top))
+        if geom is not None and geom.isValid():
+            self.setGeometry(geom)
+        if fullscreen:
+            self.showFullScreen()
+            self.fullscreen_btn.setText("退出全屏 (Esc)")
+        else:
+            self.show()
+            self.fullscreen_btn.setText("全屏显示 (F11)")
+        self.raise_()
+        self.activateWindow()
+
     def _request_dock(self) -> None:
+        self._exit_fullscreen()
         self.hide()
         self.dock_requested.emit()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._exit_fullscreen()
         event.accept()
         self.dock_requested.emit()
 
@@ -418,7 +462,7 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._auto_calib_dialog = None
         self._auto_countdown_end = 0.0
         self._last_calibration_report_path: str | None = None
-        self._pre_cue_spoken_step = -1
+        self._handoff_window_state: tuple[QtCore.QRect | None, bool, bool] | None = None
         self._script_steps: list[dict] = []
         self._script_index = -1
         self._script_step_end = 0.0
@@ -737,12 +781,11 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self.auto_delay_spin.setSuffix(" 秒")
         auto_opts.addWidget(self.auto_delay_spin)
 
-        self.audio_cue_check = QtWidgets.QCheckBox("语音/蜂鸣提示")
-        self.audio_cue_check.setChecked(True)
-        auto_opts.addWidget(self.audio_cue_check)
-
-        self.auto_popout_check = QtWidgets.QCheckBox("自动弹出独立预览窗")
+        self.auto_popout_check = QtWidgets.QCheckBox("副屏大窗无缝切屏（标定大窗 → 预览大窗）")
         self.auto_popout_check.setChecked(True)
+        self.auto_popout_check.setToolTip(
+            "标定开始时自动弹出标定动作独立大窗；全部通过后自动关闭标定大窗并在同一屏幕位置无缝接力弹出 AprilTag 实时预览大窗。"
+        )
         auto_opts.addWidget(self.auto_popout_check)
 
         self.auto_eval_check = QtWidgets.QCheckBox("录完自动评估出图")
@@ -1117,8 +1160,17 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
                 strip_parts.append(f"{PART_LABELS[part]}[{tid}]: ✓{info['min_edge_px']:.0f}px")
 
         banner = ""
-        if self._mode in ("trial", "auto_countdown"):
+        progress_text = ""
+        if self._mode == "trial":
             banner = self.phase_banner.text()
+            if self._script_total_s > 0:
+                el = max(0.0, min(self._script_total_s, time.monotonic() - self._script_started))
+                em, es = divmod(int(el), 60)
+                tm, ts = divmod(int(self._script_total_s), 60)
+                progress_text = f"总进度 {em:02d}:{es:02d} / {tm:02d}:{ts:02d}"
+        elif self._mode == "auto_countdown":
+            banner = self.phase_banner.text()
+            progress_text = "准备开始 5 分钟实验"
         elif self._mode == "hand_eye":
             banner = "Stage 0 手眼采集中 · 请小幅两轴转动"
         qimg = annotate_apriltag_qimage(
@@ -1129,6 +1181,7 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
             d=d,
             mirror=self.mirror_preview_check.isChecked(),
             banner_text=banner,
+            progress_text=progress_text,
         )
         status_text = f"实时 4-Tag 可见 ({good_count}/4 清晰)：" + "  |  ".join(strip_parts)
         self._set_preview_image(qimg, status_text)
@@ -1253,6 +1306,62 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
                 except (RuntimeError, TypeError):
                     pass
 
+    def _capture_window_state(self, win) -> tuple[QtCore.QRect | None, bool, bool] | None:
+        if win is None or not win.isVisible():
+            return None
+        fs = bool(win.isFullScreen())
+        ontop = bool(getattr(win, "ontop_check", None) and win.ontop_check.isChecked())
+        geom = win.normalGeometry() if fs else win.geometry()
+        return (QtCore.QRect(geom), fs, ontop)
+
+    def _open_calib_guide_window_for_handoff(self, combined_dialog) -> None:
+        if not self.auto_popout_check.isChecked():
+            return
+        # If AprilTag standalone preview is already positioned on a 2nd monitor, inherit its screen/geometry!
+        if self._standalone_preview is not None and self._standalone_preview.isVisible():
+            self._handoff_window_state = self._capture_window_state(self._standalone_preview)
+            self._standalone_preview.hide()
+            self._on_standalone_docked()
+        pose_guide = getattr(combined_dialog, "pose_guide", None)
+        if pose_guide is None or not hasattr(pose_guide, "toggle_standalone_window"):
+            return
+        guide_win = getattr(pose_guide, "standalone_window", None)
+        if guide_win is None or not guide_win.isVisible():
+            pose_guide.toggle_standalone_window()
+            guide_win = getattr(pose_guide, "standalone_window", None)
+        if guide_win is not None and self._handoff_window_state is not None:
+            geom, fs, ontop = self._handoff_window_state
+            guide_win.ontop_check.setChecked(ontop)
+            if geom is not None and geom.isValid():
+                guide_win.setGeometry(geom)
+            if fs:
+                guide_win.showFullScreen()
+                guide_win.fullscreen_btn.setText("退出全屏 (Esc)")
+            else:
+                guide_win.show()
+            guide_win.raise_()
+
+    def _handoff_calib_guide_to_preview(self, combined_dialog) -> None:
+        pose_guide = getattr(combined_dialog, "pose_guide", None)
+        guide_win = getattr(pose_guide, "standalone_window", None) if pose_guide is not None else None
+        if guide_win is not None and guide_win.isVisible():
+            self._handoff_window_state = self._capture_window_state(guide_win)
+            guide_win._exit_fullscreen()
+            guide_win.hide()
+            if hasattr(pose_guide, "_on_detached_closed"):
+                pose_guide._on_detached_closed()
+        if not self.auto_popout_check.isChecked():
+            return
+        if not self._preview_detached:
+            self._toggle_standalone_preview()
+        if self._standalone_preview is not None:
+            if self._handoff_window_state is not None:
+                geom, fs, ontop = self._handoff_window_state
+                self._standalone_preview.apply_handoff_state(geom, fullscreen=fs, on_top=ontop)
+            else:
+                self._standalone_preview.show()
+                self._standalone_preview.raise_()
+
     def arm_calibration_handoff(self, combined_dialog) -> None:
         """Arm automation from an already-started CombinedCalibrationDialog."""
         self._disconnect_auto_calib()
@@ -1260,6 +1369,7 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._auto_stage = "calibrating"
         combined_dialog.analysis_completed.connect(self._on_auto_calib_completed)
         combined_dialog.analysis_failed.connect(self._on_auto_calib_failed)
+        self._open_calib_guide_window_for_handoff(combined_dialog)
         self.full_auto_btn.setEnabled(False)
         self.cancel_auto_btn.setEnabled(True)
         self.phase_banner.setText("【全自动流程 1/3】双臂一体标定进行中… 完成后若四部位全通过，将自动切 RGB-D ＋ 双人体对比")
@@ -1320,7 +1430,6 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         combined.auto_experiment_checkbox.setChecked(True)
         combined._recording_parent_override = str(self.current_data_root() / "calibrations")
         self.arm_calibration_handoff(combined)
-        _speak_or_beep("开始双臂一体标定，请到相机前按提示完成动作", enabled=self.audio_cue_check.isChecked())
         combined.begin()
         if not combined.active:
             self.cancel_full_auto_experiment(reason="双臂一体标定未能启动，请查看标定窗口提示。")
@@ -1329,7 +1438,6 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         if self._auto_stage != "calibrating":
             return
         self.cancel_full_auto_experiment(reason=f"双臂联合标定分析失败：{reason}")
-        _speak_or_beep("标定分析失败，自动流程已停止", enabled=self.audio_cue_check.isChecked())
 
     def _on_auto_calib_completed(self, report: dict) -> None:
         if self._auto_stage != "calibrating":
@@ -1344,9 +1452,15 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         if combined is not None and hasattr(combined, "_recording_parent_override"):
             combined._recording_parent_override = None
         if not ok:
+            pose_guide = getattr(combined, "pose_guide", None)
+            guide_win = getattr(pose_guide, "standalone_window", None) if pose_guide is not None else None
+            if guide_win is not None and guide_win.isVisible():
+                guide_win._exit_fullscreen()
+                guide_win.hide()
+                if hasattr(pose_guide, "_on_detached_closed"):
+                    pose_guide._on_detached_closed()
             self.eval_log.appendPlainText(f"[自动流程中止] {msg}")
             self.cancel_full_auto_experiment(reason=f"标定未全部通过，已中止自动流程：{msg}")
-            _speak_or_beep("标定未全部通过，自动流程已中止，请查看屏幕原因", enabled=self.audio_cue_check.isChecked())
             combined.show()
             combined.raise_()
             return
@@ -1364,10 +1478,8 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
             self.owner.live_compare_checkbox.setChecked(True)
         if hasattr(self.owner, "raise_"):
             self.owner.raise_()
-        if self.auto_popout_check.isChecked() and not self._preview_detached:
-            self._toggle_standalone_preview()
-        elif self._standalone_preview is not None and self._standalone_preview.isVisible():
-            self._standalone_preview.raise_()
+        # Seamlessly hand off second-monitor large window from calibration guide -> AprilTag live preview
+        self._handoff_calib_guide_to_preview(combined)
 
         delay_s = int(self.auto_delay_spin.value())
         self._auto_stage = "post_calib_countdown"
@@ -1378,10 +1490,6 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         )
         self.phase_banner.setText(f"【标定全通过】已切 RGB-D ＋ 双人体对比 · 倒计时 {delay_s:.1f} s 后自动开始 CP0 定点校验")
         self.status_bar.setText(f"标定全部通过！{delay_s} 秒后自动开始 5 分钟实验录制…")
-        _speak_or_beep(
-            f"标定全部通过，已切换融合纠偏与双人体对比，{delay_s}秒后开始实验，请准备4标签可见姿势",
-            enabled=self.audio_cue_check.isChecked(),
-        )
         self._script_timer.start()
 
     def cancel_full_auto_experiment(self, *, reason: str = "用户取消了单人全自动流程") -> None:
@@ -1452,8 +1560,10 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._script_total_s = float(sum(float(s.get("duration_s", 0)) for s in self._script_steps))
         self._script_started = time.monotonic()
         self._script_index = -1
-        self._pre_cue_spoken_step = -1
         self._manual_cp_active = False
+        if self._standalone_preview is not None:
+            self._standalone_preview.progress_bar.setVisible(True)
+            self._standalone_preview.progress_bar.setValue(0)
 
         self.start_trial_btn.setEnabled(False)
         self.stop_trial_btn.setEnabled(True)
@@ -1482,18 +1592,6 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._script_step_end = time.monotonic() + dur
         self._emit_marker(f"{step['phase']}_start", step.get("label", ""), {"step_id": step.get("id"), "duration_s": dur})
         self.phase_banner.setText(f"[{self._script_index + 1}/{len(self._script_steps)}] {step.get('label', step['phase'])}")
-        # Concise voice cue per stage so a solo experimenter never needs to read small UI text
-        phase = step.get("phase", "")
-        if phase == "checkpoint":
-            _speak_or_beep("开始定点校验，双臂斜前抬面向相机保持静止", enabled=self.audio_cue_check.isChecked())
-        elif phase == "occlusion":
-            _speak_or_beep("开始遮挡测试", enabled=self.audio_cue_check.isChecked())
-        elif phase == "recovery":
-            _speak_or_beep("解除遮挡，双臂面向相机保持可见", enabled=self.audio_cue_check.isChecked())
-        elif phase == "near_vertical":
-            _speak_or_beep("双臂自然下垂保持近竖直", enabled=self.audio_cue_check.isChecked())
-        elif phase == "motion_unobstructed":
-            _speak_or_beep("定点完成，请自由活动双臂", enabled=self.audio_cue_check.isChecked())
 
     def _tick_script(self) -> None:
         now = time.monotonic()
@@ -1520,19 +1618,20 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
             if self._script_steps and self._script_index >= 0:
                 elapsed = now - self._script_started
                 if self._script_total_s > 0:
-                    self.trial_progress.setValue(int(min(1000, round(1000 * elapsed / self._script_total_s))))
+                    pct = int(min(1000, round(1000 * elapsed / self._script_total_s)))
+                    self.trial_progress.setValue(pct)
+                    if self._standalone_preview is not None:
+                        self._standalone_preview.progress_bar.setVisible(True)
+                        self._standalone_preview.progress_bar.setValue(pct)
                 rem = self._script_step_end - now
                 step = self._script_steps[self._script_index]
-                # 5-second advance warning before the next checkpoint!
+                # 5-second visual advance warning before the next checkpoint!
                 next_idx = self._script_index + 1
                 next_is_cp = (
                     next_idx < len(self._script_steps)
                     and self._script_steps[next_idx].get("phase") == "checkpoint"
                 )
                 if next_is_cp and 0.0 < rem <= 5.0:
-                    if self._pre_cue_spoken_step != next_idx:
-                        self._pre_cue_spoken_step = next_idx
-                        _speak_or_beep("5秒后进入定点校验，请准备摆出4标签可见姿势", enabled=self.audio_cue_check.isChecked())
                     self.phase_banner.setText(
                         f"即将进入定点校验 ({rem:.1f} s) · 请准备双臂斜前抬面向相机，让 4 个 Tag 清晰可见！"
                     )
@@ -1590,10 +1689,10 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
             self.eval_path_edit.setText(str(session_path))
             self.phase_banner.setText("录制已完成，可查看下方自动评估或点击“一键运行离线四路对比 + 出图”。")
             self.status_bar.setText(f"实验录制已保存至 {session_path}")
-            if auto:
-                _speak_or_beep("实验录制已完成", enabled=self.audio_cue_check.isChecked())
-                if was_auto and self.auto_eval_check.isChecked():
-                    self._run_offline_eval()
+            if self._standalone_preview is not None:
+                self._standalone_preview.progress_bar.setVisible(False)
+            if auto and was_auto and self.auto_eval_check.isChecked():
+                self._run_offline_eval()
 
     # ── Stage 3: One-Click Offline Eval & Plot ────────────────────────────────
     def _browse_eval_dir(self) -> None:
