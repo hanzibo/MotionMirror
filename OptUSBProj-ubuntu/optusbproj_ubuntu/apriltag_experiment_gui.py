@@ -319,6 +319,9 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._monitor_timer = QtCore.QTimer(self)
         self._monitor_timer.setInterval(125)  # ~8 Hz live annotated camera preview + 4-Tag monitor
         self._monitor_timer.timeout.connect(self._poll_live_tags)
+        self._imu_timer = QtCore.QTimer(self)
+        self._imu_timer.setInterval(500)  # 2 Hz live IMU online / mode / battery monitor
+        self._imu_timer.timeout.connect(self._refresh_imu_status)
         self._standalone_preview: AprilTagPreviewWindow | None = None
         self._preview_detached = False
 
@@ -345,6 +348,7 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._build_ui()
         self._sync_config_to_owner()
         self._refresh_extrinsics_display()
+        self._refresh_imu_status()
 
     def _build_ui(self) -> None:
         root = QtWidgets.QVBoxLayout(self)
@@ -356,6 +360,11 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         )
         header.setWordWrap(True)
         root.addWidget(header)
+
+        self.imu_status_bar = QtWidgets.QLabel("IMU 状态：正在检测绑定设备…")
+        self.imu_status_bar.setWordWrap(True)
+        self.imu_status_bar.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        root.addWidget(self.imu_status_bar)
 
         self.main_splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         self.tabs = QtWidgets.QTabWidget()
@@ -696,10 +705,65 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         cfg = self.current_apriltag_config()
         self.config.setdefault("apriltag", {}).update(cfg)
         self.owner.apriltag_experiment_config = deepcopy(cfg)
-        assignments = getattr(getattr(self.owner, "engine", None), "assignments", {}) or {}
+        self._refresh_imu_status()
+
+    def _refresh_imu_status(self) -> None:
+        """Refresh real-time IMU online/offline, battery, and mode status across all tabs."""
+        engine = getattr(self.owner, "engine", None)
+        assignments = (getattr(engine, "assignments", None) or {}) if engine is not None else {}
+        modes = (getattr(engine, "algorithm_modes", None) or {}) if engine is not None else {}
+        packets = (getattr(engine, "packets", None) or {}) if engine is not None else {}
+        is_live_fn = getattr(engine, "is_live", None)
+        mode_labels = {
+            "gyro_rgbd": "RGB-D融合",
+            "gyro_tilt": "陀螺+加计",
+            "gyro_only": "纯陀螺",
+            "vendor_rpy": "厂商RPY",
+        }
+        online_count = 0
+        bound_count = 0
+        html_parts = []
         for part in PART_ORDER:
-            if part in self._imu_labels:
-                self._imu_labels[part].setText(str(assignments.get(part) or "未绑定"))
+            device_id = str(assignments.get(part) or "").strip()
+            item = self._imu_labels.get(part)
+            if not device_id:
+                if item is not None:
+                    item.setText("未绑定")
+                    item.setForeground(QtGui.QColor("#94a3b8"))
+                html_parts.append(f"<span style='color:#94a3b8'>{PART_LABELS[part]}: 未绑定</span>")
+                continue
+            bound_count += 1
+            live = bool(is_live_fn(device_id, max_age=2.0)) if callable(is_live_fn) else False
+            mode_text = mode_labels.get(str(modes.get(part, "")), str(modes.get(part, "")))
+            pkt = packets.get(device_id)
+            batt = getattr(pkt, "battery_v", None) if pkt is not None else None
+            batt_text = f" {batt:.2f}V" if isinstance(batt, (int, float)) and batt > 0 else ""
+            if live:
+                online_count += 1
+                detail = f"● {device_id} 在线{batt_text}" + (f" · {mode_text}" if mode_text else "")
+                if item is not None:
+                    item.setText(detail)
+                    item.setForeground(QtGui.QColor("#22c55e"))
+                html_parts.append(
+                    f"<span style='color:#22c55e;font-weight:600'>{PART_LABELS[part]}[{device_id}]: ●在线{batt_text}"
+                    + (f"({mode_text})" if mode_text else "")
+                    + "</span>"
+                )
+            else:
+                detail = f"○ {device_id} 离线（未开启/未收包）"
+                if item is not None:
+                    item.setText(detail)
+                    item.setForeground(QtGui.QColor("#ef4444"))
+                html_parts.append(
+                    f"<span style='color:#ef4444;font-weight:600'>{PART_LABELS[part]}[{device_id}]: ○离线</span>"
+                )
+
+        summary_color = "#22c55e" if online_count == len(PART_ORDER) else ("#f59e0b" if online_count > 0 else "#ef4444")
+        if hasattr(self, "imu_status_bar"):
+            self.imu_status_bar.setText(
+                f"<span style='color:{summary_color};font-weight:700'>IMU 在线 ({online_count}/{len(PART_ORDER)}，已绑定 {bound_count})：</span>"
+                + " &nbsp;|&nbsp; ".join(html_parts)
+            )
 
     def _on_save_config(self) -> None:
         cfg = self.current_apriltag_config()
@@ -1210,10 +1274,14 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
+        self._refresh_imu_status()
+        if not self._imu_timer.isActive():
+            self._imu_timer.start()
         self._update_monitor_timer()
 
     def shutdown(self) -> None:
         self._monitor_timer.stop()
+        self._imu_timer.stop()
         self._script_timer.stop()
         self._close_detector()
         if self._standalone_preview is not None:
@@ -1230,5 +1298,6 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         if self._standalone_preview is not None and self._standalone_preview.isVisible():
             self._standalone_preview.close()
         self._monitor_timer.stop()
+        self._imu_timer.stop()
         self._close_detector()
         super().closeEvent(event)

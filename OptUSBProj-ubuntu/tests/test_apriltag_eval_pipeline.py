@@ -445,8 +445,14 @@ class TestLightweightRecorderAndGUI(unittest.TestCase):
         from optusbproj_ubuntu.apriltag_experiment_gui import AprilTagExperimentDialog
 
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        live_set = {"111"}
         owner = SimpleNamespace(
-            engine=SimpleNamespace(assignments={"left_upper_arm": "111", "right_upper_arm": "222"}),
+            engine=SimpleNamespace(
+                assignments={"left_upper_arm": "111", "right_upper_arm": "222"},
+                algorithm_modes={"left_upper_arm": "gyro_rgbd", "right_upper_arm": "gyro_tilt"},
+                packets={"111": SimpleNamespace(battery_v=4.12)},
+                is_live=lambda dev, max_age=2.0: dev in live_set,
+            ),
             session=None,
             last_rgbd_observation=None,
             apriltag_experiment_config=None,
@@ -456,6 +462,19 @@ class TestLightweightRecorderAndGUI(unittest.TestCase):
             cfg_path = Path(tmp) / "protocol_config.json"
             dlg = AprilTagExperimentDialog(owner, config_path=cfg_path)
             try:
+                self.assertIn("在线", dlg._imu_labels["left_upper_arm"].text())
+                self.assertIn("4.12V", dlg._imu_labels["left_upper_arm"].text())
+                self.assertIn("RGB-D融合", dlg._imu_labels["left_upper_arm"].text())
+                self.assertIn("离线", dlg._imu_labels["right_upper_arm"].text())
+                self.assertEqual(dlg._imu_labels["left_forearm"].text(), "未绑定")
+                self.assertIn("IMU 在线 (1/4", dlg.imu_status_bar.text())
+
+                # Simulate right_upper_arm IMU powering on
+                live_set.add("222")
+                dlg._refresh_imu_status()
+                self.assertIn("在线", dlg._imu_labels["right_upper_arm"].text())
+                self.assertIn("IMU 在线 (2/4", dlg.imu_status_bar.text())
+
                 cfg = dlg.current_apriltag_config()
                 self.assertEqual(cfg["part_to_tag_id"], {
                     "left_upper_arm": 23,
