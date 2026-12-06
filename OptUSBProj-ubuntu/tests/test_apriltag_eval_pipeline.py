@@ -475,6 +475,89 @@ class TestLightweightRecorderAndGUI(unittest.TestCase):
                 dlg.deleteLater()
         app.processEvents()
 
+    def test_live_camera_preview_annotation_and_standalone_window(self) -> None:
+        from PySide6 import QtWidgets
+        from types import SimpleNamespace
+        from optusbproj_ubuntu.apriltag_experiment_gui import (
+            AprilTagExperimentDialog,
+            annotate_apriltag_qimage,
+        )
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        rgb = np.full((240, 320, 3), 30, dtype=np.uint8)
+        k = np.array([[300.0, 0.0, 160.0], [0.0, 300.0, 120.0], [0.0, 0.0, 1.0]], dtype=float)
+        d = np.zeros(8, dtype=float)
+        found = {
+            23: {
+                "tag_id": 23,
+                "valid": True,
+                "ambiguous": False,
+                "min_edge_px": 36.0,
+                "error_px": 0.35,
+                "rvec": [0.1, -0.2, 0.05],
+                "tvec_m": [0.0, 0.0, 1.4],
+                "corners_px": [[120.0, 90.0], [160.0, 90.0], [160.0, 130.0], [120.0, 130.0]],
+            },
+            20: {
+                "tag_id": 20,
+                "valid": True,
+                "ambiguous": True,
+                "min_edge_px": 22.0,
+                "error_px": 0.9,
+                "rvec": [0.0, 0.0, 0.0],
+                "tvec_m": [0.1, 0.0, 1.5],
+                "corners_px": [[200.0, 100.0], [222.0, 100.0], [222.0, 122.0], [200.0, 122.0]],
+            },
+        }
+        cfg = {"part_to_tag_id": dict(DEFAULT_PART_TO_TAG_ID), "tag_sizes_mm": {"23": 80.0, "20": 80.0}}
+        img_normal = annotate_apriltag_qimage(rgb, found, cfg, k=k, d=d, mirror=False, banner_text="CP1")
+        img_mirror = annotate_apriltag_qimage(rgb, found, cfg, k=k, d=d, mirror=True, banner_text="CP1")
+        self.assertEqual((img_normal.width(), img_normal.height()), (320, 240))
+        self.assertEqual((img_mirror.width(), img_mirror.height()), (320, 240))
+
+        obs = SimpleNamespace(
+            frame_rgb=rgb,
+            calibration={
+                "color_intrinsic": {"width": 320, "height": 240, "fx": 300.0, "fy": 300.0, "cx": 160.0, "cy": 120.0},
+                "color_distortion": {"model": "OB_DISTORTION_NONE"},
+            },
+        )
+        owner = SimpleNamespace(
+            engine=SimpleNamespace(assignments={}),
+            session=None,
+            last_rgbd_observation=obs,
+            apriltag_experiment_config=None,
+            _experiment_record_options=None,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dlg = AprilTagExperimentDialog(owner, config_path=Path(tmp) / "protocol_config.json")
+            try:
+                # Embedded preview receives frame regardless of active tab
+                dlg.tabs.setCurrentIndex(2)
+                dlg._poll_live_tags()
+                self.assertIsNotNone(dlg.preview_canvas._image)
+
+                # Pop out standalone preview window & check mirror sync + frame routing
+                dlg._toggle_standalone_preview()
+                self.assertTrue(dlg._preview_detached)
+                self.assertIsNotNone(dlg._standalone_preview)
+                self.assertTrue(dlg._standalone_preview.isVisible())
+                dlg._standalone_preview.mirror_check.setChecked(False)
+                self.assertFalse(dlg.mirror_preview_check.isChecked())
+                dlg._poll_live_tags()
+                self.assertIsNotNone(dlg._standalone_preview.canvas._image)
+
+                # Closing standalone window docks preview back cleanly
+                dlg._standalone_preview.close()
+                app.processEvents()
+                self.assertFalse(dlg._preview_detached)
+                self.assertEqual(dlg.popout_preview_btn.text(), "独立窗口预览")
+            finally:
+                dlg.shutdown()
+                dlg.close()
+                dlg.deleteLater()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

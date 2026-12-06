@@ -101,6 +101,205 @@ class _BackgroundWorker(QtCore.QThread):
             self.failed.emit(str(exc))
 
 
+def annotate_apriltag_qimage(
+    rgb: np.ndarray,
+    found_tags: dict[int, dict],
+    cfg: dict,
+    *,
+    k: np.ndarray | None = None,
+    d: np.ndarray | None = None,
+    mirror: bool = False,
+    banner_text: str = "",
+) -> QtGui.QImage:
+    """Render an annotated RGB QImage with tag quads, 3D axes, quality pills, and HUD."""
+    import cv2
+
+    frame = np.ascontiguousarray(cv2.flip(rgb, 1) if mirror else rgb)
+    h, w = frame.shape[:2]
+    qimg = QtGui.QImage(frame.data, w, h, w * 3, QtGui.QImage.Format.Format_RGB888).copy()
+
+    part_to_tag = cfg.get("part_to_tag_id") or DEFAULT_PART_TO_TAG
+    tag_to_part = {int(tid): part for part, tid in part_to_tag.items()}
+    tag_sizes = cfg.get("tag_sizes_mm") or {}
+    default_size = float(cfg.get("default_size_mm", 80.0))
+
+    def map_pt(pt) -> QtCore.QPointF:
+        x, y = float(pt[0]), float(pt[1])
+        if mirror:
+            x = (w - 1.0) - x
+        return QtCore.QPointF(x, y)
+
+    painter = QtGui.QPainter(qimg)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing, True)
+
+    label_font = QtGui.QFont()
+    label_font.setPointSize(max(10, int(round(h / 52.0))))
+    label_font.setBold(True)
+    painter.setFont(label_font)
+    fm = QtGui.QFontMetrics(label_font)
+
+    good_count = 0
+    for tid, info in sorted(found_tags.items()):
+        tid_int = int(tid)
+        part = tag_to_part.get(tid_int)
+        part_text = PART_LABELS.get(part, f"未配置") if part else "未配置"
+        valid = bool(info.get("valid"))
+        ambig = bool(info.get("ambiguous"))
+        min_edge = float(info.get("min_edge_px", 0.0))
+        err_px = float(info.get("error_px", 999.0))
+
+        if not valid:
+            color = QtGui.QColor("#ef4444")
+            tag_status = f"无效({info.get('reason', '')})"
+        elif part is None:
+            color = QtGui.QColor("#94a3b8")
+            tag_status = f"{min_edge:.0f}px"
+        elif ambig or min_edge < 24.0 or err_px > 1.5:
+            color = QtGui.QColor("#f59e0b")
+            tag_status = f"{'⚠双解' if ambig else '⚠偏弱'} {min_edge:.0f}px/{err_px:.2f}px"
+        else:
+            color = QtGui.QColor("#22c55e")
+            tag_status = f"✓ {min_edge:.0f}px/{err_px:.2f}px"
+            good_count += 1
+
+        corners = info.get("corners_px")
+        if corners is not None and len(corners) == 4:
+            poly = QtGui.QPolygonF([map_pt(p) for p in corners])
+            painter.setPen(QtGui.QPen(color, max(2.5, h / 240.0)))
+            painter.setBrush(QtGui.QColor(color.red(), color.green(), color.blue(), 35))
+            painter.drawPolygon(poly)
+
+            # Draw 3D coordinate axes (+X red, +Y green, +Z blue) when valid pose exists.
+            if valid and k is not None and d is not None and "rvec" in info and "tvec_m" in info:
+                try:
+                    size_m = float(tag_sizes.get(str(tid_int), tag_sizes.get(tid_int, default_size))) / 1000.0
+                    axis_len = 0.65 * size_m
+                    axis_3d = np.array(
+                        [[0.0, 0.0, 0.0], [axis_len, 0.0, 0.0], [0.0, axis_len, 0.0], [0.0, 0.0, axis_len]],
+                        dtype=float,
+                    )
+                    rvec = np.asarray(info["rvec"], dtype=float).reshape(3, 1)
+                    tvec = np.asarray(info["tvec_m"], dtype=float).reshape(3, 1)
+                    proj, _ = cv2.projectPoints(axis_3d, rvec, tvec, k, d)
+                    pts2d = [map_pt(p) for p in proj.reshape(4, 2)]
+                    for idx, ax_color in ((1, "#ef4444"), (2, "#22c55e"), (3, "#3b82f6")):
+                        painter.setPen(QtGui.QPen(QtGui.QColor(ax_color), max(2.5, h / 240.0)))
+                        painter.drawLine(pts2d[0], pts2d[idx])
+                except Exception:
+                    pass
+
+            # Label pill anchored above top corner of tag
+            xs = [p.x() for p in poly]
+            ys = [p.y() for p in poly]
+            text = f"{part_text} #{tid_int} · {tag_status}"
+            rect = fm.boundingRect(text)
+            pad_x, pad_y = 8, 4
+            pill_w = rect.width() + 2 * pad_x
+            pill_h = rect.height() + 2 * pad_y
+            px = max(6.0, min(w - pill_w - 6.0, (min(xs) + max(xs) - pill_w) * 0.5))
+            py = max(6.0, min(ys) - pill_h - 6.0)
+            pill = QtCore.QRectF(px, py, pill_w, pill_h)
+            painter.setPen(QtGui.QPen(color, 1.5))
+            painter.setBrush(QtGui.QColor(15, 23, 42, 210))
+            painter.drawRoundedRect(pill, 5.0, 5.0)
+            painter.setPen(QtGui.QColor("#f8fafc"))
+            painter.drawText(pill, QtCore.Qt.AlignmentFlag.AlignCenter, text)
+
+    # Top-left HUD badge: 4-Tag readiness + optional active recording phase
+    hud_color = QtGui.QColor("#22c55e") if good_count == len(PART_ORDER) else QtGui.QColor("#f59e0b")
+    hud_text = f"AprilTag 清晰: {good_count}/{len(PART_ORDER)}"
+    if mirror:
+        hud_text += " · 镜像"
+    if banner_text:
+        hud_text += f"  |  {banner_text}"
+    hud_rect = fm.boundingRect(hud_text)
+    hud_box = QtCore.QRectF(12.0, 12.0, min(w - 24.0, hud_rect.width() + 24.0), hud_rect.height() + 14.0)
+    painter.setPen(QtGui.QPen(hud_color, 1.8))
+    painter.setBrush(QtGui.QColor(15, 23, 42, 215))
+    painter.drawRoundedRect(hud_box, 7.0, 7.0)
+    painter.setPen(QtGui.QColor("#f8fafc"))
+    painter.drawText(
+        hud_box.adjusted(10.0, 0.0, -10.0, 0.0),
+        QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft,
+        hud_text,
+    )
+    painter.end()
+    return qimg
+
+
+class _AprilTagPreviewCanvas(QtWidgets.QWidget):
+    """Aspect-ratio-preserving live preview widget for annotated AprilTag frames."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._image: QtGui.QImage | None = None
+        self._placeholder = "等待 Orbbec 相机图像…\n请先在主界面点击「启动相机」"
+        self.setMinimumSize(320, 220)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
+
+    def set_image(self, image: QtGui.QImage | None, placeholder: str | None = None) -> None:
+        self._image = image
+        if placeholder is not None:
+            self._placeholder = placeholder
+        self.update()
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        painter = QtGui.QPainter(self)
+        painter.fillRect(self.rect(), QtGui.QColor("#0f172a"))
+        if self._image is None or self._image.isNull():
+            painter.setPen(QtGui.QColor("#94a3b8"))
+            painter.drawText(self.rect().adjusted(16, 16, -16, -16), QtCore.Qt.AlignmentFlag.AlignCenter | QtCore.Qt.TextFlag.TextWordWrap, self._placeholder)
+            painter.end()
+            return
+        target = self.rect()
+        scaled = self._image.scaled(
+            target.size(),
+            QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+            QtCore.Qt.TransformationMode.SmoothTransformation,
+        )
+        x = (target.width() - scaled.width()) // 2
+        y = (target.height() - scaled.height()) // 2
+        painter.drawImage(x, y, scaled)
+        painter.end()
+
+
+class AprilTagPreviewWindow(QtWidgets.QDialog):
+    """Detachable standalone large-window live camera preview for AprilTag alignment."""
+
+    dock_requested = QtCore.Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent, QtCore.Qt.WindowType.Window)
+        self.setWindowTitle("AprilTag 实时相机预览（独立窗口）")
+        self.resize(960, 620)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        bar = QtWidgets.QHBoxLayout()
+        self.mirror_check = QtWidgets.QCheckBox("镜像显示")
+        self.mirror_check.setChecked(True)
+        self.status_label = QtWidgets.QLabel("等待实时相机图像…")
+        self.dock_btn = QtWidgets.QPushButton("收回至实验窗口")
+        self.dock_btn.clicked.connect(self._request_dock)
+        bar.addWidget(self.mirror_check)
+        bar.addWidget(self.status_label, 1)
+        bar.addWidget(self.dock_btn)
+        layout.addLayout(bar)
+
+        self.canvas = _AprilTagPreviewCanvas(self)
+        layout.addWidget(self.canvas, 1)
+
+    def _request_dock(self) -> None:
+        self.hide()
+        self.dock_requested.emit()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        event.accept()
+        self.dock_requested.emit()
+
+
 class AprilTagExperimentDialog(QtWidgets.QDialog):
     """Studio dialog for AprilTag-validated IMU+RGB-D heading-correction experiments."""
 
@@ -118,8 +317,10 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._detector = None
         self._detector_key = None
         self._monitor_timer = QtCore.QTimer(self)
-        self._monitor_timer.setInterval(250)  # 4 Hz live visibility monitor
+        self._monitor_timer.setInterval(125)  # ~8 Hz live annotated camera preview + 4-Tag monitor
         self._monitor_timer.timeout.connect(self._poll_live_tags)
+        self._standalone_preview: AprilTagPreviewWindow | None = None
+        self._preview_detached = False
 
         # Scripted / Hand-eye capture timers
         self._mode: str | None = None  # None | 'hand_eye' | 'trial'
@@ -140,14 +341,14 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._script_timer.timeout.connect(self._tick_script)
 
         self.setWindowTitle("AprilTag 融合验证实验 · 手眼标定与 5 分钟定点评估")
-        self.resize(960, 740)
+        self.resize(1360, 760)
         self._build_ui()
         self._sync_config_to_owner()
         self._refresh_extrinsics_display()
 
     def _build_ui(self) -> None:
         root = QtWidgets.QVBoxLayout(self)
-        root.setSpacing(10)
+        root.setSpacing(8)
 
         header = QtWidgets.QLabel(
             "独立光学基准验证（AprilTag 仅用于离线评估与中立位体检，绝不输入融合纠偏算法）。"
@@ -156,16 +357,56 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         header.setWordWrap(True)
         root.addWidget(header)
 
+        self.main_splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         self.tabs = QtWidgets.QTabWidget()
-        root.addWidget(self.tabs, 1)
-
         self.tabs.addTab(self._build_config_tab(), "1. 标签配置与实时可见性")
         self.tabs.addTab(self._build_hand_eye_tab(), "2. Stage 0 手眼标定 (Tag↔IMU)")
         self.tabs.addTab(self._build_trial_tab(), "3. 5分钟定点录制与离线评估")
+        self.main_splitter.addWidget(self.tabs)
+
+        # Persistent right-side live camera preview panel (visible across ALL 3 tabs!)
+        self.preview_panel = self._build_preview_panel()
+        self.main_splitter.addWidget(self.preview_panel)
+        self.main_splitter.setStretchFactor(0, 3)
+        self.main_splitter.setStretchFactor(1, 2)
+        self.main_splitter.setSizes([760, 560])
+        root.addWidget(self.main_splitter, 1)
 
         self.status_bar = QtWidgets.QLabel("就绪：先完成一次 Stage 0 手眼标定，再做双臂一体标定，最后运行 5 分钟定点评估。")
         self.status_bar.setWordWrap(True)
         root.addWidget(self.status_bar)
+
+    def _build_preview_panel(self) -> QtWidgets.QWidget:
+        panel = QtWidgets.QGroupBox("实时相机预览 · AprilTag 检出与姿态核验")
+        panel.setMinimumWidth(380)
+        layout = QtWidgets.QVBoxLayout(panel)
+        layout.setSpacing(6)
+
+        bar = QtWidgets.QHBoxLayout()
+        self.live_monitor_check = QtWidgets.QCheckBox("开启实时预览与检测")
+        self.live_monitor_check.setChecked(True)
+        self.live_monitor_check.toggled.connect(self._toggle_live_monitor)
+        bar.addWidget(self.live_monitor_check)
+
+        self.mirror_preview_check = QtWidgets.QCheckBox("镜像显示")
+        self.mirror_preview_check.setChecked(True)
+        self.mirror_preview_check.toggled.connect(self._sync_mirror_to_standalone)
+        bar.addWidget(self.mirror_preview_check)
+        bar.addStretch(1)
+
+        self.popout_preview_btn = QtWidgets.QPushButton("独立窗口预览")
+        self.popout_preview_btn.setToolTip("将实时 AprilTag 相机预览弹出为可最大化/拖至副屏的独立窗口")
+        self.popout_preview_btn.clicked.connect(self._toggle_standalone_preview)
+        bar.addWidget(self.popout_preview_btn)
+        layout.addLayout(bar)
+
+        self.preview_canvas = _AprilTagPreviewCanvas(panel)
+        layout.addWidget(self.preview_canvas, 1)
+
+        self.preview_hud_label = QtWidgets.QLabel("实时 4-Tag 状态：等待 Orbbec 相机图像…")
+        self.preview_hud_label.setWordWrap(True)
+        layout.addWidget(self.preview_hud_label)
+        return panel
 
     # ── Tab 1: Configurable Tag Mapping & Live Monitor ────────────────────────
     def _build_config_tab(self) -> QtWidgets.QWidget:
@@ -182,10 +423,6 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         if idx >= 0:
             self.detector_combo.setCurrentIndex(idx)
         top.addWidget(self.detector_combo)
-
-        self.live_monitor_check = QtWidgets.QCheckBox("开启实时 4-Tag 可见性监测 (4 Hz)")
-        self.live_monitor_check.toggled.connect(self._toggle_live_monitor)
-        top.addWidget(self.live_monitor_check)
         top.addStretch(1)
 
         save_btn = QtWidgets.QPushButton("保存配置")
@@ -506,17 +743,70 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
                 item.setText(f"未通过：{entry.get('reason', '')}")
                 item.setForeground(QtGui.QColor("#f59e0b"))
 
-    # ── Live 4-Tag Visibility Monitor ─────────────────────────────────────────
+    # ── Live 4-Tag Visibility Monitor & Detachable Camera Preview ─────────────
+    def _sync_mirror_to_standalone(self, checked: bool) -> None:
+        if self._standalone_preview is not None:
+            self._standalone_preview.mirror_check.blockSignals(True)
+            self._standalone_preview.mirror_check.setChecked(checked)
+            self._standalone_preview.mirror_check.blockSignals(False)
+
+    def _sync_mirror_from_standalone(self, checked: bool) -> None:
+        self.mirror_preview_check.blockSignals(True)
+        self.mirror_preview_check.setChecked(checked)
+        self.mirror_preview_check.blockSignals(False)
+
+    def _toggle_standalone_preview(self) -> None:
+        if self._preview_detached and self._standalone_preview is not None:
+            self._standalone_preview.hide()
+            self._on_standalone_docked()
+            return
+        if self._standalone_preview is None:
+            self._standalone_preview = AprilTagPreviewWindow(self)
+            self._standalone_preview.mirror_check.setChecked(self.mirror_preview_check.isChecked())
+            self._standalone_preview.mirror_check.toggled.connect(self._sync_mirror_from_standalone)
+            self._standalone_preview.dock_requested.connect(self._on_standalone_docked)
+        self._preview_detached = True
+        self.preview_canvas.set_image(None, "实时相机预览已在独立窗口显示\n点击「收回内嵌预览」或关闭独立窗口即可恢复")
+        self.popout_preview_btn.setText("收回内嵌预览")
+        if not self.live_monitor_check.isChecked():
+            self.live_monitor_check.setChecked(True)
+        self._standalone_preview.show()
+        self._standalone_preview.raise_()
+        self._standalone_preview.activateWindow()
+        self._update_monitor_timer()
+
+    def _on_standalone_docked(self) -> None:
+        self._preview_detached = False
+        self.popout_preview_btn.setText("独立窗口预览")
+        self._update_monitor_timer()
+
+    def _update_monitor_timer(self) -> None:
+        visible = self.isVisible() or (self._standalone_preview is not None and self._standalone_preview.isVisible())
+        if self.live_monitor_check.isChecked() and visible:
+            if not self._monitor_timer.isActive():
+                self._monitor_timer.start()
+        else:
+            self._monitor_timer.stop()
+            if not visible:
+                self._close_detector()
+
     def _toggle_live_monitor(self, enabled: bool) -> None:
         if enabled:
-            self._monitor_timer.start()
+            self._update_monitor_timer()
+            self._poll_live_tags()
         else:
             self._monitor_timer.stop()
             self._close_detector()
             for part in PART_ORDER:
-                self._vis_labels[part].setText("监测未开启")
+                self._vis_labels[part].setText("预览已暂停")
                 self._vis_labels[part].setForeground(QtGui.QBrush())
-            self.live_tag_strip.setText("实时 4-Tag 状态：未开启监测")
+            msg = "实时预览与 4-Tag 检测已暂停"
+            self.live_tag_strip.setText(msg)
+            self.preview_hud_label.setText(msg)
+            self.preview_canvas.set_image(None, msg)
+            if self._standalone_preview is not None:
+                self._standalone_preview.canvas.set_image(None, msg)
+                self._standalone_preview.status_label.setText(msg)
 
     def _close_detector(self) -> None:
         if self._detector is not None:
@@ -527,27 +817,48 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
             self._detector = None
             self._detector_key = None
 
+    def _set_preview_image(self, image: QtGui.QImage | None, status_text: str, placeholder: str | None = None) -> None:
+        self.live_tag_strip.setText(status_text)
+        self.preview_hud_label.setText(status_text)
+        if self._preview_detached and self._standalone_preview is not None and self._standalone_preview.isVisible():
+            self._standalone_preview.canvas.set_image(image, placeholder)
+            self._standalone_preview.status_label.setText(status_text)
+        else:
+            self.preview_canvas.set_image(image, placeholder)
+
     def _poll_live_tags(self) -> None:
         obs = getattr(self.owner, "last_rgbd_observation", None)
-        if obs is None or getattr(obs, "frame_rgb", None) is None or getattr(obs, "calibration", None) is None:
-            self.live_tag_strip.setText("实时 4-Tag 状态：等待 Orbbec 相机图像…")
+        if obs is None or getattr(obs, "frame_rgb", None) is None:
+            self._set_preview_image(
+                None,
+                "实时 4-Tag 状态：等待 Orbbec 相机图像…",
+                "等待 Orbbec 相机图像…\n请先在主界面点击「启动相机」",
+            )
             return
-        _ensure_eval_path()
-        from apriltag_ref import camera_model, create_detector, detect_tags_in_frame
-
+        rgb = obs.frame_rgb
+        calib = getattr(obs, "calibration", None)
         cfg = self.current_apriltag_config()
-        det_key = cfg["detector"]
-        if self._detector is None or self._detector_key != det_key:
-            self._close_detector()
-            self._detector = create_detector(det_key)
-            self._detector_key = det_key
-        try:
-            k, d = camera_model(obs.calibration, obs.frame_rgb.shape)
-            sizes = {int(tid): float(val) for tid, val in cfg["tag_sizes_mm"].items()}
-            found = detect_tags_in_frame(obs.frame_rgb, self._detector, k, d, sizes)
-        except Exception as exc:
-            self.live_tag_strip.setText(f"AprilTag 检测异常：{exc}")
-            return
+        found: dict[int, dict] = {}
+        k = d = None
+        if calib is not None:
+            _ensure_eval_path()
+            from apriltag_ref import camera_model, create_detector, detect_tags_in_frame
+
+            det_key = cfg["detector"]
+            if self._detector is None or self._detector_key != det_key:
+                self._close_detector()
+                self._detector = create_detector(det_key)
+                self._detector_key = det_key
+            try:
+                k, d = camera_model(calib, rgb.shape)
+                sizes = {int(tid): float(val) for tid, val in cfg["tag_sizes_mm"].items()}
+                found = detect_tags_in_frame(rgb, self._detector, k, d, sizes)
+            except Exception as exc:
+                qimg = annotate_apriltag_qimage(
+                    rgb, {}, cfg, mirror=self.mirror_preview_check.isChecked(), banner_text=f"检测异常: {exc}"
+                )
+                self._set_preview_image(qimg, f"AprilTag 检测异常：{exc}")
+                return
 
         strip_parts = []
         good_count = 0
@@ -570,7 +881,23 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
                 item.setText(f"清晰 {info['min_edge_px']:.0f}px / {info['error_px']:.2f}px")
                 item.setForeground(QtGui.QColor("#22c55e"))
                 strip_parts.append(f"{PART_LABELS[part]}[{tid}]: ✓{info['min_edge_px']:.0f}px")
-        self.live_tag_strip.setText(f"实时 4-Tag 可见 ({good_count}/4 清晰)：" + "  |  ".join(strip_parts))
+
+        banner = ""
+        if self._mode == "trial":
+            banner = self.phase_banner.text()
+        elif self._mode == "hand_eye":
+            banner = "Stage 0 手眼采集中 · 请小幅两轴转动"
+        qimg = annotate_apriltag_qimage(
+            rgb,
+            found,
+            cfg,
+            k=k,
+            d=d,
+            mirror=self.mirror_preview_check.isChecked(),
+            banner_text=banner,
+        )
+        status_text = f"实时 4-Tag 可见 ({good_count}/4 清晰)：" + "  |  ".join(strip_parts)
+        self._set_preview_image(qimg, status_text)
 
     # ── Stage 0 Hand-Eye Capture ──────────────────────────────────────────────
     def _start_hand_eye_capture(self) -> None:
@@ -881,10 +1208,17 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self.he_log.appendPlainText(f"执行失败：{msg}")
         self.status_bar.setText(f"执行失败：{msg}")
 
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        self._update_monitor_timer()
+
     def shutdown(self) -> None:
         self._monitor_timer.stop()
         self._script_timer.stop()
         self._close_detector()
+        if self._standalone_preview is not None:
+            self._standalone_preview.close()
+            self._standalone_preview = None
         if self._mode == "trial":
             self._stop_scripted_trial(auto=False)
         elif self._mode == "hand_eye":
@@ -893,6 +1227,8 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
                 self.owner._stop_session(auto=False)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if self._standalone_preview is not None and self._standalone_preview.isVisible():
+            self._standalone_preview.close()
         self._monitor_timer.stop()
         self._close_detector()
         super().closeEvent(event)
