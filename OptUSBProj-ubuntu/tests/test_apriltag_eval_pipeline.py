@@ -755,6 +755,42 @@ class TestLightweightRecorderAndGUI(unittest.TestCase):
             guide.deleteLater()
         app.processEvents()
 
+    def test_pose_engine_deepcopy_succeeds_with_active_cython_vqf(self) -> None:
+        from copy import deepcopy
+        from optusbproj_ubuntu.pose import PoseEngine
+        from wt901.protocol import AttitudePacket
+        from wt901_viz.imu_backends import vqf_available
+
+        engine = PoseEngine({"left_upper_arm": "D1", "right_upper_arm": "D2"})
+        for i in range(30):
+            for dev in ("D1", "D2"):
+                pkt = AttitudePacket(
+                    device_id=dev, year=26, month=12, day=6, hour=16, minute=0, second=0, millisecond=i * 20,
+                    acc_x=0.0, acc_y=0.0, acc_z=1.0, gyro_x=1.5, gyro_y=-0.8, gyro_z=0.5,
+                    roll=0.0, pitch=0.0, yaw=0.0, mag_x=0.0, mag_y=0.0, mag_z=0.0,
+                    temperature=25.0, battery_v=4.1, rssi=-50, version=1,
+                )
+                engine.feed(pkt, 100.0 + i * 0.02)
+
+        clone = deepcopy(engine)
+        if vqf_available():
+            orig_vqf = engine._alternative_filters["D1"]["vqf"]
+            clone_vqf = clone._alternative_filters["D1"]["vqf"]
+            self.assertIsNotNone(orig_vqf.filter)
+            self.assertIsNotNone(clone_vqf.filter)
+            self.assertTrue(np.allclose(orig_vqf.filter.getQuat6D(), clone_vqf.filter.getQuat6D()))
+            # Advancing clone must not mutate original Cython filter state
+            clone.feed(
+                AttitudePacket(
+                    device_id="D1", year=26, month=12, day=6, hour=16, minute=0, second=0, millisecond=620,
+                    acc_x=0.0, acc_y=0.0, acc_z=1.0, gyro_x=120.0, gyro_y=0.0, gyro_z=0.0,
+                    roll=0.0, pitch=0.0, yaw=0.0, mag_x=0.0, mag_y=0.0, mag_z=0.0,
+                    temperature=25.0, battery_v=4.1, rssi=-50, version=1,
+                ),
+                100.62,
+            )
+            self.assertFalse(np.allclose(orig_vqf.filter.getQuat6D(), clone_vqf.filter.getQuat6D()))
+
 
 if __name__ == "__main__":
     unittest.main()

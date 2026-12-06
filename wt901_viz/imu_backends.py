@@ -71,6 +71,30 @@ class VQFBackend:
         self.last_grid_age_s = 0.0
         self._warmup = []
 
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+        clone = self.__class__(sample_period_s=self.sample_period_s, max_gap_s=self.max_gap_s)
+        memo[id(self)] = clone
+        if self.filter is not None:
+            new_filter = self._factory(self.sample_period_s)
+            new_filter.state = deepcopy(self.filter.state, memo)
+            clone.filter = new_filter
+        else:
+            clone.filter = None
+        clone.rotation = deepcopy(self.rotation, memo)
+        clone.up = deepcopy(self.up, memo)
+        clone.bias = deepcopy(self.bias, memo)
+        clone.previous_time = self.previous_time
+        clone.previous_gyro = deepcopy(self.previous_gyro, memo)
+        clone.previous_acc = deepcopy(self.previous_acc, memo)
+        clone.next_time = self.next_time
+        clone._gauge = deepcopy(self._gauge, memo)
+        clone.rest_detected = self.rest_detected
+        clone.gap_count = self.gap_count
+        clone.last_grid_age_s = self.last_grid_age_s
+        clone._warmup = deepcopy(self._warmup, memo)
+        return clone
+
     def _sample(self, gyro, acc):
         self.filter.update(np.deg2rad(gyro), acc*9.80665)
         raw = quaternion_rotation(self.filter.getQuat6D())
