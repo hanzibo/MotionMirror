@@ -136,17 +136,99 @@ def _palette_colors(scheme: str, phase: str) -> dict[str, QtGui.QColor]:
     return {k: QtGui.QColor(v) for k, v in base.items()}
 
 
+class CalibrationPoseGuideWindow(QtWidgets.QDialog):
+    """Detachable large-screen / second-monitor window for calibration pose coaching."""
+
+    dock_requested = QtCore.Signal()
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent, QtCore.Qt.WindowType.Window)
+        self.setWindowTitle("标定动作引导（独立大窗 · 支持副屏与全屏）")
+        self.resize(1180, 560)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 10)
+        layout.setSpacing(6)
+
+        bar = QtWidgets.QHBoxLayout()
+        hint = QtWidgets.QLabel("可拖拽至副屏显示器并最大化或全屏显示，方便远处清晰观看标定姿势与静止倒计时。")
+        bar.addWidget(hint, 1)
+
+        self.ontop_check = QtWidgets.QCheckBox("窗口置顶")
+        self.ontop_check.toggled.connect(self._toggle_on_top)
+        bar.addWidget(self.ontop_check)
+
+        self.fullscreen_btn = QtWidgets.QPushButton("全屏显示 (F11)")
+        self.fullscreen_btn.clicked.connect(self._toggle_fullscreen)
+        bar.addWidget(self.fullscreen_btn)
+
+        self.dock_btn = QtWidgets.QPushButton("关闭独立大窗")
+        self.dock_btn.clicked.connect(self._request_dock)
+        bar.addWidget(self.dock_btn)
+        layout.addLayout(bar)
+
+        self.guide = CalibrationPoseGuideWidget(self, standalone=True)
+        layout.addWidget(self.guide, 1)
+
+        QtGui.QShortcut(QtGui.QKeySequence("F11"), self, activated=self._toggle_fullscreen)
+        QtGui.QShortcut(QtGui.QKeySequence("Escape"), self, activated=self._exit_fullscreen)
+
+    def _toggle_on_top(self, checked: bool) -> None:
+        was_visible = self.isVisible()
+        self.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, checked)
+        if was_visible:
+            self.show()
+            self.raise_()
+
+    def _toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+            self.fullscreen_btn.setText("全屏显示 (F11)")
+        else:
+            self.showFullScreen()
+            self.fullscreen_btn.setText("退出全屏 (Esc)")
+
+    def _exit_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+            self.fullscreen_btn.setText("全屏显示 (F11)")
+
+    def _request_dock(self) -> None:
+        self._exit_fullscreen()
+        self.hide()
+        self.dock_requested.emit()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        event.accept()
+        self.dock_requested.emit()
+
+
 class CalibrationPoseGuideWidget(QtWidgets.QWidget):
     """Dual-view visual posture coach + static-hold countdown gauge."""
 
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(self, parent: QtWidgets.QWidget | None = None, *, standalone: bool = False) -> None:
         super().__init__(parent)
         self._state = PoseGuideState()
-        self.setMinimumHeight(236)
-        self.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Expanding,
-            QtWidgets.QSizePolicy.Policy.Fixed,
-        )
+        self._standalone = bool(standalone)
+        self._detached_window: CalibrationPoseGuideWindow | None = None
+        if self._standalone:
+            self.setMinimumSize(640, 300)
+            self.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Expanding,
+                QtWidgets.QSizePolicy.Policy.Expanding,
+            )
+            self.popout_button = None
+        else:
+            self.setMinimumHeight(236)
+            self.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Expanding,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
+            self.popout_button = QtWidgets.QPushButton("独立大窗", self)
+            self.popout_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            self.popout_button.setToolTip("弹出可拖拽至副屏/全屏显示的放大标定提示窗口")
+            self.popout_button.setFixedHeight(22)
+            self.popout_button.clicked.connect(self.toggle_standalone_window)
+            self._position_popout_button()
         ref = weakref.ref(self)
 
         def _on_theme(_scheme: str, widget_ref=ref):
@@ -157,6 +239,77 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
             return True
 
         register_theme_listener(_on_theme)
+
+    @property
+    def standalone_window(self) -> CalibrationPoseGuideWindow | None:
+        return self._detached_window
+
+    def _position_popout_button(self) -> None:
+        if self.popout_button is None:
+            return
+        btn_w = max(72, self.popout_button.sizeHint().width() + 8)
+        self.popout_button.setFixedWidth(btn_w)
+        self.popout_button.move(max(12, self.width() - btn_w - 14), 12)
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._position_popout_button()
+
+    def toggle_standalone_window(self) -> None:
+        if self._standalone:
+            return
+        if self._detached_window is not None and self._detached_window.isVisible():
+            self._detached_window.hide()
+            self._on_detached_closed()
+            return
+        if self._detached_window is None:
+            self._detached_window = CalibrationPoseGuideWindow(self.window())
+            self._detached_window.dock_requested.connect(self._on_detached_closed)
+            self.destroyed.connect(self._close_detached_on_destroy)
+        self._mirror_state_to_detached()
+        if self.popout_button is not None:
+            self.popout_button.setText("独立窗已开")
+            self._position_popout_button()
+        self._detached_window.show()
+        self._detached_window.raise_()
+        self._detached_window.activateWindow()
+
+    def _on_detached_closed(self) -> None:
+        if self.popout_button is not None:
+            self.popout_button.setText("独立大窗")
+            self._position_popout_button()
+
+    def _close_detached_on_destroy(self) -> None:
+        win = self._detached_window
+        self._detached_window = None
+        if win is not None:
+            try:
+                win.close()
+            except RuntimeError:
+                pass
+
+    def _mirror_state_to_detached(self) -> None:
+        if self._detached_window is None:
+            return
+        s = self._state
+        self._detached_window.guide.set_state(
+            phase=s.phase,
+            step_key=s.step_key,
+            step_title=s.step_title,
+            scope=s.scope,
+            step_index=s.step_index,
+            total_steps=s.total_steps,
+            remaining_s=s.remaining_s,
+            duration_s=s.duration_s,
+            next_title=s.next_title,
+            cue_text=s.cue_text,
+            sample_note=s.sample_note,
+        )
+
+    def _ui_scale(self) -> float:
+        if not self._standalone:
+            return 1.0
+        return max(1.0, min(self.width() / 680.0, self.height() / 250.0))
 
     @property
     def state(self) -> PoseGuideState:
@@ -200,6 +353,7 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
             sample_note=sample_note,
         )
         self.update()
+        self._mirror_state_to_detached()
 
     def _phase_badge_text(self) -> tuple[str, str]:
         s = self._state
@@ -233,39 +387,51 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
         rect = QtCore.QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
 
         # Outer card background & phase-colored border
-        card_pen = QtGui.QPen(colors["card_border"], 2.0 if s.phase in ("hold", "prepare", "delay") else 1.2)
+        ui_scale = self._ui_scale()
+        pad = 12.0 * ui_scale
+        card_pen = QtGui.QPen(colors["card_border"], (2.0 if s.phase in ("hold", "prepare", "delay") else 1.2) * ui_scale)
         painter.setPen(card_pen)
         painter.setBrush(colors["card_bg"])
-        painter.drawRoundedRect(rect, 10.0, 10.0)
+        painter.drawRoundedRect(rect, 10.0 * min(ui_scale, 1.8), 10.0 * min(ui_scale, 1.8))
 
         # Top header bar (phase pill + step title + next step preview)
-        header_rect = QtCore.QRectF(rect.left() + 12, rect.top() + 8, rect.width() - 24, 30)
+        header_h = 30.0 * ui_scale
+        popout_reserve = (self.popout_button.width() + 10.0) if self.popout_button is not None else 0.0
+        header_rect = QtCore.QRectF(
+            rect.left() + pad,
+            rect.top() + 8.0 * ui_scale,
+            max(120.0, rect.width() - 2 * pad - popout_reserve),
+            header_h,
+        )
         self._draw_header(painter, header_rect, colors)
 
         # Bottom step timeline & keypoint cue strip
-        footer_h = 30.0
+        footer_h = 30.0 * ui_scale
         footer_rect = QtCore.QRectF(
-            rect.left() + 12, rect.bottom() - footer_h - 6, rect.width() - 24, footer_h
+            rect.left() + pad,
+            rect.bottom() - footer_h - 6.0 * ui_scale,
+            rect.width() - 2 * pad,
+            footer_h,
         )
         self._draw_footer(painter, footer_rect, colors)
 
         # Center 3-zone visual coaching area
-        body_top = header_rect.bottom() + 8
-        body_h = max(110.0, footer_rect.top() - body_top - 8)
-        body_w = rect.width() - 24
-        gap = 10.0
+        body_top = header_rect.bottom() + 8.0 * ui_scale
+        body_h = max(110.0, footer_rect.top() - body_top - 8.0 * ui_scale)
+        body_w = rect.width() - 2 * pad
+        gap = 10.0 * ui_scale
         front_w = body_w * 0.37
         top_w = body_w * 0.30
         gauge_w = body_w - front_w - top_w - 2 * gap
 
-        front_rect = QtCore.QRectF(rect.left() + 12, body_top, front_w, body_h)
+        front_rect = QtCore.QRectF(rect.left() + pad, body_top, front_w, body_h)
         top_rect = QtCore.QRectF(front_rect.right() + gap, body_top, top_w, body_h)
         gauge_rect = QtCore.QRectF(top_rect.right() + gap, body_top, gauge_w, body_h)
 
         for sub in (front_rect, top_rect, gauge_rect):
-            painter.setPen(QtGui.QPen(colors["panel_border"], 1.0))
+            painter.setPen(QtGui.QPen(colors["panel_border"], max(1.0, ui_scale * 0.8)))
             painter.setBrush(colors["panel_bg"])
-            painter.drawRoundedRect(sub, 8.0, 8.0)
+            painter.drawRoundedRect(sub, 8.0 * min(ui_scale, 1.8), 8.0 * min(ui_scale, 1.8))
 
         self._draw_front_figure(painter, front_rect, colors)
         self._draw_topdown_compass(painter, top_rect, colors)
@@ -279,19 +445,21 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
         colors: dict[str, QtGui.QColor],
     ) -> None:
         s = self._state
+        ui_scale = self._ui_scale()
         badge_text, _ = self._phase_badge_text()
 
         # Phase pill
         badge_font = QtGui.QFont(self.font())
-        badge_font.setPointSize(9)
+        badge_font.setPointSize(int(round(9 * ui_scale)))
         badge_font.setBold(True)
         painter.setFont(badge_font)
         fm = QtGui.QFontMetricsF(badge_font)
-        pill_w = fm.horizontalAdvance(badge_text) + 18
-        pill_rect = QtCore.QRectF(rect.left(), rect.top() + 3, pill_w, 24)
-        painter.setPen(QtGui.QPen(colors["accent"], 1.2))
+        pill_w = fm.horizontalAdvance(badge_text) + 18 * ui_scale
+        pill_h = 24.0 * ui_scale
+        pill_rect = QtCore.QRectF(rect.left(), rect.center().y() - pill_h * 0.5, pill_w, pill_h)
+        painter.setPen(QtGui.QPen(colors["accent"], 1.2 * ui_scale))
         painter.setBrush(colors["accent_bg"])
-        painter.drawRoundedRect(pill_rect, 12.0, 12.0)
+        painter.drawRoundedRect(pill_rect, pill_h * 0.5, pill_h * 0.5)
         painter.setPen(colors["accent"])
         painter.drawText(pill_rect, QtCore.Qt.AlignmentFlag.AlignCenter, badge_text)
 
@@ -300,28 +468,29 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
         if s.next_title and s.phase in ("delay", "prepare", "hold", "validation"):
             next_text = f"下一步 → {s.next_title}"
             next_font = QtGui.QFont(self.font())
-            next_font.setPointSize(9)
+            next_font.setPointSize(int(round(9 * ui_scale)))
             painter.setFont(next_font)
             nfm = QtGui.QFontMetricsF(next_font)
-            nw = min(rect.width() * 0.34, nfm.horizontalAdvance(next_text) + 16)
-            next_rect = QtCore.QRectF(rect.right() - nw, rect.top() + 4, nw, 22)
-            painter.setPen(QtGui.QPen(colors["panel_border"], 1.0))
+            nw = min(rect.width() * 0.34, nfm.horizontalAdvance(next_text) + 16 * ui_scale)
+            nh = 22.0 * ui_scale
+            next_rect = QtCore.QRectF(rect.right() - nw, rect.center().y() - nh * 0.5, nw, nh)
+            painter.setPen(QtGui.QPen(colors["panel_border"], 1.0 * ui_scale))
             painter.setBrush(colors["panel_bg"])
-            painter.drawRoundedRect(next_rect, 6.0, 6.0)
+            painter.drawRoundedRect(next_rect, 6.0 * ui_scale, 6.0 * ui_scale)
             painter.setPen(colors["subtext"])
-            elided_next = nfm.elidedText(next_text, QtCore.Qt.TextElideMode.ElideRight, nw - 12)
+            elided_next = nfm.elidedText(next_text, QtCore.Qt.TextElideMode.ElideRight, nw - 12 * ui_scale)
             painter.drawText(next_rect, QtCore.Qt.AlignmentFlag.AlignCenter, elided_next)
-            right_edge = next_rect.left() - 8
+            right_edge = next_rect.left() - 8 * ui_scale
 
         # Step title in the middle
         title_font = QtGui.QFont(self.font())
-        title_font.setPointSize(11)
+        title_font.setPointSize(int(round(11 * ui_scale)))
         title_font.setBold(True)
         painter.setFont(title_font)
         tfm = QtGui.QFontMetricsF(title_font)
         prefix = f"{s.step_index + 1}/{s.total_steps} · " if s.total_steps > 0 and s.phase not in ("idle", "complete", "cancelled") else ""
         title_text = prefix + s.step_title
-        title_rect = QtCore.QRectF(pill_rect.right() + 10, rect.top(), max(40.0, right_edge - pill_rect.right() - 10), rect.height())
+        title_rect = QtCore.QRectF(pill_rect.right() + 10 * ui_scale, rect.top(), max(40.0, right_edge - pill_rect.right() - 10 * ui_scale), rect.height())
         painter.setPen(colors["text"])
         elided_title = tfm.elidedText(title_text, QtCore.Qt.TextElideMode.ElideRight, title_rect.width())
         painter.drawText(
@@ -340,39 +509,43 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
         pose = canonical_pose(s.step_key)
 
         # Panel caption
+        ui_scale = self._ui_scale()
         cap_font = QtGui.QFont(self.font())
-        cap_font.setPointSize(8)
+        cap_font.setPointSize(int(round(8 * ui_scale)))
         painter.setFont(cap_font)
         painter.setPen(colors["subtext"])
+        cap_h = 16.0 * ui_scale
         painter.drawText(
-            QtCore.QRectF(rect.left() + 8, rect.top() + 4, rect.width() - 16, 16),
+            QtCore.QRectF(rect.left() + 8 * ui_scale, rect.top() + 4 * ui_scale, rect.width() - 16 * ui_scale, cap_h),
             QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
             "正面示意（面向屏幕镜像）",
         )
 
         # Coordinate origin for stylized human figure
         cx = rect.center().x()
-        top_y = rect.top() + 26
-        avail_h = max(80.0, rect.height() - 34)
+        top_y = rect.top() + 26 * ui_scale
+        avail_h = max(80.0, rect.height() - 34 * ui_scale)
         scale = min(rect.width() / 165.0, avail_h / 128.0)
 
         def pt(dx: float, dy: float) -> QtCore.QPointF:
             return QtCore.QPointF(cx + dx * scale, top_y + dy * scale)
 
         # Subtle vertical center alignment line
-        guide_pen = QtGui.QPen(colors["guide_line"], 1.0, QtCore.Qt.PenStyle.DashLine)
+        guide_pen = QtGui.QPen(colors["guide_line"], max(1.0, ui_scale * 0.8), QtCore.Qt.PenStyle.DashLine)
         painter.setPen(guide_pen)
         painter.drawLine(pt(0, 4), pt(0, 118))
 
         # Mirror labels: when facing the screen, user's RIGHT arm appears on the screen's RIGHT side
         painter.setPen(colors["subtext"])
+        lbl_w = 52.0 * ui_scale
+        lbl_h = 16.0 * ui_scale
         painter.drawText(
-            QtCore.QRectF(rect.left() + 8, rect.bottom() - 18, 42, 14),
+            QtCore.QRectF(rect.left() + 8 * ui_scale, rect.bottom() - lbl_h - 4 * ui_scale, lbl_w, lbl_h),
             QtCore.Qt.AlignmentFlag.AlignLeft,
             "左 L",
         )
         painter.drawText(
-            QtCore.QRectF(rect.right() - 50, rect.bottom() - 18, 42, 14),
+            QtCore.QRectF(rect.right() - lbl_w - 8 * ui_scale, rect.bottom() - lbl_h - 4 * ui_scale, lbl_w, lbl_h),
             QtCore.Qt.AlignmentFlag.AlignRight,
             "右 R",
         )
@@ -496,12 +669,13 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
         s = self._state
         pose = canonical_pose(s.step_key)
 
+        ui_scale = self._ui_scale()
         cap_font = QtGui.QFont(self.font())
-        cap_font.setPointSize(8)
+        cap_font.setPointSize(int(round(8 * ui_scale)))
         painter.setFont(cap_font)
         painter.setPen(colors["subtext"])
         painter.drawText(
-            QtCore.QRectF(rect.left() + 8, rect.top() + 4, rect.width() - 16, 16),
+            QtCore.QRectF(rect.left() + 8 * ui_scale, rect.top() + 4 * ui_scale, rect.width() - 16 * ui_scale, 16 * ui_scale),
             QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
             "俯视角度（▲ 面向相机）",
         )
@@ -604,13 +778,14 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
         painter.drawEllipse(QtCore.QPointF(cx, cy - 2), 7.5, 8.5)
 
         # Bottom angle caption inside compass
+        ui_scale = self._ui_scale()
         lbl_font = QtGui.QFont(self.font())
-        lbl_font.setPointSize(9)
+        lbl_font.setPointSize(int(round(9 * ui_scale)))
         lbl_font.setBold(True)
         painter.setFont(lbl_font)
         painter.setPen(colors["accent"] if pose in ("forward", "oblique", "lateral") else colors["subtext"])
         painter.drawText(
-            QtCore.QRectF(rect.left() + 6, rect.bottom() - 22, rect.width() - 12, 18),
+            QtCore.QRectF(rect.left() + 6, rect.bottom() - 22 * ui_scale, rect.width() - 12, 18 * ui_scale),
             QtCore.Qt.AlignmentFlag.AlignCenter,
             angle_caption,
         )
@@ -622,33 +797,35 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
         colors: dict[str, QtGui.QColor],
     ) -> None:
         s = self._state
+        ui_scale = self._ui_scale()
         _, sub_note = self._phase_badge_text()
 
         # Subtle highlight wash when actively sampling static hold
         if s.phase == "hold":
             wash = QtGui.QColor(colors["accent_bg"])
             wash.setAlpha(150)
-            painter.setPen(QtGui.QPen(colors["accent"], 1.6))
+            painter.setPen(QtGui.QPen(colors["accent"], 1.6 * ui_scale))
             painter.setBrush(wash)
-            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 8.0, 8.0)
+            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 8.0 * min(ui_scale, 1.8), 8.0 * min(ui_scale, 1.8))
 
         cap_font = QtGui.QFont(self.font())
-        cap_font.setPointSize(8)
+        cap_font.setPointSize(int(round(8 * ui_scale)))
         painter.setFont(cap_font)
         painter.setPen(colors["accent"] if s.phase == "hold" else colors["subtext"])
         top_title = "静止采样倒计时" if s.phase == "hold" else ("准备倒计时" if s.phase in ("prepare", "delay") else "阶段状态")
+        top_h = 16.0 * ui_scale
         painter.drawText(
-            QtCore.QRectF(rect.left() + 8, rect.top() + 4, rect.width() - 16, 16),
+            QtCore.QRectF(rect.left() + 8, rect.top() + 4 * ui_scale, rect.width() - 16, top_h),
             QtCore.Qt.AlignmentFlag.AlignCenter,
             top_title,
         )
 
         # Circular progress ring
-        ring_size = min(rect.width() - 34, rect.height() - 62)
+        ring_size = min(rect.width() - 34 * ui_scale, rect.height() - 62 * ui_scale)
         ring_size = max(54.0, ring_size)
         ring_rect = QtCore.QRectF(
             rect.center().x() - ring_size / 2.0,
-            rect.top() + 27,
+            rect.top() + 27 * ui_scale,
             ring_size,
             ring_size,
         )
@@ -673,7 +850,7 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
             center_text = f"{s.total_steps} 步" if s.total_steps else "就绪"
 
         num_font = QtGui.QFont("JetBrains Mono, DejaVu Sans Mono, monospace")
-        num_font.setPointSize(16 if len(center_text) <= 5 else 12)
+        num_font.setPointSize(int(round((16 if len(center_text) <= 5 else 12) * ui_scale)))
         num_font.setBold(True)
         painter.setFont(num_font)
         painter.setPen(colors["accent"] if s.phase in ("hold", "prepare", "delay", "complete") else colors["text"])
@@ -682,11 +859,11 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
         # Explicit bottom annotation (static-hold sampling notice / packet count)
         note_text = s.sample_note or sub_note
         note_font = QtGui.QFont(self.font())
-        note_font.setPointSize(8)
+        note_font.setPointSize(int(round(8.5 * ui_scale)))
         note_font.setBold(s.phase == "hold")
         painter.setFont(note_font)
         painter.setPen(colors["accent"] if s.phase == "hold" else colors["subtext"])
-        note_rect = QtCore.QRectF(rect.left() + 6, ring_rect.bottom() + 4, rect.width() - 12, rect.bottom() - ring_rect.bottom() - 6)
+        note_rect = QtCore.QRectF(rect.left() + 6, ring_rect.bottom() + 4 * ui_scale, rect.width() - 12, max(16.0, rect.bottom() - ring_rect.bottom() - 6 * ui_scale))
         nfm = QtGui.QFontMetricsF(note_font)
         elided = nfm.elidedText(note_text, QtCore.Qt.TextElideMode.ElideRight, note_rect.width())
         painter.drawText(note_rect, QtCore.Qt.AlignmentFlag.AlignCenter, elided)
@@ -698,12 +875,13 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
         colors: dict[str, QtGui.QColor],
     ) -> None:
         s = self._state
+        ui_scale = self._ui_scale()
         # Left: compact step progress dots
         dots_w = 0.0
         if s.total_steps > 0:
-            dot_r = 4.0
-            spacing = 12.0
-            dots_w = s.total_steps * spacing + 8
+            dot_r = 4.0 * ui_scale
+            spacing = 12.0 * ui_scale
+            dots_w = s.total_steps * spacing + 8 * ui_scale
             y = rect.center().y()
             for i in range(s.total_steps):
                 x = rect.left() + dot_r + i * spacing
@@ -714,15 +892,15 @@ class CalibrationPoseGuideWidget(QtWidgets.QWidget):
                 elif s.phase not in ("idle", "cancelled") and i == s.step_index:
                     painter.setBrush(colors["accent"])
                     painter.setPen(QtCore.Qt.PenStyle.NoPen)
-                    painter.drawEllipse(QtCore.QPointF(x, y), dot_r + 1.5, dot_r + 1.5)
+                    painter.drawEllipse(QtCore.QPointF(x, y), dot_r + 1.5 * ui_scale, dot_r + 1.5 * ui_scale)
                 else:
                     painter.setBrush(colors["dot_idle"])
                     painter.setPen(QtCore.Qt.PenStyle.NoPen)
-                    painter.drawEllipse(QtCore.QPointF(x, y), dot_r - 0.5, dot_r - 0.5)
+                    painter.drawEllipse(QtCore.QPointF(x, y), max(2.0, dot_r - 0.5 * ui_scale), max(2.0, dot_r - 0.5 * ui_scale))
 
         # Right/Remaining: crisp keypoint reminder
         cue_font = QtGui.QFont(self.font())
-        cue_font.setPointSize(9)
+        cue_font.setPointSize(int(round(9.5 * ui_scale)))
         painter.setFont(cue_font)
         fm = QtGui.QFontMetricsF(cue_font)
         cue_rect = QtCore.QRectF(rect.left() + dots_w, rect.top(), max(60.0, rect.width() - dots_w), rect.height())

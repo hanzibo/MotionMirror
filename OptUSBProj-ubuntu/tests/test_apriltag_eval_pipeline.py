@@ -699,6 +699,62 @@ class TestLightweightRecorderAndGUI(unittest.TestCase):
                 dlg.deleteLater()
         app.processEvents()
 
+    def test_calibration_pose_guide_standalone_window_mirrors_state_and_scales(self) -> None:
+        from PySide6 import QtWidgets
+        from optusbproj_ubuntu.calibration_pose_guide import CalibrationPoseGuideWidget
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        guide = CalibrationPoseGuideWidget()
+        try:
+            guide.resize(720, 248)
+            guide.set_state(
+                phase="hold",
+                step_key="oblique",
+                step_title="双臂斜前举",
+                scope="bilateral",
+                step_index=2,
+                total_steps=8,
+                remaining_s=3.2,
+                duration_s=4.0,
+                next_title="双臂侧举",
+            )
+            self.assertIsNotNone(guide.popout_button)
+            guide.toggle_standalone_window()
+            win = guide.standalone_window
+            self.assertIsNotNone(win)
+            self.assertTrue(win.isVisible())
+            self.assertEqual(win.guide.state.step_key, "oblique")
+            self.assertAlmostEqual(win.guide.state.remaining_s, 3.2, places=3)
+
+            # Live updates on embedded guide automatically mirror to standalone window
+            guide.set_state(
+                phase="prepare",
+                step_key="lateral",
+                step_title="双臂侧举",
+                scope="bilateral",
+                step_index=3,
+                total_steps=8,
+                remaining_s=2.5,
+                duration_s=4.0,
+            )
+            self.assertEqual(win.guide.state.step_key, "lateral")
+            self.assertEqual(win.guide.state.phase, "prepare")
+
+            # Standalone window scales cleanly at large second-monitor resolution
+            win.resize(1360, 680)
+            app.processEvents()
+            self.assertGreater(win.guide._ui_scale(), 1.5)
+            pix = win.guide.grab()
+            self.assertFalse(pix.isNull())
+
+            win.close()
+            app.processEvents()
+            self.assertEqual(guide.popout_button.text(), "独立大窗")
+        finally:
+            guide.close()
+            guide.deleteLater()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
