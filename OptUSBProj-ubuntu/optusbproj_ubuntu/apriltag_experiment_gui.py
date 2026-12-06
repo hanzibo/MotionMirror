@@ -12,7 +12,9 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -99,6 +101,26 @@ class _BackgroundWorker(QtCore.QThread):
             self.finished_result.emit(res)
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+def _speak_or_beep(text: str, *, enabled: bool = True) -> None:
+    """Non-blocking audio/speech cue for a solo experimenter standing 1.4 m away."""
+    if not enabled or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return
+    try:
+        QtWidgets.QApplication.beep()
+    except Exception:
+        pass
+    spd = shutil.which("spd-say")
+    if spd and text:
+        try:
+            subprocess.Popen(
+                [spd, "-l", "zh", "-r", "15", text],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
 
 
 def annotate_apriltag_qimage(
@@ -206,13 +228,11 @@ def annotate_apriltag_qimage(
             painter.setPen(QtGui.QColor("#f8fafc"))
             painter.drawText(pill, QtCore.Qt.AlignmentFlag.AlignCenter, text)
 
-    # Top-left HUD badge: 4-Tag readiness + optional active recording phase
+    # Top-left HUD badge: 4-Tag readiness
     hud_color = QtGui.QColor("#22c55e") if good_count == len(PART_ORDER) else QtGui.QColor("#f59e0b")
     hud_text = f"AprilTag 清晰: {good_count}/{len(PART_ORDER)}"
     if mirror:
         hud_text += " · 镜像"
-    if banner_text:
-        hud_text += f"  |  {banner_text}"
     hud_rect = fm.boundingRect(hud_text)
     hud_box = QtCore.QRectF(12.0, 12.0, min(w - 24.0, hud_rect.width() + 24.0), hud_rect.height() + 14.0)
     painter.setPen(QtGui.QPen(hud_color, 1.8))
@@ -224,6 +244,37 @@ def annotate_apriltag_qimage(
         QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft,
         hud_text,
     )
+
+    # Large high-contrast bottom-center prompt banner (readable at 1.4-2.0 m distance)
+    if banner_text:
+        banner_font = QtGui.QFont()
+        banner_font.setPointSize(max(12, int(round(h / 30.0))))
+        banner_font.setBold(True)
+        painter.setFont(banner_font)
+        bfm = QtGui.QFontMetrics(banner_font)
+        if "定点" in banner_text or "CP" in banner_text:
+            b_accent = QtGui.QColor("#22c55e")
+            b_bg = QtGui.QColor(6, 78, 59, 225)
+        elif "倒计时" in banner_text or "即将进入" in banner_text:
+            b_accent = QtGui.QColor("#f59e0b")
+            b_bg = QtGui.QColor(120, 53, 15, 225)
+        elif "遮挡" in banner_text:
+            b_accent = QtGui.QColor("#ef4444")
+            b_bg = QtGui.QColor(127, 29, 29, 225)
+        else:
+            b_accent = QtGui.QColor("#38bdf8")
+            b_bg = QtGui.QColor(15, 23, 42, 225)
+        b_h = max(44.0, bfm.height() + 22.0)
+        b_rect = QtCore.QRectF(16.0, h - b_h - 14.0, w - 32.0, b_h)
+        painter.setPen(QtGui.QPen(b_accent, 2.2))
+        painter.setBrush(b_bg)
+        painter.drawRoundedRect(b_rect, 9.0, 9.0)
+        painter.setPen(QtGui.QColor("#ffffff"))
+        painter.drawText(
+            b_rect.adjusted(14.0, 0.0, -14.0, 0.0),
+            QtCore.Qt.AlignmentFlag.AlignCenter | QtCore.Qt.TextFlag.TextWordWrap,
+            banner_text,
+        )
     painter.end()
     return qimg
 
@@ -325,8 +376,13 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._standalone_preview: AprilTagPreviewWindow | None = None
         self._preview_detached = False
 
-        # Scripted / Hand-eye capture timers
-        self._mode: str | None = None  # None | 'hand_eye' | 'trial'
+        # Scripted / Hand-eye / Solo Full-Automation timers & state
+        self._mode: str | None = None  # None | 'hand_eye' | 'trial' | 'auto_countdown'
+        self._auto_stage: str | None = None  # None | 'calibrating' | 'post_calib_countdown' | 'recording_trial'
+        self._auto_calib_dialog = None
+        self._auto_countdown_end = 0.0
+        self._last_calibration_report_path: str | None = None
+        self._pre_cue_spoken_step = -1
         self._script_steps: list[dict] = []
         self._script_index = -1
         self._script_step_end = 0.0
@@ -620,6 +676,46 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         )
         meta_grid.addWidget(self.lightweight_check, 1, 4, 1, 2)
         layout.addLayout(meta_grid)
+
+        # Solo hands-free full automation box
+        auto_box = QtWidgets.QGroupBox("单人全自动实验流水线（一键完成：双臂标定 → 自动切 RGB-D ＋ 双人体对比 → 倒计时 → 5分钟定点录制）")
+        auto_layout = QtWidgets.QVBoxLayout(auto_box)
+        auto_opts = QtWidgets.QHBoxLayout()
+        auto_opts.addWidget(QtWidgets.QLabel("标定通过后倒计时："))
+        self.auto_delay_spin = QtWidgets.QSpinBox()
+        self.auto_delay_spin.setRange(3, 30)
+        self.auto_delay_spin.setValue(8)
+        self.auto_delay_spin.setSuffix(" 秒")
+        auto_opts.addWidget(self.auto_delay_spin)
+
+        self.audio_cue_check = QtWidgets.QCheckBox("语音/蜂鸣提示")
+        self.audio_cue_check.setChecked(True)
+        auto_opts.addWidget(self.audio_cue_check)
+
+        self.auto_popout_check = QtWidgets.QCheckBox("自动弹出独立预览窗")
+        self.auto_popout_check.setChecked(True)
+        auto_opts.addWidget(self.auto_popout_check)
+
+        self.auto_eval_check = QtWidgets.QCheckBox("录完自动评估出图")
+        self.auto_eval_check.setChecked(True)
+        auto_opts.addWidget(self.auto_eval_check)
+        auto_opts.addStretch(1)
+        auto_layout.addLayout(auto_opts)
+
+        auto_btns = QtWidgets.QHBoxLayout()
+        self.full_auto_btn = QtWidgets.QPushButton("一键全自动单人实验（标定 → RGB-D 融合 → 双人体对比 → 5分钟定点录制）")
+        self.full_auto_btn.setToolTip(
+            "自动将双臂切至陀螺＋加计并启动双臂一体标定；仅当四部位穿戴与相机全部通过时，"
+            "自动应用、切至陀螺＋加计＋RGB-D、开启双人体实时对比，倒计时后自动开始 5 分钟定点录制。"
+        )
+        self.full_auto_btn.clicked.connect(self.start_full_auto_experiment)
+        self.cancel_auto_btn = QtWidgets.QPushButton("取消自动流程")
+        self.cancel_auto_btn.setEnabled(False)
+        self.cancel_auto_btn.clicked.connect(self.cancel_full_auto_experiment)
+        auto_btns.addWidget(self.full_auto_btn, 1)
+        auto_btns.addWidget(self.cancel_auto_btn)
+        auto_layout.addLayout(auto_btns)
+        layout.addWidget(auto_box)
 
         # Prompt banner + progress bar
         self.phase_banner = QtWidgets.QLabel("准备开始 5 分钟定点校验实验（每 1 分钟一次 4-Tag 可见静态校验）")
@@ -947,7 +1043,7 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
                 strip_parts.append(f"{PART_LABELS[part]}[{tid}]: ✓{info['min_edge_px']:.0f}px")
 
         banner = ""
-        if self._mode == "trial":
+        if self._mode in ("trial", "auto_countdown"):
             banner = self.phase_banner.text()
         elif self._mode == "hand_eye":
             banner = "Stage 0 手眼采集中 · 请小幅两轴转动"
@@ -1064,9 +1160,168 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._refresh_extrinsics_display()
         self.he_log.appendPlainText(f"已保存手动 90° 映射至 {self.extrinsics_path}")
 
+    # ── Solo Full-Automation Pipeline (Calib -> RGB-D -> Dual-Avatar -> 8s -> 5min) ──
+    def _disconnect_auto_calib(self) -> None:
+        dlg = self._auto_calib_dialog
+        self._auto_calib_dialog = None
+        if dlg is None:
+            return
+        for sig_name, slot in (
+            ("analysis_completed", self._on_auto_calib_completed),
+            ("analysis_failed", self._on_auto_calib_failed),
+        ):
+            sig = getattr(dlg, sig_name, None)
+            if sig is not None:
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+
+    def arm_calibration_handoff(self, combined_dialog) -> None:
+        """Arm automation from an already-started CombinedCalibrationDialog."""
+        self._disconnect_auto_calib()
+        self._auto_calib_dialog = combined_dialog
+        self._auto_stage = "calibrating"
+        combined_dialog.analysis_completed.connect(self._on_auto_calib_completed)
+        combined_dialog.analysis_failed.connect(self._on_auto_calib_failed)
+        self.full_auto_btn.setEnabled(False)
+        self.cancel_auto_btn.setEnabled(True)
+        self.phase_banner.setText("【全自动流程 1/3】双臂一体标定进行中… 完成后若四部位全通过，将自动切 RGB-D ＋ 双人体对比")
+        self.eval_log.appendPlainText("已接管双臂一体标定：等待标定动作与离线拟合全部通过…")
+
+    def start_full_auto_experiment(self) -> None:
+        """One-click solo workflow: ensure GYRO_TILT -> Combined Calibration -> RGB-D -> Dual Compare -> 8s -> 5min Trial."""
+        if self.owner.session is not None or self._mode is not None or self._auto_stage is not None:
+            QtWidgets.QMessageBox.warning(self, "流程进行中", "当前已有录制或自动流程正在运行，请先结束或取消。")
+            return
+        pose_err = self.owner._pose_change_error() if hasattr(self.owner, "_pose_change_error") else None
+        if pose_err:
+            QtWidgets.QMessageBox.warning(self, "无法启动自动流程", pose_err)
+            return
+
+        # Verify all 4 arm IMUs are bound & online
+        engine = getattr(self.owner, "engine", None)
+        assignments = (getattr(engine, "assignments", None) or {}) if engine is not None else {}
+        is_live_fn = getattr(engine, "is_live", None)
+        offline = [
+            f"{PART_LABELS[p]}({assignments.get(p) or '未绑定'})"
+            for p in PART_ORDER
+            if not assignments.get(p) or (callable(is_live_fn) and not is_live_fn(assignments[p], max_age=2.0))
+        ]
+        if offline:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "IMU 未全部在线",
+                "全自动双臂实验需要四个上肢 IMU 均已绑定且在线。\n当前异常：" + "、".join(offline),
+            )
+            return
+
+        self._sync_config_to_owner()
+        self.owner._show_combined_calibration()
+        combined = getattr(self.owner, "_combined_calibration_dialog", None)
+        if combined is None:
+            self.status_bar.setText("无法打开双臂一体标定窗口（请确认已选择二维＋深度或 SAM 视觉源）。")
+            return
+
+        # Configure CombinedCalibrationDialog for deterministic bilateral IMU+Camera calibration
+        idx_bi = combined.scope_combo.findData("bilateral")
+        if idx_bi >= 0:
+            combined.scope_combo.setCurrentIndex(idx_bi)
+        idx_imu = combined.method.findData("imu")
+        if idx_imu >= 0:
+            combined.method.setCurrentIndex(idx_imu)
+        combined.auto_analyze.setChecked(True)
+
+        # Auto-switch arms to GYRO_TILT if currently in vendor_rpy / gyro_rgbd
+        modes = getattr(engine, "algorithm_modes", {}) or {}
+        if any(modes.get(p) != "gyro_tilt" for p in PART_ORDER):
+            combined.enable_bilateral_gyro()
+            modes = getattr(engine, "algorithm_modes", {}) or {}
+            if any(modes.get(p) != "gyro_tilt" for p in PART_ORDER):
+                self.status_bar.setText("自动切回陀螺＋加计失败，请检查标定窗口提示。")
+                return
+
+        combined.auto_experiment_checkbox.setChecked(True)
+        self.arm_calibration_handoff(combined)
+        _speak_or_beep("开始双臂一体标定，请到相机前按提示完成动作", enabled=self.audio_cue_check.isChecked())
+        combined.begin()
+        if not combined.active:
+            self.cancel_full_auto_experiment(reason="双臂一体标定未能启动，请查看标定窗口提示。")
+
+    def _on_auto_calib_failed(self, reason: str) -> None:
+        if self._auto_stage != "calibrating":
+            return
+        self.cancel_full_auto_experiment(reason=f"双臂联合标定分析失败：{reason}")
+        _speak_or_beep("标定分析失败，自动流程已停止", enabled=self.audio_cue_check.isChecked())
+
+    def _on_auto_calib_completed(self, report: dict) -> None:
+        if self._auto_stage != "calibrating":
+            return
+        combined = self._auto_calib_dialog
+        self._disconnect_auto_calib()
+        if combined is None:
+            self.cancel_full_auto_experiment(reason="标定窗口已关闭")
+            return
+
+        ok, msg = combined.apply_all_passed_silent()
+        if not ok:
+            self.eval_log.appendPlainText(f"[自动流程中止] {msg}")
+            self.cancel_full_auto_experiment(reason=f"标定未全部通过，已中止自动流程：{msg}")
+            _speak_or_beep("标定未全部通过，自动流程已中止，请查看屏幕原因", enabled=self.audio_cue_check.isChecked())
+            combined.show()
+            combined.raise_()
+            return
+
+        # Record linked calibration report path
+        if getattr(combined, "analysis_path", None) is not None:
+            self._last_calibration_report_path = str(Path(combined.analysis_path) / "report.json")
+        combined.auto_experiment_checkbox.setChecked(False)
+        combined.hide()
+
+        # Unfreeze fusion & switch main Studio window to Dual-Avatar Live Comparison
+        if hasattr(self.owner, "freeze_fusion") and self.owner.freeze_fusion.isChecked():
+            self.owner.freeze_fusion.setChecked(False)
+        if hasattr(self.owner, "live_compare_checkbox") and self.owner.live_compare_checkbox.isEnabled():
+            self.owner.live_compare_checkbox.setChecked(True)
+        if hasattr(self.owner, "raise_"):
+            self.owner.raise_()
+        if self.auto_popout_check.isChecked() and not self._preview_detached:
+            self._toggle_standalone_preview()
+        elif self._standalone_preview is not None and self._standalone_preview.isVisible():
+            self._standalone_preview.raise_()
+
+        delay_s = int(self.auto_delay_spin.value())
+        self._auto_stage = "post_calib_countdown"
+        self._mode = "auto_countdown"
+        self._auto_countdown_end = time.monotonic() + delay_s
+        self.eval_log.appendPlainText(
+            f"[自动流程 2/3] {msg}；已开启双人体实时对比，{delay_s} 秒后自动开始 5 分钟定点校验录制！"
+        )
+        self.phase_banner.setText(f"【标定全通过】已切 RGB-D ＋ 双人体对比 · 倒计时 {delay_s:.1f} s 后自动开始 CP0 定点校验")
+        self.status_bar.setText(f"标定全部通过！{delay_s} 秒后自动开始 5 分钟实验录制…")
+        _speak_or_beep(
+            f"标定全部通过，已切换融合纠偏与双人体对比，{delay_s}秒后开始实验，请准备4标签可见姿势",
+            enabled=self.audio_cue_check.isChecked(),
+        )
+        self._script_timer.start()
+
+    def cancel_full_auto_experiment(self, *, reason: str = "用户取消了单人全自动流程") -> None:
+        self._disconnect_auto_calib()
+        prev_mode = self._mode
+        self._auto_stage = None
+        if prev_mode == "auto_countdown":
+            self._script_timer.stop()
+            self._mode = None
+        elif prev_mode == "trial":
+            self._stop_scripted_trial(auto=False)
+        self.full_auto_btn.setEnabled(True)
+        self.cancel_auto_btn.setEnabled(False)
+        self.phase_banner.setText(reason)
+        self.status_bar.setText(reason)
+
     # ── Stage 2: 5-Minute Scripted Checkpoint Trial ───────────────────────────
     def _start_scripted_trial(self) -> None:
-        if self.owner.session is not None or self._mode is not None:
+        if self.owner.session is not None or self._mode not in (None, "auto_countdown"):
             QtWidgets.QMessageBox.warning(self, "正在录制", "当前已有录制进行中，请先结束。")
             return
         self._sync_config_to_owner()
@@ -1078,40 +1333,53 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         if base_dir.exists():
             base_dir = base_dir.with_name(f"{trial_name}_{datetime.now().strftime('%H%M%S')}")
 
+        exp_meta = {
+            "dataset": dataset,
+            "subject": subject,
+            "session": sess_name,
+            "trial": trial_name,
+            "camera_distance_m": float(self.distance_spin.value()),
+            "protocol": "5min_periodic_checkpoints_v1",
+            "solo_auto_pipeline": self._auto_stage is not None,
+        }
+        if self._last_calibration_report_path:
+            exp_meta["calibration_report_path"] = self._last_calibration_report_path
+
         self.owner._experiment_record_options = {
             "session_dir": str(base_dir),
             "save_depth_maps": not self.lightweight_check.isChecked(),
             "jpeg_quality": 92 if self.lightweight_check.isChecked() else 85,
             "tail_trim_seconds": 0.0,
             "apriltag_config": self.current_apriltag_config(),
-            "experiment_meta": {
-                "dataset": dataset,
-                "subject": subject,
-                "session": sess_name,
-                "trial": trial_name,
-                "camera_distance_m": float(self.distance_spin.value()),
-                "protocol": "5min_periodic_checkpoints_v1",
-            },
+            "experiment_meta": exp_meta,
         }
         try:
             ok = self.owner._start_session()
         finally:
             self.owner._experiment_record_options = None
         if not ok:
+            self._auto_stage = None
+            self._mode = None
+            self.full_auto_btn.setEnabled(True)
+            self.cancel_auto_btn.setEnabled(False)
             self.status_bar.setText("无法启动实验录制：请确认 Orbbec 相机和视觉观测已启动。")
             return
 
+        if self._auto_stage is not None:
+            self._auto_stage = "recording_trial"
         self._mode = "trial"
         self._active_session_path = self.owner.session.path
         self._script_steps = list(self.config.get("protocol_5min_checkpoints") or [])
         self._script_total_s = float(sum(float(s.get("duration_s", 0)) for s in self._script_steps))
         self._script_started = time.monotonic()
         self._script_index = -1
+        self._pre_cue_spoken_step = -1
         self._manual_cp_active = False
 
         self.start_trial_btn.setEnabled(False)
         self.stop_trial_btn.setEnabled(True)
         self.he_start_btn.setEnabled(False)
+        self.full_auto_btn.setEnabled(False)
         for b in (self.btn_mark_cp, self.btn_mark_occ_s, self.btn_mark_occ_e, self.btn_mark_vert):
             b.setEnabled(True)
         self.eval_log.appendPlainText(f"开始 5 分钟定点校验录制：{self._active_session_path}")
@@ -1135,9 +1403,30 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._script_step_end = time.monotonic() + dur
         self._emit_marker(f"{step['phase']}_start", step.get("label", ""), {"step_id": step.get("id"), "duration_s": dur})
         self.phase_banner.setText(f"[{self._script_index + 1}/{len(self._script_steps)}] {step.get('label', step['phase'])}")
+        # Concise voice cue per stage so a solo experimenter never needs to read small UI text
+        phase = step.get("phase", "")
+        if phase == "checkpoint":
+            _speak_or_beep("开始定点校验，双臂斜前抬面向相机保持静止", enabled=self.audio_cue_check.isChecked())
+        elif phase == "occlusion":
+            _speak_or_beep("开始遮挡测试", enabled=self.audio_cue_check.isChecked())
+        elif phase == "recovery":
+            _speak_or_beep("解除遮挡，双臂面向相机保持可见", enabled=self.audio_cue_check.isChecked())
+        elif phase == "near_vertical":
+            _speak_or_beep("双臂自然下垂保持近竖直", enabled=self.audio_cue_check.isChecked())
+        elif phase == "motion_unobstructed":
+            _speak_or_beep("定点完成，请自由活动双臂", enabled=self.audio_cue_check.isChecked())
 
     def _tick_script(self) -> None:
         now = time.monotonic()
+        if self._mode == "auto_countdown":
+            rem = self._auto_countdown_end - now
+            if rem <= 0:
+                self._start_scripted_trial()
+            else:
+                self.phase_banner.setText(
+                    f"【自动倒计时】{rem:.1f} 秒后开始 5 分钟定点实验 · 请双臂斜前抬面向相机，确认 4 个 Tag 绿灯"
+                )
+            return
         if self._mode == "hand_eye":
             rem = self._hand_eye_end - now
             if rem <= 0:
@@ -1155,9 +1444,23 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
                     self.trial_progress.setValue(int(min(1000, round(1000 * elapsed / self._script_total_s))))
                 rem = self._script_step_end - now
                 step = self._script_steps[self._script_index]
-                self.phase_banner.setText(
-                    f"[{self._script_index + 1}/{len(self._script_steps)}] {step.get('label', step['phase'])}  ·  剩余 {max(0.0, rem):.1f} s"
+                # 5-second advance warning before the next checkpoint!
+                next_idx = self._script_index + 1
+                next_is_cp = (
+                    next_idx < len(self._script_steps)
+                    and self._script_steps[next_idx].get("phase") == "checkpoint"
                 )
+                if next_is_cp and 0.0 < rem <= 5.0:
+                    if self._pre_cue_spoken_step != next_idx:
+                        self._pre_cue_spoken_step = next_idx
+                        _speak_or_beep("5秒后进入定点校验，请准备摆出4标签可见姿势", enabled=self.audio_cue_check.isChecked())
+                    self.phase_banner.setText(
+                        f"即将进入定点校验 ({rem:.1f} s) · 请准备双臂斜前抬面向相机，让 4 个 Tag 清晰可见！"
+                    )
+                else:
+                    self.phase_banner.setText(
+                        f"[{self._script_index + 1}/{len(self._script_steps)}] {step.get('label', step['phase'])}  ·  剩余 {max(0.0, rem):.1f} s"
+                    )
                 if rem <= 0:
                     self._advance_script_step()
 
@@ -1190,6 +1493,8 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         elif not auto and 0 <= self._script_index < len(self._script_steps):
             cur = self._script_steps[self._script_index]
             self._emit_marker(f"{cur['phase']}_end", "提前结束阶段", {"step_id": cur.get("id")})
+        was_auto = self._auto_stage is not None
+        self._auto_stage = None
         self._mode = None
         session_path = self._active_session_path
         if self.owner.session is not None:
@@ -1197,13 +1502,19 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self.start_trial_btn.setEnabled(True)
         self.stop_trial_btn.setEnabled(False)
         self.he_start_btn.setEnabled(True)
+        self.full_auto_btn.setEnabled(True)
+        self.cancel_auto_btn.setEnabled(False)
         for b in (self.btn_mark_cp, self.btn_mark_occ_s, self.btn_mark_occ_e, self.btn_mark_vert):
             b.setEnabled(False)
         if session_path is not None:
             self._last_trial_path = session_path
             self.eval_path_edit.setText(str(session_path))
-            self.phase_banner.setText("录制已完成，可点击下方“一键运行离线四路对比 + 出图”分析结果。")
+            self.phase_banner.setText("录制已完成，可查看下方自动评估或点击“一键运行离线四路对比 + 出图”。")
             self.status_bar.setText(f"实验录制已保存至 {session_path}")
+            if auto:
+                _speak_or_beep("实验录制已完成", enabled=self.audio_cue_check.isChecked())
+                if was_auto and self.auto_eval_check.isChecked():
+                    self._run_offline_eval()
 
     # ── Stage 3: One-Click Offline Eval & Plot ────────────────────────────────
     def _browse_eval_dir(self) -> None:
@@ -1280,6 +1591,8 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._update_monitor_timer()
 
     def shutdown(self) -> None:
+        self._disconnect_auto_calib()
+        self._auto_stage = None
         self._monitor_timer.stop()
         self._imu_timer.stop()
         self._script_timer.stop()

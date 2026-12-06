@@ -19,6 +19,9 @@ from .settings import save_config
 
 
 class CombinedCalibrationDialog(CameraCalibrationDialog):
+    analysis_completed = QtCore.Signal(dict)
+    analysis_failed = QtCore.Signal(str)
+
     def __init__(self,owner):
         super().__init__(owner)
         self.setWindowTitle('双臂一体标定 · 穿戴映射＋相机纠偏');self.resize(920,850)
@@ -40,6 +43,12 @@ class CombinedCalibrationDialog(CameraCalibrationDialog):
         self.method.addItem('原 IMU 平举标定（默认）','imu');self.method.addItem('RGB-D 视觉辅助穿戴标定','visual')
         row.addWidget(self.method);layout.insertLayout(2,row)
         self.auto_analyze.setText('录制后计算两类标定（不自动应用）')
+        self.auto_experiment_checkbox=QtWidgets.QCheckBox(
+            '单人全自动实验：全部通过后自动应用、切 RGB-D 融合＋双人体对比并倒计时开始 5 分钟定点录制')
+        self.auto_experiment_checkbox.setChecked(False)
+        self.auto_experiment_checkbox.setToolTip(
+            '默认关闭（手动确认）。勾选后仅当参与部位穿戴与相机全部通过时，才自动应用并进入 AprilTag 5 分钟实验；任一部位未通过则立即中止。')
+        layout.insertWidget(layout.indexOf(self.auto_analyze)+1,self.auto_experiment_checkbox)
         status_index=layout.indexOf(self.status);layout.removeWidget(self.status)
         self.status.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft|QtCore.Qt.AlignmentFlag.AlignTop)
         self.status.setMinimumHeight(140)
@@ -97,6 +106,10 @@ class CombinedCalibrationDialog(CameraCalibrationDialog):
         # readiness check can still fail at an age boundary; preserve those too.
         if not super().begin():
             self._show_start_error(self.status.text());return
+        if self.auto_experiment_checkbox.isChecked():
+            self.auto_analyze.setChecked(True)
+            if hasattr(self.owner, '_arm_apriltag_auto_from_calibration'):
+                self.owner._arm_apriltag_auto_from_calibration(self)
         self.report=None;self.applied=False;self._preview_opened=False
         self._applied_camera_parts=()
         self.enable_rgbd.setEnabled(False)
@@ -113,6 +126,7 @@ class CombinedCalibrationDialog(CameraCalibrationDialog):
     def set_controls(self,running):
         super().set_controls(running)
         if hasattr(self,'method'):self.method.setEnabled(not running)
+        if hasattr(self,'auto_experiment_checkbox'):self.auto_experiment_checkbox.setEnabled(not running)
         if hasattr(self,'enable_rgbd'):self.enable_rgbd.setEnabled(self.applied and bool(self._applied_camera_parts) and not running)
         if hasattr(self,'enable_gyro'):self.enable_gyro.setEnabled(not running and not self.owner.replay_mode)
 
@@ -150,7 +164,10 @@ class CombinedCalibrationDialog(CameraCalibrationDialog):
             if code!=0:raise ValueError(self.log[-2500:])
             self.report=json.loads((self.analysis_path/'report.json').read_text());self.show_results()
             self._authorize_cleanup()
-        except (OSError,ValueError,KeyError) as exc:self.status.setText('联合分析失败；原始数据保留：'+str(exc))
+            self.analysis_completed.emit(self.report)
+        except (OSError,ValueError,KeyError) as exc:
+            self.status.setText('联合分析失败；原始数据保留：'+str(exc))
+            self.analysis_failed.emit(str(exc))
 
     def show_results(self):
         wearing=self.report['wearing']['parts'];camera=self.report['camera']['parts']
@@ -190,6 +207,49 @@ class CombinedCalibrationDialog(CameraCalibrationDialog):
         self.apply.setEnabled(any(d.get('accepted') for d in list(wearing.values())+list(camera.values())))
         self.replay.setEnabled(any(d.get('basis_matrix') for d in wearing.values()))
         self.camera_replay.setEnabled((self.analysis_path/'camera'/'comparison.jsonl').is_file())
+
+    def apply_all_passed_silent(self):
+        """Opt-in atomic apply + RGB-D switch for solo automated experiments.
+
+        Only succeeds when EVERY participating part passed BOTH wearing and camera
+        checks (no partial/failed auto-apply, no visual-review bypass).
+        """
+        if self.report is None:
+            return False, '缺少联合标定报告'
+        if self.owner._pose_change_error():
+            return False, '请先停止其他录制/标定及 X1 随动'
+        if self.report.get('wearing_method') == 'visual':
+            wearing_parts = self.report.get('wearing', {}).get('parts', {})
+            if any(needs_review(wearing_parts.get(p, {})) for p in self.devices):
+                return False, '视觉穿戴包含需人工复核项，自动流程不会跳过复核；请使用原 IMU 平举标定'
+        parts = list(self.devices)
+        if not parts:
+            return False, '没有参与标定的部位'
+        wearing = self.report.get('wearing', {}).get('parts', {})
+        camera = self.report.get('camera', {}).get('parts', {})
+        failed = []
+        for part in parts:
+            if not wearing.get(part, {}).get('accepted'):
+                failed.append(f'{PART_LABELS[part]}穿戴未通过')
+            if not camera.get(part, {}).get('accepted'):
+                failed.append(f'{PART_LABELS[part]}相机未通过')
+        if failed:
+            return False, '存在未通过部位：' + '；'.join(failed)
+        if not self.applied:
+            try:
+                apply_joint(self.owner, self.report, parts, parts, review_acknowledged=False)
+            except (ValueError, KeyError) as exc:
+                return False, f'自动应用标定失败：{exc}'
+            self.applied = True
+            self.apply.setEnabled(False)
+            self._applied_camera_parts = tuple(parts)
+            self.enable_rgbd.setEnabled(True)
+        self.enable_bilateral_rgbd()
+        modes = getattr(self.owner.engine, 'algorithm_modes', {})
+        switched = [p for p in parts if modes.get(p) == GYRO_RGBD]
+        if len(switched) != len(parts):
+            return False, f'未能全部切换至陀螺＋加计＋RGB-D（仅 {len(switched)}/{len(parts)}）'
+        return True, f'已自动应用并切换 {len(switched)}/{len(parts)} 部位至陀螺＋加计＋RGB-D'
 
     def apply_live(self):
         if self.report is None or self.applied:return

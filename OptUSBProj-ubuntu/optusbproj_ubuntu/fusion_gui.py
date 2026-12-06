@@ -1742,6 +1742,12 @@ class FusionWindow(BodyWindow):
         self._apriltag_experiment_dialog.show()
         self._apriltag_experiment_dialog.raise_()
         self._apriltag_experiment_dialog.activateWindow()
+        return self._apriltag_experiment_dialog
+
+    def _arm_apriltag_auto_from_calibration(self, combined_dialog):
+        dlg = self._show_apriltag_experiment()
+        dlg.tabs.setCurrentIndex(2)
+        dlg.arm_calibration_handoff(combined_dialog)
 
     def _show_combined_calibration(self):
         if self._preview_only_model():

@@ -577,6 +577,123 @@ class TestLightweightRecorderAndGUI(unittest.TestCase):
                 dlg.deleteLater()
         app.processEvents()
 
+    def test_solo_full_auto_pipeline_all_pass_and_partial_fail_abort(self) -> None:
+        from PySide6 import QtCore, QtWidgets
+        from types import SimpleNamespace
+        from optusbproj_ubuntu.apriltag_experiment_gui import AprilTagExperimentDialog
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+        class FakeCombinedDialog(QtCore.QObject):
+            analysis_completed = QtCore.Signal(dict)
+            analysis_failed = QtCore.Signal(str)
+
+            def __init__(self, should_pass: bool) -> None:
+                super().__init__()
+                self.should_pass = should_pass
+                self.analysis_path = Path("/tmp/fake_calib")
+                self.auto_experiment_checkbox = QtWidgets.QCheckBox()
+                self.auto_experiment_checkbox.setChecked(True)
+                self.applied_called = False
+                self.hidden = False
+                self.shown = False
+
+            def apply_all_passed_silent(self):
+                self.applied_called = True
+                if self.should_pass:
+                    return True, "已自动应用并切换 4/4 部位至陀螺＋加计＋RGB-D"
+                return False, "存在未通过部位：左前臂相机未通过"
+
+            def hide(self):
+                self.hidden = True
+
+            def show(self):
+                self.shown = True
+
+            def raise_(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            started_sessions = []
+
+            class FakeSession:
+                def __init__(self, path: Path) -> None:
+                    self.path = path
+                    self.markers = []
+
+                def write_marker(self, phase, label="", extra=None):
+                    entry = {"elapsed_s": 0.0, "phase": phase, "label": label, "extra": extra}
+                    self.markers.append(entry)
+                    return entry
+
+            def fake_start_session():
+                opts = owner._experiment_record_options or {}
+                p = Path(opts.get("session_dir", Path(tmp) / "sess"))
+                p.mkdir(parents=True, exist_ok=True)
+                owner.session = FakeSession(p)
+                started_sessions.append(opts)
+                return True
+
+            def fake_stop_session(auto=False):
+                owner.session = None
+
+            live_cb = QtWidgets.QCheckBox()
+            freeze_cb = QtWidgets.QCheckBox()
+            freeze_cb.setChecked(True)
+            owner = SimpleNamespace(
+                engine=SimpleNamespace(assignments={}),
+                session=None,
+                last_rgbd_observation=None,
+                apriltag_experiment_config=None,
+                _experiment_record_options=None,
+                live_compare_checkbox=live_cb,
+                freeze_fusion=freeze_cb,
+                _start_session=fake_start_session,
+                _stop_session=fake_stop_session,
+            )
+
+            dlg = AprilTagExperimentDialog(owner, config_path=Path(tmp) / "protocol_config.json")
+            try:
+                dlg.auto_popout_check.setChecked(False)
+                dlg.auto_delay_spin.setValue(8)
+
+                # Case 1: Partial failure strictly aborts automation
+                bad_calib = FakeCombinedDialog(should_pass=False)
+                dlg.arm_calibration_handoff(bad_calib)
+                bad_calib.analysis_completed.emit({})
+                self.assertTrue(bad_calib.applied_called)
+                self.assertIsNone(dlg._auto_stage)
+                self.assertFalse(live_cb.isChecked())
+                self.assertTrue(bad_calib.shown)
+                self.assertEqual(len(started_sessions), 0)
+
+                # Case 2: All 4 parts pass -> unfreezes fusion, enables dual compare, starts 8s countdown -> starts trial
+                good_calib = FakeCombinedDialog(should_pass=True)
+                dlg.arm_calibration_handoff(good_calib)
+                good_calib.analysis_completed.emit({})
+                self.assertTrue(good_calib.applied_called)
+                self.assertTrue(good_calib.hidden)
+                self.assertFalse(freeze_cb.isChecked())
+                self.assertTrue(live_cb.isChecked())
+                self.assertEqual(dlg._auto_stage, "post_calib_countdown")
+                self.assertEqual(dlg._mode, "auto_countdown")
+
+                # Simulate 8s countdown expiring -> auto-starts scripted 5-min trial
+                dlg._auto_countdown_end = 0.0
+                dlg._tick_script()
+                self.assertEqual(dlg._mode, "trial")
+                self.assertEqual(dlg._auto_stage, "recording_trial")
+                self.assertEqual(len(started_sessions), 1)
+                self.assertEqual(
+                    started_sessions[0]["experiment_meta"]["calibration_report_path"],
+                    "/tmp/fake_calib/report.json",
+                )
+            finally:
+                dlg.shutdown()
+                dlg.close()
+                dlg.deleteLater()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
