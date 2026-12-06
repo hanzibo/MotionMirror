@@ -654,6 +654,8 @@ class TestLightweightRecorderAndGUI(unittest.TestCase):
 
             dlg = AprilTagExperimentDialog(owner, config_path=Path(tmp) / "protocol_config.json")
             try:
+                custom_root = Path(tmp) / "ext_data"
+                dlg.data_root_edit.setText(str(custom_root))
                 dlg.auto_popout_check.setChecked(False)
                 dlg.auto_delay_spin.setValue(8)
 
@@ -687,6 +689,9 @@ class TestLightweightRecorderAndGUI(unittest.TestCase):
                 self.assertEqual(
                     started_sessions[0]["experiment_meta"]["calibration_report_path"],
                     "/tmp/fake_calib/report.json",
+                )
+                self.assertTrue(
+                    Path(started_sessions[0]["session_dir"]).is_relative_to(custom_root)
                 )
             finally:
                 dlg.shutdown()

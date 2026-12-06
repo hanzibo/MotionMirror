@@ -36,6 +36,7 @@
     "tail_trim_seconds": 0.0,
     "recommended_distance_m": [1.2, 1.6],
     "data_root": "experiments/imu_rgbd_eval/data",
+    "preferred_external_root": "/run/media/hzb/Data/WT901_imu_rgbd_eval",
     "hardware_extrinsics_path": "experiments/imu_rgbd_eval/hardware/tag_imu_extrinsics.json"
   },
   "fusion_frozen_params": {

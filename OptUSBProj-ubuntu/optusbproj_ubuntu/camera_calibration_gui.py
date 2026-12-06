@@ -247,7 +247,16 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
                 cue_text='面向相机站直，肩髋完整入镜；倒计时结束后自动开始录制。',
             )
             if now<self.deadline:return
-            if not self.owner._start_session():self.abort('无法创建联合录制');return
+            parent_override=getattr(self,'_recording_parent_override',None)
+            if parent_override:
+                Path(parent_override).mkdir(parents=True,exist_ok=True)
+                self.owner._experiment_record_options={'parent':str(parent_override)}
+            try:
+                started=self.owner._start_session()
+            finally:
+                if parent_override:
+                    self.owner._experiment_record_options=None
+            if not started:self.abort('无法创建联合录制');return
             self.started_ns=self.owner.session.started_mono_ns;self.recording_path=self.owner.session.path
             self.enter_phase('prepare' if self.steps[0][3] else 'hold');return
         if self.owner.session is None or self.owner.session.path!=self.recording_path:

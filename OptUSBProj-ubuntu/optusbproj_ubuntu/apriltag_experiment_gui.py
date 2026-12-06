@@ -30,6 +30,42 @@ EVAL_ROOT = REPO_ROOT / "experiments" / "imu_rgbd_eval"
 DEFAULT_CONFIG_PATH = EVAL_ROOT / "protocol_config.json"
 DEFAULT_EXTRINSICS_PATH = EVAL_ROOT / "hardware" / "tag_imu_extrinsics.json"
 DEFAULT_DATA_ROOT = EVAL_ROOT / "data"
+PREFERRED_EXTERNAL_DATA_ROOT = Path("/run/media/hzb/Data/WT901_imu_rgbd_eval")
+
+
+def resolve_data_root(config: dict) -> Path:
+    """Choose configured data root, preferring mounted Data drive to protect system disk."""
+    rec = (config or {}).get("recording") or {}
+    configured = str(rec.get("data_root") or "").strip()
+    if configured:
+        cand = Path(configured)
+        if cand.is_absolute():
+            # Use configured absolute path when its mount point / existing ancestor is writable.
+            probe = cand
+            while not probe.exists() and probe != probe.parent:
+                probe = probe.parent
+            if probe != Path("/") and probe.exists():
+                return cand
+    pref = Path(str(rec.get("preferred_external_root") or PREFERRED_EXTERNAL_DATA_ROOT))
+    if pref.parent.exists():
+        return pref
+    if configured:
+        cand = Path(configured)
+        return cand if cand.is_absolute() else (REPO_ROOT / cand)
+    return DEFAULT_DATA_ROOT
+
+
+def format_free_space(path: Path) -> str:
+    try:
+        probe = path
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        usage = shutil.disk_usage(probe)
+        free_gb = usage.free / (1024 ** 3)
+        total_gb = usage.total / (1024 ** 3)
+        return f"剩余 {free_gb:.1f} GB / {total_gb:.0f} GB"
+    except Exception:
+        return "空间未知"
 
 PART_ORDER = ("left_upper_arm", "right_upper_arm", "left_forearm", "right_forearm")
 PART_LABELS = {
@@ -677,6 +713,19 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         meta_grid.addWidget(self.lightweight_check, 1, 4, 1, 2)
         layout.addLayout(meta_grid)
 
+        # Configurable data storage root (defaults to mounted Data drive when available)
+        root_row = QtWidgets.QHBoxLayout()
+        root_row.addWidget(QtWidgets.QLabel("数据保存根目录："))
+        self.data_root_edit = QtWidgets.QLineEdit(str(resolve_data_root(self.config)))
+        self.data_root_edit.editingFinished.connect(self._on_data_root_changed)
+        root_browse_btn = QtWidgets.QPushButton("选择目录…")
+        root_browse_btn.clicked.connect(self._browse_data_root)
+        self.disk_space_label = QtWidgets.QLabel(format_free_space(resolve_data_root(self.config)))
+        root_row.addWidget(self.data_root_edit, 1)
+        root_row.addWidget(root_browse_btn)
+        root_row.addWidget(self.disk_space_label)
+        layout.addLayout(root_row)
+
         # Solo hands-free full automation box
         auto_box = QtWidgets.QGroupBox("单人全自动实验流水线（一键完成：双臂标定 → 自动切 RGB-D ＋ 双人体对比 → 倒计时 → 5分钟定点录制）")
         auto_layout = QtWidgets.QVBoxLayout(auto_box)
@@ -784,6 +833,31 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         return page
 
     # ── Config helpers ────────────────────────────────────────────────────────
+    def current_data_root(self) -> Path:
+        text = self.data_root_edit.text().strip() if hasattr(self, "data_root_edit") else ""
+        if text:
+            p = Path(text)
+            return p if p.is_absolute() else (REPO_ROOT / p)
+        return resolve_data_root(self.config)
+
+    def _on_data_root_changed(self) -> None:
+        root = self.current_data_root()
+        self.disk_space_label.setText(format_free_space(root))
+        self.config.setdefault("recording", {})["data_root"] = str(root)
+        try:
+            save_protocol_config(self.config, self.config_path)
+        except Exception:
+            pass
+
+    def _browse_data_root(self) -> None:
+        cur = self.current_data_root()
+        start = str(cur if cur.exists() else cur.parent)
+        chosen = QtWidgets.QFileDialog.getExistingDirectory(self, "选择实验数据保存根目录", start)
+        if chosen:
+            self.data_root_edit.setText(chosen)
+            self._on_data_root_changed()
+            self.status_bar.setText(f"数据保存根目录已切换至：{chosen}（{format_free_space(Path(chosen))}）")
+
     def current_apriltag_config(self) -> dict:
         part_to_tag = {part: int(self._id_spins[part].value()) for part in PART_ORDER}
         tag_sizes = {str(part_to_tag[part]): float(self._size_spins[part].value()) for part in PART_ORDER}
@@ -1067,7 +1141,7 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._sync_config_to_owner()
         scope = self.he_scope.currentData()
         self._hand_eye_parts = list(PART_ORDER) if scope == "all" else [str(scope)]
-        session_dir = DEFAULT_DATA_ROOT / "hand_eye" / datetime.now().strftime("%Y%m%d-%H%M%S")
+        session_dir = self.current_data_root() / "hand_eye" / datetime.now().strftime("%Y%m%d-%H%M%S")
         self.owner._experiment_record_options = {
             "session_dir": str(session_dir),
             "save_depth_maps": False,
@@ -1166,6 +1240,8 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         self._auto_calib_dialog = None
         if dlg is None:
             return
+        if hasattr(dlg, "_recording_parent_override"):
+            dlg._recording_parent_override = None
         for sig_name, slot in (
             ("analysis_completed", self._on_auto_calib_completed),
             ("analysis_failed", self._on_auto_calib_failed),
@@ -1242,6 +1318,7 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
                 return
 
         combined.auto_experiment_checkbox.setChecked(True)
+        combined._recording_parent_override = str(self.current_data_root() / "calibrations")
         self.arm_calibration_handoff(combined)
         _speak_or_beep("开始双臂一体标定，请到相机前按提示完成动作", enabled=self.audio_cue_check.isChecked())
         combined.begin()
@@ -1264,6 +1341,8 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
             return
 
         ok, msg = combined.apply_all_passed_silent()
+        if combined is not None and hasattr(combined, "_recording_parent_override"):
+            combined._recording_parent_override = None
         if not ok:
             self.eval_log.appendPlainText(f"[自动流程中止] {msg}")
             self.cancel_full_auto_experiment(reason=f"标定未全部通过，已中止自动流程：{msg}")
@@ -1329,7 +1408,7 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
         subject = self.subject_edit.text().strip() or "P01"
         sess_name = self.session_edit.text().strip() or "session_01"
         trial_name = self.trial_edit.text().strip() or "trial_01"
-        base_dir = DEFAULT_DATA_ROOT / dataset / subject / sess_name / trial_name
+        base_dir = self.current_data_root() / dataset / subject / sess_name / trial_name
         if base_dir.exists():
             base_dir = base_dir.with_name(f"{trial_name}_{datetime.now().strftime('%H%M%S')}")
 
@@ -1518,7 +1597,8 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
 
     # ── Stage 3: One-Click Offline Eval & Plot ────────────────────────────────
     def _browse_eval_dir(self) -> None:
-        start_dir = str(DEFAULT_DATA_ROOT if DEFAULT_DATA_ROOT.exists() else REPO_ROOT)
+        root = self.current_data_root()
+        start_dir = str(root if root.exists() else REPO_ROOT)
         chosen = QtWidgets.QFileDialog.getExistingDirectory(self, "选择实验录制目录", start_dir)
         if chosen:
             self.eval_path_edit.setText(chosen)
@@ -1529,7 +1609,7 @@ class AprilTagExperimentDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "目录无效", "请先选择有效的实验录制目录。")
             return
         trial_dir = Path(path_text)
-        out_dir = DEFAULT_DATA_ROOT / "analysis" / f"{trial_dir.parent.name}_{trial_dir.name}_{datetime.now().strftime('%H%M%S')}"
+        out_dir = self.current_data_root() / "analysis" / f"{trial_dir.parent.name}_{trial_dir.name}_{datetime.now().strftime('%H%M%S')}"
         self.run_eval_btn.setEnabled(False)
         self.eval_log.appendPlainText(f"正在运行离线四路因果评估：{trial_dir} -> {out_dir}")
 
