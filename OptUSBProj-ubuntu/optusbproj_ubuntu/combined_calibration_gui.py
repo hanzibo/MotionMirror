@@ -54,16 +54,21 @@ class CombinedCalibrationDialog(CameraCalibrationDialog):
         self.status.setMinimumHeight(140)
         status_scroll=QtWidgets.QScrollArea();status_scroll.setWidgetResizable(True)
         status_scroll.setMinimumHeight(90);status_scroll.setMaximumHeight(130);status_scroll.setWidget(self.status)
+        self.status_scroll=status_scroll
         layout.insertWidget(status_index,status_scroll)
         self.analyze.setText('计算穿戴＋相机两类结果')
         self.replay.setText('穿戴双模型回放 · 现有 vs 本轮候选')
         self.replay.clicked.disconnect();self.replay.clicked.connect(self.open_wearing_preview)
         self.apply.setText('应用勾选合格结果（不自动启用融合或机器人）')
+        self.apply_feedback=QtWidgets.QLabel('')
+        self.apply_feedback.setWordWrap(True)
+        self.apply_feedback.setVisible(False)
+        layout.insertWidget(layout.indexOf(self.apply)+1,self.apply_feedback)
         self.enable_rgbd=QtWidgets.QPushButton('一键切换已应用合格部位为陀螺＋加计＋RGB-D')
         self.enable_rgbd.setEnabled(False)
         self.enable_rgbd.setToolTip('仅切换本轮已应用的合格相机部位；未通过、未应用或参考失效的部位跳过，保留原模式。不启动X1。')
         self.enable_rgbd.clicked.connect(self.enable_bilateral_rgbd)
-        layout.insertWidget(layout.indexOf(self.apply)+1,self.enable_rgbd)
+        layout.insertWidget(layout.indexOf(self.apply_feedback)+1,self.enable_rgbd)
         self.enable_gyro=QtWidgets.QPushButton('一键切回双臂陀螺＋加计（重力纠倾斜）')
         self.enable_gyro.setToolTip('切换左右上臂、前臂的显示/控制模式，不归零、不重置积分器，不删除穿戴或相机标定。需先停止录制和X1随动。')
         self.enable_gyro.clicked.connect(self.enable_bilateral_gyro)
@@ -102,16 +107,24 @@ class CombinedCalibrationDialog(CameraCalibrationDialog):
         if error:
             self._show_start_error(error);return
         self.capture_method=self.method.currentData()
+        if self.auto_experiment_checkbox.isChecked():
+            self.auto_analyze.setChecked(True)
+            if not getattr(self, '_recording_parent_override', None):
+                try:
+                    from .apriltag_experiment_gui import load_protocol_config, resolve_data_root
+                    self._recording_parent_override = str(resolve_data_root(load_protocol_config()) / 'calibrations')
+                except Exception:
+                    pass
         # Parent must accept startup before retiring previous results. A second
         # readiness check can still fail at an age boundary; preserve those too.
         if not super().begin():
             self._show_start_error(self.status.text());return
         if self.auto_experiment_checkbox.isChecked():
-            self.auto_analyze.setChecked(True)
             if hasattr(self.owner, '_arm_apriltag_auto_from_calibration'):
                 self.owner._arm_apriltag_auto_from_calibration(self)
         self.report=None;self.applied=False;self._preview_opened=False
         self._applied_camera_parts=()
+        self.apply_feedback.setVisible(False);self.apply_feedback.setText('')
         self.enable_rgbd.setEnabled(False)
         self._cleanup_capture=None;self._deleted_capture=None;self.delete_recording.setEnabled(False)
         self.table.setRowCount(0);self.review.setChecked(False);self.camera_replay.setEnabled(False)
@@ -251,25 +264,55 @@ class CombinedCalibrationDialog(CameraCalibrationDialog):
             return False, f'未能全部切换至陀螺＋加计＋RGB-D（仅 {len(switched)}/{len(parts)}）'
         return True, f'已自动应用并切换 {len(switched)}/{len(parts)} 部位至陀螺＋加计＋RGB-D'
 
+    def _set_apply_feedback(self, text, *, ok=False):
+        self.status.setText(text)
+        if hasattr(self, 'status_scroll'):
+            self.status_scroll.verticalScrollBar().setValue(0)
+        color = '#16a34a' if ok else '#dc2626'
+        self.apply_feedback.setText(text)
+        self.apply_feedback.setStyleSheet(f'color: {color}; font-weight: 600; padding: 4px 6px;')
+        self.apply_feedback.setVisible(bool(text))
+        if hasattr(self.owner, 'statusBar'):
+            try:
+                self.owner.statusBar().showMessage(text, 10000)
+            except Exception:
+                pass
+
     def apply_live(self):
-        if self.report is None or self.applied:return
-        if self.owner._pose_change_error():self.status.setText('请先停止其他录制/标定及X1随动');return
+        if self.report is None or self.applied:
+            return
+        pose_error = self.owner._pose_change_error()
+        if pose_error:
+            self._set_apply_feedback(f'未应用（{pose_error}）；请先停止其他录制/标定及X1随动', ok=False)
+            return
         wear=[p for p,c in self.wear_checks.items() if c.isChecked()]
         camera=[p for p,c in self.camera_checks.items() if c.isChecked()]
+        if not wear and not camera:
+            self._set_apply_feedback('未应用：请至少勾选一项合格结果', ok=False)
+            return
         review_needed=self.report['wearing_method']=='visual' and any(needs_review(self.report['wearing']['parts'][p]) for p in wear)
         if review_needed and not (self._preview_opened and self.review.isChecked()):
-            self.status.setText('视觉穿戴存在需复核结果，请先看双模型回放并明确勾选确认。');return
+            self._set_apply_feedback('视觉穿戴存在需复核结果，请先看双模型回放并明确勾选确认。', ok=False)
+            return
         answer=QtWidgets.QMessageBox.question(self,'确认应用','只应用勾选合格结果；穿戴先应用，相机随后应用。未选择相机的穿戴部位会停用旧相机结果。不自动切换算法或启动机器人。是否继续？')
-        if answer!=QtWidgets.QMessageBox.StandardButton.Yes:return
-        try:apply_joint(self.owner,self.report,wear,camera,review_acknowledged=self.review.isChecked())
-        except (ValueError,KeyError) as exc:self.status.setText('未应用：'+str(exc));return
+        if answer!=QtWidgets.QMessageBox.StandardButton.Yes:
+            self._set_apply_feedback('已取消应用。', ok=False)
+            return
+        try:
+            apply_joint(self.owner,self.report,wear,camera,review_acknowledged=self.review.isChecked())
+        except Exception as exc:
+            self._set_apply_feedback('未应用：'+str(exc), ok=False)
+            return
         self.applied=True;self.apply.setEnabled(False)
         # Snapshot actual successful application, not later checkbox edits.
         self._applied_camera_parts=tuple(camera)
         self.enable_rgbd.setEnabled(bool(camera))
-        self.status.setText('已应用所选合格结果。'+
-            (f'可一键启用 {len(camera)} 个已应用相机部位的RGB-D融合。' if camera else '本轮未应用相机结果，不能启用融合。')+
-            '请先观察人体模型，没有自动启动机器人。')
+        self._set_apply_feedback(
+            '已应用所选合格结果。'
+            + (f'可一键启用 {len(camera)} 个已应用相机部位的RGB-D融合。' if camera else '本轮未应用相机结果，不能启用融合。')
+            + '请先观察人体模型，没有自动启动机器人。',
+            ok=True,
+        )
 
     def enable_bilateral_rgbd(self):
         if not self.applied:return
