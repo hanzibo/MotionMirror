@@ -22,6 +22,8 @@ class Owner(QtWidgets.QWidget):
         for key in ['session_button','timed_session_button','cancel_session_button']:setattr(self,key,QtWidgets.QPushButton())
         self.refresh();self.starts=self.stops=0
         self.gravity_calls=[]
+        self.recorded_options=[]
+        self._experiment_record_options=None
         self.live_fusion=SimpleNamespace(at=lambda *_:None)
 
     def prepare_camera_gravity(self,devices,start_ns,end_ns):
@@ -34,7 +36,9 @@ class Owner(QtWidgets.QWidget):
             to_record=lambda:{'valid':[False]*8})
 
     def _start_session(self):
-        self.starts+=1;self.path.mkdir(exist_ok=True)
+        self.starts+=1
+        self.recorded_options.append(dict(self._experiment_record_options) if isinstance(self._experiment_record_options,dict) else self._experiment_record_options)
+        self.path.mkdir(exist_ok=True)
         self.session=SimpleNamespace(path=self.path,started_mono_ns=int(self.clock[0]*1e9));return True
 
     def _stop_session(self,**kwargs):
@@ -163,3 +167,24 @@ class GuideTests(unittest.TestCase):
                 self.assertEqual(dialog._observed_counts['right_upper_arm'],2)
                 self.assertEqual(dialog._observed_counts['right_forearm'],1)
             dialog.state='idle';dialog.close();owner.close()
+
+    def test_calibration_recording_disables_depth_maps_and_restores_options(self):
+        with TemporaryDirectory() as folder:
+            clock=[100.];owner=Owner(Path(folder)/'record',clock);dialog=CameraCalibrationDialog(owner)
+            dialog.delay.setValue(0)
+            sentinel={'parent':'keep'}
+            owner._experiment_record_options=sentinel
+            with patch('optusbproj_ubuntu.camera_calibration_gui.time.monotonic',side_effect=lambda:clock[0]),patch('optusbproj_ubuntu.camera_calibration_gui.time.monotonic_ns',side_effect=lambda:int(clock[0]*1e9)):
+                dialog.begin();dialog.timer.stop()
+                self.assertEqual(owner.recorded_options,[{'save_depth_maps':False}])
+                self.assertIs(owner._experiment_record_options,sentinel)
+                dialog.abort('done')
+            override=Path(folder)/'custom_parent'
+            dialog._recording_parent_override=str(override)
+            with patch('optusbproj_ubuntu.camera_calibration_gui.time.monotonic',side_effect=lambda:clock[0]),patch('optusbproj_ubuntu.camera_calibration_gui.time.monotonic_ns',side_effect=lambda:int(clock[0]*1e9)):
+                dialog.begin();dialog.timer.stop()
+                self.assertEqual(owner.recorded_options[-1],{'save_depth_maps':False,'parent':str(override)})
+                self.assertTrue(override.is_dir())
+                self.assertIs(owner._experiment_record_options,sentinel)
+                dialog.abort('done')
+            dialog.close();owner.close()
