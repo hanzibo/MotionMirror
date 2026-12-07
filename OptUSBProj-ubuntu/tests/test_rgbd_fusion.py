@@ -41,6 +41,24 @@ class FusionTests(unittest.TestCase):
         self.assertLess(fit.median_error_deg,.001)
         self.assertLess(angle_deg(fit.bone_axis_sensor,b),.001)
 
+    def test_mounting_recovery_at_sensor_z_poles_and_degenerate_rejection(self):
+        up=np.array([0.,0.,1.]);q=Rotation.from_rotvec(up*.8).as_matrix()
+        rv=np.random.default_rng(11).normal(size=(60,3))*.6
+        matrices=Rotation.from_rotvec(rv).as_matrix()
+        for pole in ([0.,0.,-1.],[0.,0.,1.]):
+            b=np.array(pole)
+            dirs=np.einsum('ij,njk,k->ni',q,matrices,b)
+            fit=fit_mounting(matrices,dirs,up,up)
+            self.assertTrue(fit.accepted,fit.jacobian_singular_values)
+            self.assertGreater(fit.jacobian_singular_values[-1],1.0)
+            self.assertLess(angle_deg(fit.bone_axis_sensor,b),.001)
+        # Constant non-vertical pose: yaw and local bone axis are collinear -> must reject.
+        const_r=np.tile(Rotation.from_euler('y',90,degrees=True).as_matrix(),(25,1,1))
+        const_d=np.einsum('ij,njk,k->ni',q,const_r,np.array([0.,0.,-1.]))
+        degenerate=fit_mounting(const_r,const_d,up,up)
+        self.assertFalse(degenerate.accepted)
+        self.assertLess(degenerate.jacobian_singular_values[-1],1e-6)
+
     def test_heading_correction_preserves_gravity_and_so3(self):
         corrector=HeadingCorrector([0,0,1])
         target=Rotation.from_euler('z',12,degrees=True).apply([1,0,0])

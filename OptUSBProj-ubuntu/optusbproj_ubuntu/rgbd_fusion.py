@@ -64,11 +64,20 @@ class MountingFit:
                 and self.jacobian_singular_values[-1] > .03)
 
 
+def _tangent_basis(direction):
+    """Build a right-handed orthonormal basis (u1, u2, b) around unit vector b."""
+    b = unit(direction)
+    reference = np.eye(3)[int(np.argmin(np.abs(b)))]
+    u1 = unit(np.cross(b, reference))
+    u2 = np.cross(b, u1)
+    return b, u1, u2
+
+
 def fit_mounting(rotations, directions, up_world, up_camera):
     """Fit fixed world heading and sensor bone direction on a TRAINING prefix.
 
     Q = Exp([up_C] yaw) Q_gravity; d_C = Q R_WS b_S.
-    b uses two spherical coordinates; no redundant axial-twist parameter.
+    b uses two local tangent coordinates; no polar singularity or redundant axial-twist parameter.
     """
     matrices = np.asarray(rotations, float)
     dirs = np.array([unit(d) for d in directions])
@@ -80,28 +89,36 @@ def fit_mounting(rotations, directions, up_world, up_camera):
     if np.count_nonzero(horizontal >= .35) < 10:
         raise ValueError("标定前段缺少足够的非竖直动作；不能估计航向对齐")
 
-    def unpack(x):
-        q = Rotation.from_rotvec(up*x[0]).as_matrix() @ q0
-        b = np.array([math.sin(x[1])*math.cos(x[2]), math.sin(x[1])*math.sin(x[2]), math.cos(x[1])])
-        return q, b
-
-    def residual(x):
-        q, b = unpack(x)
-        predicted = np.einsum('ij,njk,k->ni', q, matrices, b)
-        return (predicted-dirs).ravel()
-
     fits = []
     for yaw in np.linspace(-math.pi, math.pi, 8, endpoint=False):
-        q = Rotation.from_rotvec(up*yaw).as_matrix() @ q0
-        initial_b = unit(matrices[0].T @ q.T @ dirs[0])
-        x = [yaw, math.acos(np.clip(initial_b[2], -1, 1)), math.atan2(initial_b[1], initial_b[0])]
-        fits.append(least_squares(residual, x, loss='soft_l1', f_scale=.08, max_nfev=200))
-    result = min(fits, key=lambda f: f.cost)
-    q, b = unpack(result.x)
+        q_init = Rotation.from_rotvec(up*yaw).as_matrix() @ q0
+        b0, u1, u2 = _tangent_basis(matrices[0].T @ q_init.T @ dirs[0])
+
+        def unpack(x, b0=b0, u1=u1, u2=u2):
+            q = Rotation.from_rotvec(up*x[0]).as_matrix() @ q0
+            b = Rotation.from_rotvec(u1*x[1]+u2*x[2]).as_matrix() @ b0
+            return q, b
+
+        def residual(x, unpack=unpack):
+            q, b = unpack(x)
+            predicted = np.einsum('ij,njk,k->ni', q, matrices, b)
+            return (predicted-dirs).ravel()
+
+        res = least_squares(residual, [yaw, 0.0, 0.0], loss='soft_l1', f_scale=.08, max_nfev=200)
+        q_fit, b_fit = unpack(res.x)
+        fits.append((res.cost, q_fit, b_fit))
+    _, q, b = min(fits, key=lambda item: item[0])
+    # Evaluate conditioning in an orthonormal tangent chart at the converged b
+    # so sensor axes near +/-Z do not suffer spherical-coordinate gimbal collapse.
+    b, u1, u2 = _tangent_basis(b)
     predicted = np.einsum('ij,njk,k->ni', q, matrices, b)
+    jac = np.empty((len(dirs)*3, 3), float)
+    jac[:, 0] = np.cross(up, predicted).ravel()
+    jac[:, 1] = np.einsum('ij,njk,k->ni', q, matrices, np.cross(u1, b)).ravel()
+    jac[:, 2] = np.einsum('ij,njk,k->ni', q, matrices, np.cross(u2, b)).ravel()
     errors = np.degrees(np.arccos(np.clip(np.sum(predicted*dirs, axis=1), -1, 1)))
     return MountingFit(q, b, float(np.median(errors)), float(np.percentile(errors, 90)),
-                       np.linalg.svd(result.jac, compute_uv=False), int(np.count_nonzero(horizontal >= .35)))
+                       np.linalg.svd(jac, compute_uv=False), int(np.count_nonzero(horizontal >= .35)))
 
 
 class HeadingCorrector:
