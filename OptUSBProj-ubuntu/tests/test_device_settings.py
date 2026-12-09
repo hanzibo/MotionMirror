@@ -16,8 +16,10 @@ from PySide6 import QtWidgets
 
 from optusbproj_ubuntu.device_settings import DeviceSettingsDialog, Setting
 from wt901.receive_stats import ReceiveRateTracker
-from wt901.registers import (REG_ACCRANGE, REG_AXIS6, REG_BANDWIDTH,
-                             REG_CALSW, REG_GYRORANGE, REG_ORIENT, REG_RATE)
+from wt901.registers import (DIAGNOSTIC_READ_ADDRESSES, FACTORY_RESET,
+                             REG_ACCRANGE, REG_AXIS6, REG_BANDWIDTH,
+                             REG_CALSW, REG_GYRORANGE, REG_ORIENT, REG_RATE,
+                             REG_SAVE, RESTART)
 
 
 class FakeSource:
@@ -54,6 +56,10 @@ class FakeSource:
 
     def write_register(self, device_id, address, value, max_age=3.0):
         self.writes.append((device_id, address, value))
+
+    def sync_time(self, device_id, when=None):
+        self.writes.append((device_id, "sync_time"))
+        return b"WTTIME:20261209002500123\r\n"
 
 
 class DeviceSettingsTests(unittest.TestCase):
@@ -165,6 +171,62 @@ class DeviceSettingsTests(unittest.TestCase):
         self.dialog._enter_calibration("reference")
         self.assertIn(("WT5500011381", REG_CALSW, 0x04), self.source.writes)
         self.assertEqual(self.dialog.calibration, "reference")
+
+    def test_maintenance_time_sync_diagnostics_restart_and_factory_reset(self):
+        self._finish_reads()
+        self.source.reads.clear()
+        self.dialog.sync_device_time()
+        self.assertIn(("WT5500011381", "sync_time"), self.source.writes)
+        self.assertIn("校时指令", self.dialog.status.text())
+
+        # Read-only calibration & network diagnostics
+        self.dialog.read_diagnostics()
+        for addr in DIAGNOSTIC_READ_ADDRESSES:
+            self.assertEqual(self.dialog.waiting_address, addr)
+            if addr == 0x05:
+                vals = (100, 0xFFCE, 20, 0xFFF6)
+            elif addr == 0x2D:
+                vals = (0x0001, 13011, 0, 0)
+            elif addr == 0x4C:
+                raw = b"10.42.0."
+                vals = tuple(raw[2*i] | (raw[2*i+1] << 8) for i in range(4))
+            elif addr == 0x50:
+                raw = b"1\x00\x00\x00\x00\x00\x00\x00"
+                vals = tuple(raw[2*i] | (raw[2*i+1] << 8) for i in range(4))
+            elif addr == 0x54:
+                vals = (1399, 0, 0, 0)
+            elif addr == 0x60:
+                vals = (9250, 0, 0, 0)
+            elif addr == 0x78:
+                raw = b"WT901-LA"
+                vals = tuple(raw[2*i] | (raw[2*i+1] << 8) for i in range(4))
+            elif addr == 0x7C:
+                raw = b"N\x00\x00\x00\x00\x00\x00\x00"
+                vals = tuple(raw[2*i] | (raw[2*i+1] << 8) for i in range(4))
+            else:
+                vals = (0, 0, 0, 0)
+            self.dialog.on_replies([("WT5500011381", vals)])
+        self.assertIn("+10.0 / -5.0 / +2.0 LSB", self.dialog.diagnostics_text.text())
+        self.assertIn("WT901-LAN", self.dialog.diagnostics_text.text())
+        self.assertIn("10.42.0.1:1399", self.dialog.diagnostics_text.text())
+
+        # Restart and factory reset respect confirmation and unlock before writing REG_SAVE
+        self.source.writes.clear()
+        with patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.StandardButton.No):
+            self.dialog.restart_device()
+            self.dialog.factory_reset_device()
+        self.assertEqual(self.source.writes, [])
+
+        with patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.StandardButton.Yes), \
+                patch("optusbproj_ubuntu.device_settings.QtCore.QTimer.singleShot", side_effect=lambda _ms, fn: fn()):
+            self.dialog.restart_device()
+            self.dialog.factory_reset_device()
+        self.assertEqual(self.source.writes, [
+            ("WT5500011381", "unlock"),
+            ("WT5500011381", REG_SAVE, RESTART),
+            ("WT5500011381", "unlock"),
+            ("WT5500011381", REG_SAVE, FACTORY_RESET),
+        ])
 
 
 if __name__ == "__main__":

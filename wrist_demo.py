@@ -31,8 +31,9 @@ from wt901_viz.axis_mapping import DEFAULT_AXIS_MAPPING, mapping_matrix, normali
 from wt901_viz.yaw_guard import GyroOnly, PacketClock, YawGuard
 from wt901_viz.so3_filter import AdaptiveTiltFilter, SO3Health, TiltEstimate, check_so3
 from wt901.registers import (
-    REG_ACCRANGE, REG_AXIS6, REG_BANDWIDTH, REG_CALSW, REG_GYRORANGE,
-    REG_ORIENT, REG_RATE, REG_SAVE, UNLOCK_SETTLE,
+    DIAGNOSTIC_READ_ADDRESSES, FACTORY_RESET, REG_ACCRANGE, REG_AXIS6,
+    REG_BANDWIDTH, REG_CALSW, REG_GYRORANGE, REG_ORIENT, REG_RATE, REG_SAVE,
+    RESTART, UNLOCK_SETTLE, format_diagnostic_registers,
 )
 
 
@@ -308,6 +309,8 @@ class HandState:
     setting: RegisterSetting | None = None
     controls: list[QtWidgets.QWidget] = field(default_factory=list)
     neutral_button: QtWidgets.QPushButton | None = None
+    diagnostics: QtWidgets.QLabel | None = None
+    reading_diagnostics: bool = False
 
 
 class AxisMappingDialog(QtWidgets.QDialog):
@@ -626,8 +629,30 @@ class WristWindow(QtWidgets.QMainWindow):
             angle_button = QtWidgets.QPushButton("X/Y 角度参考归零")
             angle_button.clicked.connect(lambda checked=False, part=state: self.set_device_reference(part.device_id, 0x08))
             panel_layout.addWidget(angle_button)
+            maint_group = QtWidgets.QGroupBox("维护与只读诊断")
+            maint_layout = QtWidgets.QVBoxLayout(maint_group)
+            sync_time_button = QtWidgets.QPushButton("同步电脑时间（WTTIME）")
+            sync_time_button.clicked.connect(lambda checked=False, part=state: self.sync_device_time(part.device_id))
+            maint_layout.addWidget(sync_time_button)
+            diag_button = QtWidgets.QPushButton("读取校准与网络诊断")
+            diag_button.clicked.connect(lambda checked=False, part=state: self.read_diagnostics(part.device_id))
+            maint_layout.addWidget(diag_button)
+            state.diagnostics = QtWidgets.QLabel("未读取校准零偏与网络配置（只读，不读取密码）")
+            state.diagnostics.setWordWrap(True)
+            state.diagnostics.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+            maint_layout.addWidget(state.diagnostics)
+            power_row = QtWidgets.QHBoxLayout()
+            restart_button = QtWidgets.QPushButton("远程重启")
+            restart_button.clicked.connect(lambda checked=False, part=state: self.restart_device(part.device_id))
+            power_row.addWidget(restart_button)
+            reset_button = QtWidgets.QPushButton("恢复出厂…")
+            reset_button.clicked.connect(lambda checked=False, part=state: self.factory_reset_device(part.device_id))
+            power_row.addWidget(reset_button)
+            maint_layout.addLayout(power_row)
+            panel_layout.addWidget(maint_group)
             for button in (read_button, algorithm_button, mag_start, mag_stop, acc_button,
-                           heading_button, angle_button):
+                           heading_button, angle_button, sync_time_button, diag_button,
+                           restart_button, reset_button):
                 button.setEnabled(self.controls_enabled and bool(device_id))
                 state.controls.append(button)
             state.algorithm_combo.setEnabled(self.controls_enabled and bool(device_id))
@@ -1061,10 +1086,91 @@ class WristWindow(QtWidgets.QMainWindow):
         state.gyro_apply.setEnabled(False)
         state.acc_apply.setEnabled(False)
         # Reading ORIENT also returns AXIS6 in the following register slot.
+        state.reading_diagnostics = False
         state.pending_reads = [REG_CALSW, REG_BANDWIDTH, REG_ORIENT, REG_RATE]
         state.waiting_address = None
         state.status.setText("正在读取设备参数…")
         self._request_next_register(state)
+
+    def read_diagnostics(self, device_id: str):
+        state = self.hands[device_id]
+        if state.calibration or state.setting is not None or state.waiting_address is not None:
+            state.status.setText("请先完成当前操作，再读取诊断寄存器")
+            return
+        try:
+            self.source.device_ip(device_id)
+        except RuntimeError as exc:
+            state.status.setText(str(exc))
+            return
+        state.reading_diagnostics = True
+        state.pending_reads = list(DIAGNOSTIC_READ_ADDRESSES)
+        state.waiting_address = None
+        state.status.setText("正在读取校准零偏与网络诊断…")
+        self._request_next_register(state)
+
+    def sync_device_time(self, device_id: str):
+        state = self.hands[device_id]
+        if not hasattr(self.source, "sync_time"):
+            state.status.setText("当前连接模式不支持校时指令")
+            return
+        try:
+            payload = self.source.sync_time(device_id)
+        except (RuntimeError, OSError, ValueError) as exc:
+            state.status.setText(f"校时失败：{exc}")
+            return
+        stamp = payload.decode("ascii", errors="ignore").strip().removeprefix("WTTIME:")
+        state.status.setText(f"已发送校时指令（{stamp}）")
+
+    def restart_device(self, device_id: str):
+        self._send_save_command(
+            device_id, RESTART, "远程重启",
+            f"确认远程重启 {self.hands[device_id].name}（{device_id}）？\n设备将短暂断流数秒后重新上线。",
+            "已发送远程重启指令；请等待设备重新上线。")
+
+    def factory_reset_device(self, device_id: str):
+        self._send_save_command(
+            device_id, FACTORY_RESET, "恢复出厂设置",
+            f"确认将 {self.hands[device_id].name}（{device_id}）恢复出厂设置？\n"
+            "注意：此操作会清空 Wi-Fi 配置并切回设备自带 AP 模式，同时重置采样率与校准参数。",
+            "已发送恢复出厂设置指令；设备将离开当前热点并恢复自带 AP 模式。")
+
+    def _send_save_command(self, device_id: str, value: int, label: str, prompt: str, done_text: str):
+        state = self.hands[device_id]
+        if state.calibration or state.waiting_address is not None or state.setting is not None:
+            state.status.setText("请先完成当前校准或参数读取")
+            return
+        try:
+            self.source.device_ip(device_id)
+        except (RuntimeError, OSError) as exc:
+            state.status.setText(str(exc))
+            return
+        if QtWidgets.QMessageBox.question(
+                self, f"确认{label}", prompt) != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        setting = RegisterSetting(REG_SAVE, value, label)
+        state.setting = setting
+        state.status.setText(f"正在解锁并执行{label}…")
+        try:
+            self.source.unlock(device_id)
+        except (RuntimeError, OSError) as exc:
+            state.setting = None
+            state.status.setText(f"解锁失败：{exc}")
+            return
+
+        def send_cmd():
+            if state.setting is not setting:
+                return
+            try:
+                self.source.write_register(device_id, REG_SAVE, value)
+            except (RuntimeError, OSError) as exc:
+                state.setting = None
+                state.status.setText(f"{label}发送失败：{exc}")
+                return
+            state.setting = None
+            state.registers.clear()
+            state.status.setText(done_text)
+
+        QtCore.QTimer.singleShot(int(UNLOCK_SETTLE * 1000) + 50, send_cmd)
 
     def _show_parameters(self, state: HandState):
         values = state.registers
@@ -1110,8 +1216,14 @@ class WristWindow(QtWidgets.QMainWindow):
 
     def _request_next_register(self, state: HandState):
         if not state.pending_reads:
-            self._show_parameters(state)
-            state.status.setText("设备参数读取完成")
+            if state.reading_diagnostics:
+                state.reading_diagnostics = False
+                if state.diagnostics is not None:
+                    state.diagnostics.setText(format_diagnostic_registers(state.registers))
+                state.status.setText("校准与网络诊断读取完成")
+            else:
+                self._show_parameters(state)
+                state.status.setText("设备参数读取完成")
             return
         address = state.pending_reads.pop(0)
         try:

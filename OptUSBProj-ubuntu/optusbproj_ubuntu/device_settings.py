@@ -12,8 +12,9 @@ from .imu_configuration import change_block_reason
 from .receive_gap_chart import ReceiveGapChart
 
 from wt901.registers import (
-    REG_ACCRANGE, REG_AXIS6, REG_BANDWIDTH, REG_CALSW, REG_GYRORANGE,
-    REG_ORIENT, REG_RATE, REG_SAVE, UNLOCK_SETTLE,
+    DIAGNOSTIC_READ_ADDRESSES, FACTORY_RESET, REG_ACCRANGE, REG_AXIS6,
+    REG_BANDWIDTH, REG_CALSW, REG_GYRORANGE, REG_ORIENT, REG_RATE, REG_SAVE,
+    RESTART, UNLOCK_SETTLE, format_diagnostic_registers,
 )
 
 
@@ -165,6 +166,36 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         cal_layout.addStretch()
         self.tabs.addTab(calibration, "校准与归零")
 
+        maint = QtWidgets.QWidget()
+        maint_layout = QtWidgets.QVBoxLayout(maint)
+        time_row = QtWidgets.QHBoxLayout()
+        self.sync_time_button = QtWidgets.QPushButton("一键同步电脑时间（WTTIME）")
+        self.sync_time_button.clicked.connect(self.sync_device_time)
+        time_row.addWidget(self.sync_time_button)
+        self.diag_read_button = QtWidgets.QPushButton("读取校准与网络诊断")
+        self.diag_read_button.clicked.connect(self.read_diagnostics)
+        time_row.addWidget(self.diag_read_button)
+        maint_layout.addLayout(time_row)
+        self.diagnostics_text = QtWidgets.QLabel(
+            "尚未读取；点击上方按钮可只读查看加计/陀螺/磁场零偏、磁场范围及保存的 Wi-Fi/UDP 目标（不读取密码）。")
+        self.diagnostics_text.setWordWrap(True)
+        self.diagnostics_text.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        maint_layout.addWidget(self.diagnostics_text)
+        power_row = QtWidgets.QHBoxLayout()
+        self.restart_button = QtWidgets.QPushButton("远程重启设备")
+        self.restart_button.clicked.connect(self.restart_device)
+        power_row.addWidget(self.restart_button)
+        self.factory_reset_button = QtWidgets.QPushButton("恢复出厂设置…")
+        self.factory_reset_button.clicked.connect(self.factory_reset_device)
+        power_row.addWidget(self.factory_reset_button)
+        maint_layout.addLayout(power_row)
+        maint_note = QtWidgets.QLabel(
+            "远程重启会短暂断流数秒；恢复出厂设置将清空 Wi-Fi 配置并切回设备自带 AP 模式，请谨慎操作。")
+        maint_note.setWordWrap(True)
+        maint_layout.addWidget(maint_note)
+        maint_layout.addStretch()
+        self.tabs.addTab(maint, "维护与诊断")
+
         self.status = QtWidgets.QLabel("请选择在线设备")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
@@ -229,6 +260,8 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         self._last_packet = None
         self._last_live_at = 0.0
         self.parameters.setText("尚未读取；设置前请先读取设备参数。")
+        self.diagnostics_text.setText(
+            "尚未读取；点击上方按钮可只读查看加计/陀螺/磁场零偏、磁场范围及保存的 Wi-Fi/UDP 目标（不读取密码）。")
         self.live_text.setText("等待实时数据" if selected else "请选择在线设备")
         self._show_outages(time.monotonic())
         self.status.setText("已选择设备；正在读取参数…" if selected else "请选择在线设备")
@@ -252,6 +285,10 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         self.acc_button.setEnabled(available and not busy and self.registers.get(REG_ORIENT) == 0)
         self.heading_button.setEnabled(available and not busy and self.registers.get(REG_AXIS6) == 1)
         self.angle_button.setEnabled(available and not busy)
+        self.sync_time_button.setEnabled(available and not busy and hasattr(self.source, "sync_time"))
+        self.diag_read_button.setEnabled(available and not busy)
+        self.restart_button.setEnabled(available and not busy)
+        self.factory_reset_button.setEnabled(available and not busy)
         self.device_combo.setEnabled(not busy)
         if self.device_id:
             try:
@@ -272,13 +309,32 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
             return
         self.registers.clear()
         self.pending_reads = list(self.READ_ADDRESSES)
+        self._reading_diagnostics = False
         self.status.setText("正在读取设备参数…")
+        self._read_next()
+
+    def read_diagnostics(self) -> None:
+        if self._busy() or not self.device_id:
+            return
+        try:
+            self.source.device_ip(self.device_id)
+        except RuntimeError as exc:
+            self.status.setText(str(exc))
+            return
+        self.pending_reads = list(DIAGNOSTIC_READ_ADDRESSES)
+        self._reading_diagnostics = True
+        self.status.setText("正在读取校准零偏与网络诊断寄存器…")
         self._read_next()
 
     def _read_next(self) -> None:
         if not self.pending_reads:
-            self._show_parameters()
-            self.status.setText("设备参数读取完成")
+            if getattr(self, "_reading_diagnostics", False):
+                self._reading_diagnostics = False
+                self.diagnostics_text.setText(format_diagnostic_registers(self.registers))
+                self.status.setText("校准与网络诊断读取完成")
+            else:
+                self._show_parameters()
+                self.status.setText("设备参数读取完成")
             self._update_controls()
             return
         address = self.pending_reads.pop(0)
@@ -361,6 +417,74 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         if setting is not None and setting.address == REG_RATE:
             self._set_receive_period(0)
             self.sampling_changed.emit(self.device_id, 0)
+
+    def sync_device_time(self) -> None:
+        if self._busy() or not self.device_id or not hasattr(self.source, "sync_time"):
+            return
+        try:
+            payload = self.source.sync_time(self.device_id)
+        except (RuntimeError, OSError, ValueError) as exc:
+            self.status.setText(f"校时失败：{exc}")
+            return
+        stamp = payload.decode("ascii", errors="ignore").strip().removeprefix("WTTIME:")
+        self.status.setText(f"已向 {self.device_id} 发送校时指令（{stamp}）")
+
+    def restart_device(self) -> None:
+        self._send_save_command(
+            RESTART, "远程重启",
+            f"确认远程重启 {self.device_id}？\n设备将短暂断流数秒后重新连接当前 Wi-Fi。",
+            "已发送远程重启指令；请等待设备重新上线。")
+
+    def factory_reset_device(self) -> None:
+        self._send_save_command(
+            FACTORY_RESET, "恢复出厂设置",
+            f"确认将 {self.device_id} 恢复出厂设置？\n"
+            "注意：此操作会清空 Wi-Fi 配置并切回设备自带 AP 模式，同时重置采样率与校准参数。",
+            "已发送恢复出厂设置指令；设备将离开当前热点并恢复自带 AP 模式。")
+
+    def _send_save_command(self, value: int, label: str, prompt: str, done_text: str) -> None:
+        if not self._write_allowed():
+            return
+        if self._busy() or not self.device_id:
+            return
+        try:
+            self.source.device_ip(self.device_id)
+        except (RuntimeError, OSError) as exc:
+            self.status.setText(str(exc))
+            return
+        if QtWidgets.QMessageBox.question(
+                self, f"确认{label}", prompt) != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        if not self._write_allowed():
+            return
+        setting = Setting(REG_SAVE, value, label)
+        self.setting = setting
+        self.status.setText(f"正在解锁并执行{label}…")
+        self._update_controls()
+        try:
+            self.source.unlock(self.device_id)
+        except (RuntimeError, OSError) as exc:
+            self.setting = None
+            self.status.setText(f"解锁失败：{exc}")
+            self._update_controls()
+            return
+
+        def send_cmd() -> None:
+            if self.setting is not setting:
+                return
+            try:
+                self.source.write_register(self.device_id, REG_SAVE, value)
+            except (RuntimeError, OSError) as exc:
+                self.setting = None
+                self.status.setText(f"{label}发送失败：{exc}")
+                self._update_controls()
+                return
+            self.setting = None
+            self.registers.clear()
+            self.status.setText(done_text)
+            self._update_controls()
+
+        QtCore.QTimer.singleShot(int(UNLOCK_SETTLE * 1000) + 50, send_cmd)
 
     def _set_rate(self) -> None:
         period = max(5, min(5000, round(1000 / self.rate.value())))

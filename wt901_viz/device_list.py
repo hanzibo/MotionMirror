@@ -107,6 +107,16 @@ class ConnectedDevicesDialog(QtWidgets.QDialog):
         self.migrate_button = QtWidgets.QPushButton("批量迁移在线 IMU…")
         self.migrate_button.clicked.connect(self.migrate_network)
         actions.addWidget(self.migrate_button)
+        self.sync_all_time_button = QtWidgets.QPushButton("全部在线校时")
+        self.sync_all_time_button.setToolTip("向当前所有在线 WT 设备发送 WTTIME 校时指令")
+        self.sync_all_time_button.clicked.connect(self.sync_all_online_time)
+        self.sync_all_time_button.setEnabled(hasattr(self.source, "sync_time"))
+        actions.addWidget(self.sync_all_time_button)
+        self.broadcast_ip_button = QtWidgets.QPushButton("广播拉回主机 IP…")
+        self.broadcast_ip_button.setToolTip("向 255.255.255.255:9250 广播 WIT<IP>，将同网段传感器切回本机")
+        self.broadcast_ip_button.clicked.connect(self.broadcast_receiver_ip)
+        self.broadcast_ip_button.setEnabled(hasattr(self.source, "broadcast_host_ip"))
+        actions.addWidget(self.broadcast_ip_button)
         actions.addStretch(1)
         close_button = QtWidgets.QPushButton("关闭")
         close_button.clicked.connect(self.close)
@@ -231,6 +241,58 @@ class ConnectedDevicesDialog(QtWidgets.QDialog):
         dialog = NetworkMigrationDialog(self.source, self, can_switch=self.can_switch)
         dialog.exec()
         dialog.deleteLater()
+
+    def sync_all_online_time(self):
+        if not hasattr(self.source, "sync_time"):
+            return
+        endpoints = sorted(self.source.seen_endpoints(max_age=3.0))
+        if not endpoints:
+            self.action_status.setText("当前没有在线的 WT 设备可校时。")
+            return
+        ok, failed = [], []
+        stamp = ""
+        for device_id in endpoints:
+            try:
+                payload = self.source.sync_time(device_id)
+                stamp = payload.decode("ascii", errors="ignore").strip().removeprefix("WTTIME:")
+                ok.append(device_id)
+            except (RuntimeError, OSError, ValueError) as exc:
+                failed.append(f"{device_id}({exc})")
+        summary = f"已向 {len(ok)} 台在线设备发送校时（{stamp}）"
+        if failed:
+            summary += f"；失败：{', '.join(failed)}"
+        self.action_status.setText(summary)
+
+    def broadcast_receiver_ip(self):
+        if not hasattr(self.source, "broadcast_host_ip"):
+            return
+        default_ip = self.hotspot_ip or "10.42.0.1"
+        server_ip, accepted = QtWidgets.QInputDialog.getText(
+            self, "UDP 广播拉回主机 IP",
+            "输入希望局域网内 WT 传感器发往的本机单播 IPv4（例如电脑热点 IP 10.42.0.1）：",
+            text=default_ip)
+        if not accepted:
+            return
+        server_ip = server_ip.strip()
+        try:
+            from wt901.network_config import build_broadcast_ip_command
+            build_broadcast_ip_command(server_ip)
+        except ValueError as exc:
+            self.action_status.setText(f"未发送广播：{exc}")
+            return
+        answer = QtWidgets.QMessageBox.question(
+            self, "确认广播主机 IP",
+            f"将向 255.255.255.255:9250 广播 WIT{server_ip}。\n"
+            "同网段内所有收到该广播的 WT 传感器都会立即将目标接收 IP 切换为该地址。确认继续？")
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.source.broadcast_host_ip(server_ip)
+        except (OSError, ValueError) as exc:
+            self.action_status.setText(f"广播失败：{exc}")
+            return
+        self.action_status.setText(
+            f"已向 255.255.255.255:9250 广播 WIT{server_ip}；请等待数秒并观察在线列表。")
 
     def _eligible_device(self) -> tuple[str, str] | None:
         selected = self._selected_device()

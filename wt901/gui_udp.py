@@ -262,6 +262,31 @@ class GuiUdpSource:
         """Vendor ASCII command: leave STA and create the device's own AP/UDP hotspot."""
         self._send(device_id, b"WITAPUDP\r\n")
 
+    def sync_time(self, device_id: str, when=None) -> bytes:
+        """Vendor ASCII command: sync the sensor's internal clock to host time."""
+        from .network_config import build_time_sync_command
+        payload = build_time_sync_command(when)
+        self._send(device_id, payload)
+        return payload
+
+    def broadcast_host_ip(self, server_ip: str, port: int = 9250) -> bytes:
+        """Broadcast WIT<server_ip> to 255.255.255.255:9250 from the interface owning server_ip."""
+        from .network_config import build_broadcast_ip_command
+        payload = build_broadcast_ip_command(server_ip)
+        bound = False
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            try:
+                sender.bind((server_ip.strip(), 0))
+                bound = True
+            except OSError:
+                pass
+            sender.sendto(payload, ("255.255.255.255", port))
+            if not bound:
+                # Best effort fallback already sent on default interface.
+                pass
+        return payload
+
     def configure_network(self, device_id: str, expected_ip: str, ssid: str,
                           password: str, server_ip: str, port: int) -> None:
         """Unicast to a still-fresh ID/IP binding; send success is not an ACK."""

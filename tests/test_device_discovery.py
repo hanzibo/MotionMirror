@@ -21,6 +21,8 @@ class FakeSource:
         self.endpoints = {DEVICE: (IP, 9250, time.monotonic())}
         self.sock = SimpleNamespace(getsockname=lambda: ("0.0.0.0", 1399))
         self.switch_to_ap_udp = Mock()
+        self.sync_time = Mock(return_value=b"WTTIME:20261209002500123\r\n")
+        self.broadcast_host_ip = Mock(return_value=b"WIT10.42.0.1\r\n")
 
     def seen_endpoints(self, max_age=3.0):
         return {key: value for key, value in self.endpoints.items()
@@ -191,6 +193,28 @@ class DiscoveryTests(unittest.TestCase):
         dialog._apply()
         callback.assert_not_called()
         self.assertIn("不能同时", dialog.status.text())
+
+    def test_sync_all_online_time_and_broadcast_ip(self):
+        dialog = self.devices()
+        dialog.sync_all_online_time()
+        self.source.sync_time.assert_called_once_with(DEVICE)
+        self.assertIn("已向 1 台在线设备发送校时", dialog.action_status.text())
+
+        with patch.object(QtWidgets.QInputDialog, "getText", return_value=("127.0.0.1", True)):
+            dialog.broadcast_receiver_ip()
+        self.source.broadcast_host_ip.assert_not_called()
+        self.assertIn("未发送广播", dialog.action_status.text())
+
+        with patch.object(QtWidgets.QInputDialog, "getText", return_value=("10.42.0.1", True)), \
+                patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.No):
+            dialog.broadcast_receiver_ip()
+        self.source.broadcast_host_ip.assert_not_called()
+
+        with patch.object(QtWidgets.QInputDialog, "getText", return_value=("10.42.0.1", True)), \
+                patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.Yes):
+            dialog.broadcast_receiver_ip()
+        self.source.broadcast_host_ip.assert_called_once_with("10.42.0.1")
+        self.assertIn("WIT10.42.0.1", dialog.action_status.text())
 
 
 if __name__ == "__main__":

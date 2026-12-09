@@ -22,6 +22,18 @@ CMD_READ = 0x27
 # 常用寄存器
 REG_SAVE = 0x00
 REG_CALSW = 0x01
+REG_AXOFFSET = 0x05
+REG_AYOFFSET = 0x06
+REG_AZOFFSET = 0x07
+REG_GXOFFSET = 0x08
+REG_GYOFFSET = 0x09
+REG_GZOFFSET = 0x0A
+REG_HXOFFSET = 0x0B
+REG_HYOFFSET = 0x0C
+REG_HZOFFSET = 0x0D
+REG_MAGRANGX = 0x1C
+REG_MAGRANGY = 0x1D
+REG_MAGRANGZ = 0x1E
 REG_KEY = 0x69
 REG_BANDWIDTH = 0x1F
 REG_GYRORANGE = 0x20
@@ -32,7 +44,28 @@ REG_FILTK = 0x25
 REG_ACCFILT = 0x2A
 REG_WIFIMODE = 0x2D
 REG_VERSION = 0x2E
+REG_UDPIP0 = 0x4C
+REG_UDPPORT = 0x54
+REG_LOCALPORT = 0x60
 REG_RATE = 0x68
+REG_SSID0 = 0x78
+
+# 只读校准结果与网络诊断读取序列（每次返回 4 个连续寄存器；绝不读取密码区 0x88~0xA7）
+DIAGNOSTIC_READ_ADDRESSES = (
+    REG_AXOFFSET,  # 0x05..0x08: AX/AY/AZ/GXOFFSET
+    REG_GYOFFSET,  # 0x09..0x0C: GY/GZ/HX/HYOFFSET
+    REG_HZOFFSET,  # 0x0D..0x10: HZOFFSET
+    REG_MAGRANGX,  # 0x1C..0x1F: MAGRANGX/Y/Z, BANDWIDTH
+    REG_WIFIMODE,  # 0x2D..0x30: WIFIMODE, VERSION
+    REG_UDPIP0,    # 0x4C..0x4F: UDPIP0..3
+    0x50,          # 0x50..0x53: UDPIP4..7
+    REG_UDPPORT,   # 0x54..0x57: UDPPORT
+    REG_LOCALPORT, # 0x60..0x63: LOCALPORT
+    REG_SSID0,     # 0x78..0x7B: SSID0..3
+    0x7C,          # 0x7C..0x7F: SSID4..7
+    0x80,          # 0x80..0x83: SSID8..11
+    0x84,          # 0x84..0x87: SSID12..15
+)
 
 SAVE = 0x0000
 RESTART = 0x00FF
@@ -123,3 +156,82 @@ def set_rate(ser, hz: float) -> int:
 def rate_hz_from_register(value: int) -> float:
     """寄存器值 (ms) -> Hz。"""
     return 1000.0 / value if value else 0.0
+
+
+def signed16(value: int) -> int:
+    """将 16 位无符号寄存器值转换为有符号 int16。"""
+    value &= 0xFFFF
+    return value - 0x10000 if value >= 0x8000 else value
+
+
+def decode_ascii_registers(registers: dict[int, int], start: int, count: int) -> str | None:
+    """将连续的 16 位小端寄存器解码为可读 ASCII 字符串。
+
+    缺少寄存器时返回 None；全 0 或全 0xFF 视为空字符串。
+    """
+    if any(addr not in registers for addr in range(start, start + count)):
+        return None
+    raw = bytearray()
+    for addr in range(start, start + count):
+        value = registers[addr] & 0xFFFF
+        raw.append(value & 0xFF)
+        raw.append((value >> 8) & 0xFF)
+    # 协议字符串以 0x00 结尾，未写入的 Flash 字节可能为 0xFF
+    cut = len(raw)
+    for idx, byte in enumerate(raw):
+        if byte in (0x00, 0xFF):
+            cut = idx
+            break
+    text = bytes(raw[:cut]).decode("ascii", errors="replace").strip()
+    return text
+
+
+def format_diagnostic_registers(registers: dict[int, int]) -> str:
+    """格式化只读校准零偏、磁场范围与网络配置寄存器。"""
+    lines: list[str] = []
+
+    if all(addr in registers for addr in (REG_AXOFFSET, REG_AYOFFSET, REG_AZOFFSET)):
+        ax, ay, az = (signed16(registers[a]) for a in (REG_AXOFFSET, REG_AYOFFSET, REG_AZOFFSET))
+        lines.append(f"加计零偏 X/Y/Z：{ax / 10:+.1f} / {ay / 10:+.1f} / {az / 10:+.1f} LSB")
+    else:
+        lines.append("加计零偏 X/Y/Z：未读取")
+
+    if all(addr in registers for addr in (REG_GXOFFSET, REG_GYOFFSET, REG_GZOFFSET)):
+        gx, gy, gz = (signed16(registers[a]) for a in (REG_GXOFFSET, REG_GYOFFSET, REG_GZOFFSET))
+        lines.append(f"陀螺零偏 X/Y/Z：{gx / 10:+.1f} / {gy / 10:+.1f} / {gz / 10:+.1f} LSB")
+    else:
+        lines.append("陀螺零偏 X/Y/Z：未读取")
+
+    if all(addr in registers for addr in (REG_HXOFFSET, REG_HYOFFSET, REG_HZOFFSET)):
+        hx, hy, hz = (signed16(registers[a]) for a in (REG_HXOFFSET, REG_HYOFFSET, REG_HZOFFSET))
+        lines.append(f"磁场零偏 X/Y/Z：{hx:+d} / {hy:+d} / {hz:+d}")
+    else:
+        lines.append("磁场零偏 X/Y/Z：未读取")
+
+    if all(addr in registers for addr in (REG_MAGRANGX, REG_MAGRANGY, REG_MAGRANGZ)):
+        mx, my, mz = (signed16(registers[a]) for a in (REG_MAGRANGX, REG_MAGRANGY, REG_MAGRANGZ))
+        lines.append(f"磁场范围 X/Y/Z：{mx} / {my} / {mz}")
+    else:
+        lines.append("磁场范围 X/Y/Z：未读取")
+
+    wifi_mode = registers.get(REG_WIFIMODE)
+    if wifi_mode is None:
+        mode_text = "未读取"
+    elif (wifi_mode & 0x0F) == 0x02:
+        mode_text = f"AP 模式（0x{wifi_mode:04X}）"
+    else:
+        mode_text = f"STA 模式（0x{wifi_mode:04X}）"
+
+    ssid = decode_ascii_registers(registers, REG_SSID0, 16)
+    udp_ip = decode_ascii_registers(registers, REG_UDPIP0, 8)
+    udp_port = registers.get(REG_UDPPORT)
+    local_port = registers.get(REG_LOCALPORT)
+
+    ssid_text = "未读取" if ssid is None else (ssid or "（空）")
+    udp_ip_text = "未读取" if udp_ip is None else (udp_ip or "（空）")
+    udp_port_text = "未读取" if udp_port is None else str(udp_port)
+    local_port_text = "未读取" if local_port is None else str(local_port)
+
+    lines.append(f"Wi-Fi 模式：{mode_text}  ·  保存 SSID：{ssid_text}")
+    lines.append(f"保存目标 UDP：{udp_ip_text}:{udp_port_text}  ·  设备本地端口：{local_port_text}")
+    return "\n".join(lines)
