@@ -41,6 +41,7 @@ cd wt901wifi-debug
 | 全身 IMU 人体模型 | `OptUSBProj-ubuntu/run.py` | `OptUSBProj` |
 | 单目相机姿态原型 | `OptUSBProj-ubuntu/camera_run.py` | 见 [相机环境说明](OptUSBProj-ubuntu/docs/CAMERA_SETUP.md) |
 | Gemini RGB-D＋IMU、双臂一体标定与纠偏 | `OptUSBProj-ubuntu/fusion_run.py --camera-source orbbec` | 推荐已配置的 `OptUSBProj-yolo`；SDK 独立环境见下文 |
+| Studio 实时融合的只读 IMU 输入 | `python -m wt901.imu_ipc` | `OptUSBProj-yolo`，见[启动及协议](docs/IMU_IPC.md) |
 | X1 双臂／手掌 RViz 随动 | 人体 GUI 内的“X1 双臂实时预览…” | ROS 接收端使用 `x1_ros2_py` |
 | 新机器人双臂／手掌／手指 CoppeliaSim 随动 | 人体 GUI 内的“新机器人双臂实时预览…” | 本机 ZeroMQ API；仅停止状态预览；见[说明](docs/COPPELIASIM_LIVE_RETARGET.md) |
 | 真机单肘 / 单臂 / 双臂受限 IMU 随动（实验） | 人体 GUI 内的“真机受限 IMU 控制…” | `OptUSBProj-yolo`＋[依赖](requirements/real-robot-demo.txt)；先读[单肘验收](docs/REAL_ROBOT_IMU_L4.md) / [六轴逐轴验收与边界](docs/REAL_ROBOT_IMU_LEFT_ARM.md) / [仿真同源平滑接管与双臂测试](docs/REAL_ROBOT_SHARED_TELEOP.md) |
