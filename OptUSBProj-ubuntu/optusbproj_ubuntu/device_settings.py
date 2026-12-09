@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from datetime import datetime
 
 from PySide6 import QtCore, QtWidgets
 
 from .imu_configuration import change_block_reason
+from .receive_gap_chart import ReceiveGapChart
 
 from wt901.registers import (
     REG_ACCRANGE, REG_AXIS6, REG_BANDWIDTH, REG_CALSW, REG_GYRORANGE,
@@ -35,7 +37,7 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.source = source
         self.setWindowTitle("WT901 · 设备参数与校准")
-        self.resize(620, 620)
+        self.resize(680, 720)
         self.device_id = ""
         self.registers: dict[int, int] = {}
         self.pending_reads: list[int] = []
@@ -48,6 +50,7 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         self.mag_max = [float("-inf")] * 3
         self._last_packet = None
         self._last_live_at = 0.0
+        self._wall_offset = time.time() - time.monotonic()
 
         root = QtWidgets.QVBoxLayout(self)
         picker = QtWidgets.QHBoxLayout()
@@ -56,7 +59,7 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         self.device_combo.setMinimumWidth(230)
         self.device_combo.currentIndexChanged.connect(self._device_changed)
         picker.addWidget(self.device_combo, 1)
-        refresh = QtWidgets.QPushButton("刷新在线列表")
+        refresh = QtWidgets.QPushButton("刷新设备列表")
         refresh.clicked.connect(lambda: self.refresh_devices())
         picker.addWidget(refresh)
         root.addLayout(picker)
@@ -72,7 +75,30 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         self.live_text.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         self.live_text.setWordWrap(True)
         live_layout.addWidget(self.live_text)
-        live_layout.addStretch()
+
+        outages = QtWidgets.QGroupBox("IMU 收包中断")
+        outage_layout = QtWidgets.QVBoxLayout(outages)
+        summary_row = QtWidgets.QHBoxLayout()
+        self.outage_summary = QtWidgets.QLabel("请选择设备")
+        self.outage_summary.setWordWrap(True)
+        summary_row.addWidget(self.outage_summary, 1)
+        self.reset_outages = QtWidgets.QPushButton("重置本设备统计")
+        self.reset_outages.clicked.connect(self._reset_outages)
+        summary_row.addWidget(self.reset_outages)
+        outage_layout.addLayout(summary_row)
+        note = QtWidgets.QLabel("按设备回读周期逐拍统计超期，包含到包抖动。"
+                                "显示最近 20 次，收包间隔从上一包算起。")
+        note.setWordWrap(True)
+        outage_layout.addWidget(note)
+        self.gap_chart = ReceiveGapChart()
+        outage_layout.addWidget(self.gap_chart)
+        self.outage_table = QtWidgets.QTableWidget(0, 4)
+        self.outage_table.setHorizontalHeaderLabels(["中断开始", "恢复时间", "收包间隔", "超期拍数"])
+        self.outage_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.outage_table.verticalHeader().hide()
+        self.outage_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        outage_layout.addWidget(self.outage_table)
+        live_layout.addWidget(outages, 1)
         self.tabs.addTab(live, "实时状态")
 
         settings = QtWidgets.QWidget()
@@ -150,6 +176,7 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
                                self.gyro_button, self.acc_button_setting]
         self._update_controls()
         self.refresh_devices()
+        self._show_outages(time.monotonic())
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self._tick)
@@ -173,13 +200,14 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
     def refresh_devices(self, preferred: str = "") -> None:
         if self._busy():
             return
-        seen = self.source.seen_devices(max_age=3.0)
+        online = self.source.seen_devices(max_age=3.0)
+        seen = self.source.seen_devices(max_age=float("inf"))
         selected = preferred or self.device_id
         self.device_combo.blockSignals(True)
         self.device_combo.clear()
-        self.device_combo.addItem("— 选择在线设备 —", "")
+        self.device_combo.addItem("— 选择设备 —", "")
         for device_id in sorted(seen):
-            self.device_combo.addItem(device_id, device_id)
+            self.device_combo.addItem(device_id if device_id in online else f"{device_id}（离线）", device_id)
         index = self.device_combo.findData(selected)
         self.device_combo.setCurrentIndex(index if index >= 0 else 0)
         self.device_combo.blockSignals(False)
@@ -202,6 +230,7 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         self._last_live_at = 0.0
         self.parameters.setText("尚未读取；设置前请先读取设备参数。")
         self.live_text.setText("等待实时数据" if selected else "请选择在线设备")
+        self._show_outages(time.monotonic())
         self.status.setText("已选择设备；正在读取参数…" if selected else "请选择在线设备")
         self._update_controls()
         if selected:
@@ -289,6 +318,13 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
                 self._update_controls()
             else:
                 self._read_next()
+            if address <= REG_RATE < address + len(values):
+                self._set_receive_period(values[REG_RATE - address])
+
+    def _set_receive_period(self, period_ms: int) -> None:
+        set_period = getattr(self.source, "set_receive_period", None)
+        if set_period is not None:
+            set_period(self.device_id, period_ms)
 
     def _show_parameters(self) -> None:
         v = self.registers
@@ -323,6 +359,7 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
 
     def _sampling_uncertain(self, setting) -> None:
         if setting is not None and setting.address == REG_RATE:
+            self._set_receive_period(0)
             self.sampling_changed.emit(self.device_id, 0)
 
     def _set_rate(self) -> None:
@@ -380,6 +417,8 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
             self.status.setText(f"写入失败：{exc}")
             self._update_controls()
             return
+        if setting.address == REG_RATE:
+            self._set_receive_period(0)
         QtCore.QTimer.singleShot(350, lambda: self._save_setting(setting))
 
     def _save_setting(self, setting: Setting) -> None:
@@ -435,6 +474,52 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
             f"加速度 X/Y/Z  {p.acc_x:+.3f} / {p.acc_y:+.3f} / {p.acc_z:+.3f} g\n"
             f"角速度 X/Y/Z  {p.gyro_x:+.1f} / {p.gyro_y:+.1f} / {p.gyro_z:+.1f} °/s\n"
             f"磁场 X/Y/Z  {p.mag_x:+.1f} / {p.mag_y:+.1f} / {p.mag_z:+.1f} µT")
+
+    def _reset_outages(self) -> None:
+        reset = getattr(self.source, "reset_receive_outages", None)
+        if reset is not None and self.device_id:
+            reset(self.device_id)
+            self._show_outages(time.monotonic())
+
+    def _show_outages(self, now: float) -> None:
+        query = getattr(self.source, "receive_outages", None)
+        stats = query(self.device_id, now) if self.device_id and query else None
+        self.gap_chart.set_distribution(stats.period_ms if stats else None,
+                                        stats.gap_bins if stats else ())
+        self.reset_outages.setEnabled(stats is not None)
+        if stats is None:
+            self.outage_summary.setText("请选择设备" if not self.device_id else
+                                        "等待读取回传频率" if query else "当前数据源无收包统计")
+            self.outage_table.setRowCount(0)
+            return
+        cadence = f"设定 {1000 / stats.period_ms:g} Hz · {stats.period_ms} ms/拍"
+        if stats.age_ms is None:
+            self.outage_summary.setText(f"{cadence} · 等待首包")
+            self.outage_table.setRowCount(0)
+            return
+        interrupted = bool(stats.recent and stats.recent[0].recovered_s is None)
+        state = "断流中" if interrupted else "收包正常"
+        longest = f"{stats.longest_ms:.1f} ms" if stats.count else "—"
+        self.outage_summary.setText(f"{cadence}\n{state} · 中断 {stats.count} 次 · 超期 {stats.missed} 拍\n"
+                                    f"距上一包 {stats.age_ms:.1f} ms · 最长间隔 {longest}")
+        self.outage_table.setRowCount(len(stats.recent))
+        for i, event in enumerate(stats.recent):
+            end = event.recovered_s if event.recovered_s is not None else now
+            for j, value in enumerate((
+                self._outage_time(event.started_s),
+                self._outage_time(event.recovered_s) if event.recovered_s is not None else "尚未恢复",
+                f"{(end - event.last_packet_s) * 1000:.1f} ms",
+                str(event.missed),
+            )):
+                item = self.outage_table.item(i, j)
+                if item is None:
+                    item = QtWidgets.QTableWidgetItem()
+                    self.outage_table.setItem(i, j, item)
+                if item.text() != value:
+                    item.setText(value)
+
+    def _outage_time(self, seconds: float) -> str:
+        return datetime.fromtimestamp(self._wall_offset + seconds).time().isoformat(timespec="milliseconds")
 
     def _start_mag(self) -> None:
         if not self._write_allowed():
@@ -571,6 +656,8 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
 
     def _tick(self) -> None:
         now = time.monotonic()
+        if self.tabs.currentIndex() == 0:
+            self._show_outages(now)
         if self.waiting_address is not None and now > self.read_deadline:
             self.waiting_address = None
             self.pending_reads.clear()

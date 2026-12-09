@@ -43,12 +43,22 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(second[-1]['event'],'test_remaining_observer')
             source.remove_diagnostic_sink(second.append)
             self.assertIsNone(source._observer_state)
-            self.assertIsNone(source._kernel_stamp_option)
+            # Default-on kernel arrival timestamps remain active after diagnostic observers detach.
+            self.assertIsNotNone(source._kernel_stamp_option)
             # Unsubscribing real-robot tracing must not disable existing diagnostics.
             source.diagnostic_event('legacy_still_enabled')
             self.assertEqual(source.take_diagnostics()[-1]['event'],'legacy_still_enabled')
         finally:
             sender.close();source.close()
+        opt_out=GuiUdpSource(port=0,host='127.0.0.1',kernel_timestamps=False)
+        try:
+            self.assertIsNone(opt_out._kernel_stamp_option)
+            sink=[]
+            opt_out.add_diagnostic_sink(sink.append)
+            opt_out.remove_diagnostic_sink(sink.append)
+            self.assertIsNone(opt_out._kernel_stamp_option)
+        finally:
+            opt_out.close()
 
     def test_main_poll_and_model_feed_observations(self):
         events=Events()

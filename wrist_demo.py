@@ -662,8 +662,20 @@ class WristWindow(QtWidgets.QMainWindow):
         layout.addLayout(body, 1)
         self.setCentralWidget(central)
 
+        self._sock_notifier: QtCore.QSocketNotifier | None = None
+        sock = getattr(self.source, "sock", None)
+        if sock is not None and hasattr(sock, "fileno"):
+            try:
+                fd = sock.fileno()
+            except (OSError, ValueError):
+                fd = -1
+            if isinstance(fd, int) and fd >= 0:
+                self._sock_notifier = QtCore.QSocketNotifier(
+                    fd, QtCore.QSocketNotifier.Type.Read, self)
+                self._sock_notifier.activated.connect(self.poll)
+
         self.timer = QtCore.QTimer(self)
-        self.timer.setInterval(16)
+        self.timer.setInterval(33 if self._sock_notifier is not None else 16)
         self.timer.timeout.connect(self.poll)
         self.timer.start()
 
@@ -1423,6 +1435,9 @@ class WristWindow(QtWidgets.QMainWindow):
                     self.source.write_register(state.device_id, REG_SAVE, 0, max_age=None)
                 except (RuntimeError, OSError) as exc:
                     print(f"[警告] {state.device_id} 退出校准失败: {exc}", file=sys.stderr)
+        if self._sock_notifier is not None:
+            self._sock_notifier.setEnabled(False)
+        self.timer.stop()
         super().closeEvent(event)
 
     def keyPressEvent(self, event):

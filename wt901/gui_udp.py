@@ -14,19 +14,30 @@ import sys
 import time
 
 from .protocol import AttitudePacket, extract_packets
-from .receive_stats import ReceiveRateTracker, ReceiveStats
+from .receive_stats import OutageStats, ReceiveRateTracker, ReceiveStats
 from .registers import CMD_READ, UNLOCK_KEY, UNLOCK_REG
 
 
 class GuiUdpSource:
-    def __init__(self, port: int = 1399, host: str = "0.0.0.0"):
+    DEFAULT_RCVBUF_BYTES = 2 << 20
+    _MAX_QUEUE_ADJUST_NS = 5_000_000_000
+
+    def __init__(self, port: int = 1399, host: str = "0.0.0.0", *,
+                 rcvbuf_bytes: int = DEFAULT_RCVBUF_BYTES,
+                 kernel_timestamps: bool = True):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        if rcvbuf_bytes > 0:
+            try:
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf_bytes)
+            except (OSError, AttributeError):
+                pass
         self.sock.bind((host, port))
         self.sock.setblocking(False)
         self._buffers: dict[tuple[str, int], bytearray] = {}
         self._devices: dict[str, tuple[str, float]] = {}
         self._endpoints: dict[str, tuple[str, int, float]] = {}
         self._latest_packets: dict[str, AttitudePacket] = {}
+        self._last_arrival_ns: dict[str, int] = {}
         self._replies: deque[tuple[str, tuple[int, int, int, int]]] = deque()
         self._diagnostics = None
         self._diagnostic_sinks = []
@@ -35,6 +46,10 @@ class GuiUdpSource:
         self._kernel_stamp_original = None
         self._diagnostic_sink_errors = 0
         self._receive_rates = ReceiveRateTracker()
+        self._cadence_timestamps = False
+        self._default_kernel_timestamps = bool(kernel_timestamps)
+        if self._default_kernel_timestamps:
+            self._enable_kernel_timestamps()
 
     def add_diagnostic_sink(self, sink):
         """Observe the existing socket; never open a second UDP listener."""
@@ -43,6 +58,11 @@ class GuiUdpSource:
         self._diagnostic_sinks.append(sink)
         if self._observer_state is None:
             self._observer_state = {'last_poll':None, 'endpoints':{}, 'devices':{}}
+        self._enable_kernel_timestamps()
+        self.diagnostic_event('acquisition_trace_enabled',
+                              kernel_timestamp_available=self._kernel_stamp_option is not None)
+
+    def _enable_kernel_timestamps(self):
         # Ubuntu 64-bit SO_TIMESTAMPNS_OLD uses native struct timespec.
         if self._kernel_stamp_option is None and sys.platform.startswith('linux') and struct.calcsize('@ll') == 16:
             option = getattr(socket, 'SO_TIMESTAMPNS', 35)
@@ -53,15 +73,15 @@ class GuiUdpSource:
                 self._kernel_stamp_option = option
             except (OSError, AttributeError):
                 pass
-        self.diagnostic_event('acquisition_trace_enabled',
-                              kernel_timestamp_available=self._kernel_stamp_option is not None)
 
     def remove_diagnostic_sink(self, sink):
         if sink in self._diagnostic_sinks:
             self._diagnostic_sinks.remove(sink)
         if not self._diagnostic_sinks:
             self._observer_state = None
-            if self._kernel_stamp_option is not None:
+            if (self._kernel_stamp_option is not None
+                    and not self._cadence_timestamps
+                    and not self._default_kernel_timestamps):
                 try:
                     self.sock.setsockopt(socket.SOL_SOCKET, self._kernel_stamp_option, self._kernel_stamp_original)
                 except OSError:
@@ -102,7 +122,7 @@ class GuiUdpSource:
         return [packet for _, packet in self.poll_timed()]
 
     def poll_timed(self) -> list[tuple[int, AttitudePacket]]:
-        """Return packets with the host monotonic timestamp at UDP receipt."""
+        """Return packets with the host monotonic arrival timestamp (kernel-adjusted when available)."""
         packets: list[tuple[int, AttitudePacket]] = []
         started = time.monotonic()
         diag = self._diagnostics if self._diagnostics is not None else self._observer_state
@@ -125,7 +145,12 @@ class GuiUdpSource:
             except BlockingIOError:
                 break
             received_ns = time.monotonic_ns()
-            read_wall_ns = time.time_ns() if diag is not None else None
+            read_wall_ns = time.time_ns() if diag is not None or kernel_received_wall_ns is not None else None
+            if kernel_received_wall_ns is None:
+                raw_arrival_ns = received_ns
+            else:
+                queue_ns = min(max(0, read_wall_ns - kernel_received_wall_ns), self._MAX_QUEUE_ADJUST_NS)
+                raw_arrival_ns = max(1, received_ns - queue_ns)
             datagrams += 1
             if diag is not None:
                 endpoint = f'{addr[0]}:{addr[1]}'
@@ -157,13 +182,17 @@ class GuiUdpSource:
                 self._devices[packet.device_id] = (addr[0], seen)
                 self._endpoints[packet.device_id] = (addr[0], addr[1], seen)
                 self._latest_packets[packet.device_id] = packet
-                self._receive_rates.record(packet.device_id, received_ns / 1e9)
-                packets.append((received_ns, packet))
+                prev_arrival_ns = self._last_arrival_ns.get(packet.device_id)
+                arrival_ns = (raw_arrival_ns if prev_arrival_ns is None
+                              else max(prev_arrival_ns + 1, raw_arrival_ns))
+                self._last_arrival_ns[packet.device_id] = arrival_ns
+                self._receive_rates.record(packet.device_id, received_ns / 1e9, arrival_s=arrival_ns / 1e9)
+                packets.append((arrival_ns, packet))
                 if diag is not None:
                     prior = diag['devices'].get(packet.device_id)
                     diag['devices'][packet.device_id] = received_ns
                     self.diagnostic_event('imu_parsed', device=packet.device_id, endpoint=endpoint,
-                        read_mono_ns=received_ns, parsed_mono_ns=time.monotonic_ns(),
+                        read_mono_ns=received_ns, arrival_mono_ns=arrival_ns, parsed_mono_ns=time.monotonic_ns(),
                         read_wall_ns=read_wall_ns, kernel_received_wall_ns=kernel_received_wall_ns,
                         socket_queue_ms=None if kernel_received_wall_ns is None else
                                         (read_wall_ns-kernel_received_wall_ns)/1e6,
@@ -182,6 +211,18 @@ class GuiUdpSource:
     def receive_stats(self) -> dict[str, ReceiveStats]:
         """Valid packet read rate per device; no extra socket or device command."""
         return self._receive_rates.snapshot(time.monotonic())
+
+    def receive_outages(self, device_id: str, now: float) -> OutageStats | None:
+        return self._receive_rates.outages(device_id, now)
+
+    def set_receive_period(self, device_id: str, period_ms: int) -> None:
+        self._receive_rates.set_outage_period(device_id, period_ms)
+        if period_ms and not self._cadence_timestamps:
+            self._cadence_timestamps = True
+            self._enable_kernel_timestamps()
+
+    def reset_receive_outages(self, device_id: str) -> None:
+        self._receive_rates.reset_outages(device_id)
 
     def seen_devices(self, max_age: float = 3.0) -> dict[str, tuple[str, float]]:
         """最近收过数据的设备 ID -> (sender IP, monotonic timestamp)。"""

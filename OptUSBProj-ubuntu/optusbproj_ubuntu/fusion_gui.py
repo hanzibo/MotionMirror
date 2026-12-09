@@ -1615,6 +1615,8 @@ class FusionWindow(BodyWindow):
         try:
             timed_packets = self.source.poll_timed()
         except (OSError, ValueError) as exc:
+            if self._sock_notifier is not None:
+                self._sock_notifier.setEnabled(False)
             self.poll_timer.stop()
             self.statusBar().showMessage(f"数据接收/回放失败：{exc}")
             return

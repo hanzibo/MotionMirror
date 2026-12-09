@@ -432,3 +432,28 @@ class FusionGuiTests(TestCase):
                     self.assertIsNone(window._record_start_deadline)
                 finally:
                     window.close()
+
+    def test_body_window_uses_socket_notifier_for_live_udp_source(self):
+        import socket
+        from optusbproj_ubuntu.gui import BodyWindow
+        from wt901.gui_udp import GuiUdpSource
+
+        raw = b"WT5500011381" + bytes(40) + b"\r\n"
+        source = GuiUdpSource(port=0, host="127.0.0.1")
+        with TemporaryDirectory() as directory:
+            window = BodyWindow(source, Path(directory) / "settings.json")
+            window.poll_timer.stop()
+            try:
+                self.assertIsNotNone(window._sock_notifier)
+                self.assertTrue(window._sock_notifier.isEnabled())
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender, patch.object(window, "_render_pose"):
+                    sender.sendto(raw, source.sock.getsockname())
+                    deadline = time.monotonic() + 1.0
+                    while "WT5500011381" not in window.engine.packets and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.002)
+                self.assertIn("WT5500011381", window.engine.packets)
+                self.assertIn("WT5500011381", window.engine.received_at)
+            finally:
+                window.close()
+                self.assertFalse(window._sock_notifier.isEnabled())

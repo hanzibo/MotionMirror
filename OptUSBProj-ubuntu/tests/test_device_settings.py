@@ -15,6 +15,7 @@ sys.path.insert(0, str(PROJECT.parent))
 from PySide6 import QtWidgets
 
 from optusbproj_ubuntu.device_settings import DeviceSettingsDialog, Setting
+from wt901.receive_stats import ReceiveRateTracker
 from wt901.registers import (REG_ACCRANGE, REG_AXIS6, REG_BANDWIDTH,
                              REG_CALSW, REG_GYRORANGE, REG_ORIENT, REG_RATE)
 
@@ -25,9 +26,20 @@ class FakeSource:
         self.writes = []
         self.online = {"WT5500011381": ("10.42.0.174", 0),
                        "WT5500011408": ("10.42.0.82", 0)}
+        self.seen = self.online.copy()
+        self.cadence = ReceiveRateTracker()
 
     def seen_devices(self, max_age=3.0):
-        return self.online
+        return self.seen if max_age == float("inf") else self.online
+
+    def set_receive_period(self, device_id, period_ms):
+        self.cadence.set_outage_period(device_id, period_ms)
+
+    def receive_outages(self, device_id, now):
+        return self.cadence.outages(device_id, now)
+
+    def reset_receive_outages(self, device_id):
+        self.cadence.reset_outages(device_id)
 
     def device_ip(self, device_id, max_age=3.0):
         if device_id not in self.online:
@@ -85,6 +97,31 @@ class DeviceSettingsTests(unittest.TestCase):
         self.dialog.on_replies([("WT5500011381", (1, 0, 0, 0))])
         self.assertIn("未确认", self.dialog.status.text())
         self.assertIsNone(self.dialog.setting)
+
+    def test_offline_device_keeps_history_and_can_reset_after_rate_readback(self):
+        device = self.dialog.device_id
+        self.assertIn("等待读取回传频率", self.dialog.outage_summary.text())
+        self._finish_reads()
+        now = time.monotonic()
+        self.source.cadence.record(device, now - 0.065)
+        self.dialog._show_outages(now)
+        self.assertIn("50 Hz", self.dialog.outage_summary.text())
+        self.assertIn("中断 1 次 · 超期 3 拍", self.dialog.outage_summary.text())
+        self.assertEqual(self.dialog.outage_table.item(0, 1).text(), "尚未恢复")
+        self.source.cadence.record(device, now)
+        self.source.online.pop(device)
+        self.dialog.refresh_devices()
+        self.dialog._show_outages(now)
+        self.assertEqual(self.dialog.device_id, device)
+        self.assertIn("离线", self.dialog.device_combo.currentText())
+        self.assertNotEqual(self.dialog.outage_table.item(0, 1).text(), "尚未恢复")
+        chart = self.dialog.gap_chart
+        self.assertEqual(chart._counts[-1], 1)
+        self.assertFalse(chart.grab().isNull())
+        self.dialog.reset_outages.click()
+        self.assertEqual(self.dialog.outage_table.rowCount(), 0)
+        self.assertEqual(sum(chart._counts), 0)
+        self.assertIn("等待首包", self.dialog.outage_summary.text())
 
     def test_busy_device_cannot_be_switched(self):
         self.dialog.device_combo.setCurrentIndex(2)

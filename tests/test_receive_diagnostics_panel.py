@@ -51,7 +51,8 @@ class ReceivePanelTests(unittest.TestCase):
             self.assertTrue((recorder.path/"summary.md").exists())
             self.assertIn("已保存", self.panel.status.text())
             self.assertEqual(self.source._diagnostic_sinks, [])
-            self.assertIsNone(self.source._kernel_stamp_option)
+            self.assertIsNone(self.source._observer_state)
+            self.assertIsNotNone(self.source._kernel_stamp_option)
         self.assertEqual(len(finished), 2)
 
     def test_auto_stop_uses_recording_duration(self):

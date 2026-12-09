@@ -159,8 +159,20 @@ class BodyWindow(QtWidgets.QMainWindow):
 
         build_body_panel(self, layout)
 
+        self._sock_notifier: QtCore.QSocketNotifier | None = None
+        sock = None if self.replay_mode else getattr(self.source, "sock", None)
+        if sock is not None and hasattr(sock, "fileno"):
+            try:
+                fd = sock.fileno()
+            except (OSError, ValueError):
+                fd = -1
+            if isinstance(fd, int) and fd >= 0:
+                self._sock_notifier = QtCore.QSocketNotifier(
+                    fd, QtCore.QSocketNotifier.Type.Read, self)
+                self._sock_notifier.activated.connect(self._on_socket_ready)
+
         self.poll_timer = QtCore.QTimer(self)
-        self.poll_timer.setInterval(20)
+        self.poll_timer.setInterval(33 if self._sock_notifier is not None else 20)
         self.poll_timer.timeout.connect(self._poll)
         self.poll_timer.start()
         self.stats_timer = QtCore.QTimer(self)
@@ -190,6 +202,9 @@ class BodyWindow(QtWidgets.QMainWindow):
     def _toggle_axes(self, visible: bool) -> None:
         return self._body_view._toggle_axes(visible)
 
+    def _on_socket_ready(self) -> None:
+        self._poll()
+
     def _poll(self) -> None:
         poll_started=time.monotonic()
         from .real_robot_timing import acquisition_poll, acquisition_feed
@@ -198,6 +213,8 @@ class BodyWindow(QtWidgets.QMainWindow):
             timed_packets = (self.source.poll_timed() if hasattr(self.source, 'poll_timed') else
                              [(time.monotonic_ns(), packet) for packet in self.source.poll()])
         except OSError as exc:
+            if self._sock_notifier is not None:
+                self._sock_notifier.setEnabled(False)
             self.poll_timer.stop()
             self.statusBar().showMessage(f"UDP 接收失败：{exc}")
             return
@@ -207,11 +224,11 @@ class BodyWindow(QtWidgets.QMainWindow):
             self._check_calibration_reconnect(packet.device_id, time.monotonic())
             previous_count = self.engine.counts.get(packet.device_id, 0)
             feed_started = time.monotonic()
-            self.engine.feed(packet)
+            self.engine.feed(packet, received_at=received_ns / 1e9)
             acquisition_feed(self,packet,received_ns,feed_started,previous_count=previous_count)
             self._feed_gripper_packet(received_ns, packet)
             if self.calibration_dialog is not None:
-                self.calibration_dialog.on_packet(time.monotonic_ns(), packet)
+                self.calibration_dialog.on_packet(received_ns, packet)
             if self.recorder is not None:
                 try:
                     self.recorder.write(packet)
@@ -637,6 +654,8 @@ class BodyWindow(QtWidgets.QMainWindow):
         if self.scene_robot_dialog is not None and not self.scene_robot_dialog.close():
             event.ignore()
             return
+        if self._sock_notifier is not None:
+            self._sock_notifier.setEnabled(False)
         self.poll_timer.stop()
         self.stats_timer.stop()
         self.zero_countdown_timer.stop()
