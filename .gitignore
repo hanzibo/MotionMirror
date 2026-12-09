@@ -53,3 +53,7 @@ OptUSBProj-ubuntu/assets/mediapipe/*.task
 
 # Large local IMU-RGBD-AprilTag experiment recordings & generated outputs.
 experiments/imu_rgbd_eval/data/
+experiments/imu_rgbd_eval/hardware/
+
+# Local coursework / poster binary exports (not source code).
+experiments/英语作业/
