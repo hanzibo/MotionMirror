@@ -1,12 +1,12 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=动映 Studio · RGB-D 融合工作台
-Name[en_US]=MotionMirror Studio (RGB-D + IMU)
+Name=动映
+Name[en_US]=动映
 Comment=启动动映 Studio：Gemini 336L RGB-D 与 WT901 IMU 融合动捕及重定向工作台
 Exec=/home/hzb/Work/WT901/OptUSBProj-ubuntu/launch_rgbd.sh
 Path=/home/hzb/Work/WT901
-Icon=/home/hzb/Work/WT901/OptUSBProj-ubuntu/assets/wt901-upper-body.svg
+Icon=/home/hzb/Work/WT901/OptUSBProj-ubuntu/assets/motionmirror.svg
 Terminal=false
 Categories=Science;
 Keywords=WT901;IMU;RGBD;Orbbec;Gemini;Capture;
