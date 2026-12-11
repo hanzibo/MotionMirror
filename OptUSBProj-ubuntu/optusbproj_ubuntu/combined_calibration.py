@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation
 from .calibration_reuse import proper
 from .camera_protocol import camera_phases
 from .guided_calibration import fit_guided_arm, neutral_matrices_by_mode, reference_motion_deg
-from .pose import GYRO_TILT
+from .pose import GYRO_TILT, WEARING_CAMERA_MODES
 from .calibration_options import capture_prior_weight
 from .rgbd_fusion import ARM_SEGMENTS, angle_deg, gravity_alignment, load_live_series, visual_direction, unit
 from .visual_wearing import PASS, REVIEW, analyze_wearing, apply_wearing_report
@@ -61,7 +61,10 @@ def imu_wearing(session, *, prior_weight=None, context=None):
         device = guide['devices'][part]
         try:
             neutral_ns = windows['neutral']
-            _, up, rows, _ = load_live_series(session, device, neutral_ns, context=context)
+            mode = manifest.get('algorithm_modes_at_start', {}).get(part, GYRO_TILT)
+            if mode not in WEARING_CAMERA_MODES:
+                raise ValueError('联合穿戴标定需使用陀螺＋加计或 VQF')
+            _, up, rows, _ = load_live_series(session, device, neutral_ns, context=context, mode=mode)
             aligned = gravity_alignment(up, [0, 0, 1]);samples = {step: [] for step in PHASES}
             reference_samples = {step: [] for step in PHASES}
             torso = manifest['assignments_at_start'].get('torso')
@@ -77,15 +80,17 @@ def imu_wearing(session, *, prior_weight=None, context=None):
                     sample['orientation_by_mode'] = row['orientation_by_mode']
                     if row['device_id'] == device:
                         if row['epoch'] != rows[0]['epoch']:raise ValueError('积分参考系变化')
-                        sample['orientation_mode'] = GYRO_TILT
-                        sample['orientation_matrix'] = (aligned@np.asarray(row['orientation_by_mode'][GYRO_TILT])).tolist()
+                        if mode not in row['orientation_by_mode']:
+                            continue
+                        sample['orientation_mode'] = mode
+                        sample['orientation_matrix'] = (aligned @ np.asarray(row['orientation_by_mode'][mode])).tolist()
                         samples[step].append(sample)
                     else:reference_samples[step].append(sample)
             result = fit_guided_arm(part, device, samples, tuple(manifest['axis_mappings_at_start'][part]), prior_weight=prior_weight)
             entry = asdict(result)
             paired = {m: n.tolist() for m,n in neutral_matrices_by_mode(samples['neutral']).items()}
-            if GYRO_TILT not in paired:raise ValueError('缺少原始陀螺中立基准')
-            entry.update(neutral_matrix=paired[GYRO_TILT], neutral_matrices_by_mode=paired,
+            if mode not in paired:raise ValueError('缺少采样算法的同步中立位')
+            entry.update(attitude_mode=mode, neutral_matrix=paired[mode], neutral_matrices_by_mode=paired,
                          reference_epoch=rows[0]['epoch'], up_world=up.tolist())
             if torso and all(reference_samples.values()):
                 motions = reference_motion_deg(reference_samples);entry['torso_motion_deg'] = motions
@@ -370,7 +375,7 @@ def apply_joint(owner, report, wearing_parts, camera_parts, *, review_acknowledg
     epoch = getattr(owner.camera_worker,'capture_epoch',None)
     if epoch is None or any(r.get('camera_epoch') != epoch for r in (wearing,camera)):raise ValueError('相机会话已变化')
     for part in parts:
-        if part not in ARM_SEGMENTS or owner.engine.algorithm_modes[part] != GYRO_TILT:raise ValueError('参与部位须使用陀螺＋加计')
+        if part not in ARM_SEGMENTS or owner.engine.algorithm_modes[part] not in WEARING_CAMERA_MODES:raise ValueError('参与部位须使用陀螺＋加计或 VQF')
         if not owner.engine.is_live(owner.engine.assignments[part],max_age=2):raise ValueError('参与设备不在线')
     camera_selected = deepcopy(camera);camera_selected['parts'] = {p:camera['parts'][p] for p in camera_parts}
     if any(not d.get('accepted') for d in camera_selected['parts'].values()):raise ValueError('不能应用未通过的相机结果')
@@ -384,9 +389,18 @@ def apply_joint(owner, report, wearing_parts, camera_parts, *, review_acknowledg
                 data = wearing['parts'][part];device = data['device_id']
                 if not data.get('accepted') or engine.assignments[part] != device or engine.epochs.get(device) != data.get('reference_epoch'):
                     raise ValueError('穿戴结果未通过或设备/参考系已变化')
-                estimator = engine._tilt_filters.get(device)
-                if estimator is None or estimator.neutral_up is None or angle_deg(estimator.neutral_up,data['up_world']) > 5:raise ValueError('穿戴重力参考不一致')
-                engine.apply_calibration(part,device,proper(data['basis_matrix']),proper(data['neutral_matrix']),data['neutral_matrices_by_mode'])
+                mode = data.get('attitude_mode', GYRO_TILT)
+                if mode not in WEARING_CAMERA_MODES or engine.algorithm_modes[part] != mode:
+                    raise ValueError('姿态算法与穿戴标定采样时不一致')
+                up = engine.up_for_mode(device, mode)
+                if up is None or angle_deg(up, data['up_world']) > 5:
+                    raise ValueError('穿戴重力参考不一致')
+                neutral = proper(data['neutral_matrix'])
+                paired = data['neutral_matrices_by_mode']
+                if mode not in paired or not np.allclose(proper(paired[mode]), neutral, atol=1e-6):
+                    raise ValueError('中立姿态与标定算法的同步中立位不一致')
+                engine.apply_calibration(part, device, proper(data['basis_matrix']), neutral, paired,
+                    reference_mode=mode, reference_epoch=data['reference_epoch'])
     from .live_rgbd_fusion import LiveRGBDFusion
     trial = deepcopy(owner.engine);install_wearing(trial)
     trial_fusion = LiveRGBDFusion(trial);trial_fusion.max_offset_deg = owner.live_fusion.max_offset_deg

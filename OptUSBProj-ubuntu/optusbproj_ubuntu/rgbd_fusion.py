@@ -16,6 +16,7 @@ from scipy.spatial.transform import Rotation
 from wt901_viz.so3_filter import AdaptiveTiltFilter
 from wt901_viz.yaw_guard import PacketClock
 from .fusion_sync import OrientationSeries
+from .pose import GYRO_TILT, VQF
 
 SEGMENTS = {"right_upper_arm": (1, 3), "right_forearm": (3, 5)}
 # Both arms share direction observations. SEGMENTS is the legacy right-only
@@ -189,7 +190,8 @@ class HeadingCorrector:
 
 
 def load_six_axis(path: Path, device_id: str, *, neutral_ns=None):
-    clock, estimator = PacketClock(), AdaptiveTiltFilter()
+    clock = PacketClock(max_gap_s=None, skip_resync=True)
+    estimator = AdaptiveTiltFilter()
     times, matrices, samples = [], [], []
     measurements = []
     with (path/'imu.csv').open() as stream:
@@ -199,6 +201,8 @@ def load_six_axis(path: Path, device_id: str, *, neutral_ns=None):
             packet = SimpleNamespace(**{name: float(row[name]) for name in
                                       ('hour','minute','second','millisecond')})
             elapsed = clock.elapsed(packet)
+            if elapsed is None:
+                continue
             result = estimator.update(elapsed,
                                       tuple(float(row['gyro_'+a]) for a in 'xyz'),
                                       tuple(float(row['acc_'+a]) for a in 'xyz'))
@@ -264,30 +268,40 @@ def visual_direction(row, part, expected_length=None):
     return unit(d), "视觉可用"
 
 
-def load_live_series(path,device_id,neutral_ns, *, context=None):
+def load_live_series(path,device_id,neutral_ns, *, context=None, mode=GYRO_TILT):
     from copy import deepcopy
     from .analysis_context import AnalysisContext, MemoizedOrientationSeries
     context = context or AnalysisContext(path)
     context.check_session(path)
-    key = (device_id, tuple(neutral_ns))
+    key = (device_id, tuple(neutral_ns), mode)
     if key not in context.live_series:
-        series, up, samples, bootstrap = _load_live_series(path,device_id,neutral_ns,context)
+        series, up, samples, bootstrap = _load_live_series(device_id, neutral_ns, context, mode)
         context.live_series[key] = MemoizedOrientationSeries(series), up, samples, bootstrap
     series, up, samples, bootstrap = context.live_series[key]
     return series, up.copy(), deepcopy(samples), deepcopy(bootstrap)
 
 
-def _load_live_series(path,device_id,neutral_ns,context):
-    rows=context.runtime_for(device_id)
-    rows=[r for r in rows if r['device_id']==device_id and 'gyro_tilt' in r['orientation_by_mode']]
-    if len(rows)<50:raise ValueError('实时姿态记录不足，请重新进行相机引导标定')
-    if len({r['epoch'] for r in rows})!=1:raise ValueError('积分参考系在录制中改变，请重录')
-    times=np.array([r['host_recv_mono_ns'] for r in rows])
-    matrices=np.array([r['orientation_by_mode']['gyro_tilt'] for r in rows])
-    prefix=[r for r in rows if neutral_ns[0]<=r['host_recv_mono_ns']<=neutral_ns[1]]
-    ups=[r['up_world'] for r in prefix if r['up_world'] is not None]
-    bootstrap={'method':'live integrator gravity reference'}
-    locked=context.guide.get('gravity_reference',{}).get(device_id)
+def _load_live_series(device_id, neutral_ns, context, mode):
+    runtime = context.runtime_for(device_id)
+    if len({row['epoch'] for row in runtime}) > 1:
+        raise ValueError('积分参考系在录制中改变，请重录')
+    rows = [row for row in runtime if mode in row['orientation_by_mode']]
+    if len(rows) < 50:
+        raise ValueError(f'{mode} 实时姿态记录不足，请重新标定')
+    times = np.array([row['host_recv_mono_ns'] for row in rows])
+    matrices = np.array([row['orientation_by_mode'][mode] for row in rows])
+    prefix = [row for row in rows if neutral_ns[0] <= row['host_recv_mono_ns'] <= neutral_ns[1]]
+    if mode == VQF:
+        ups = [up for row in prefix
+               if (up := row.get('up_world_by_mode', {}).get(VQF)) is not None]
+        if not ups:
+            raise ValueError('VQF 中立窗口缺少该后端的重力参考，请重新标定')
+        bootstrap = {'method': 'live VQF gravity reference'}
+        locked = None
+    else:
+        ups = [row['up_world'] for row in prefix if row['up_world'] is not None]
+        bootstrap = {'method': 'live integrator gravity reference'}
+        locked = context.guide.get('gravity_reference', {}).get(device_id)
     if locked is not None:
         if locked['epoch']!=rows[0]['epoch']:raise ValueError('锁定重力参考与实时积分参考系不一致，请重录')
         up=unit(locked['up_world'])

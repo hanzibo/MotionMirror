@@ -14,6 +14,7 @@ from .fusion_recording import FusionSessionRecorder
 from .guided_calibration import (
     ARM_PARTS, HAND_PARTS, CALIBRATABLE_PARTS, STEPS, fit_guided_arm, fit_guided_torso)
 from .skeleton import PART_BY_KEY, PARTS
+from .pose import MODE_LABELS
 from .wearing_protocol import (_attach_orientation_streams, STEP_LABELS, TORSO_STEP_LABELS,
     LEFT_WRIST_STEP_LABELS, RIGHT_WRIST_STEP_LABELS, BILATERAL_STEP_LABELS, bilateral_quality_notes)
 from .wearing_workflow import GuidedWearingWorkflow
@@ -242,7 +243,8 @@ class GuidedCalibrationDialog(QtWidgets.QDialog):
                 self.orientation, self.algorithm = values[:2]
                 orientation = {0: "水平", 1: "垂直"}.get(self.orientation, "未知")
                 algorithm = {0: "9 轴", 1: "6 轴"}.get(self.algorithm, "未知")
-                self.device_status.setText(f"{device_id} · {orientation}安装 · {algorithm}算法")
+                mode = MODE_LABELS[self.host.engine.algorithm_modes[self.part]]
+                self.device_status.setText(f"{device_id} · {orientation}安装 · 固件{algorithm} · 穿戴拟合 {mode}")
 
     def start(self) -> None:
         return self._workflow.start()
@@ -269,15 +271,20 @@ class GuidedCalibrationDialog(QtWidgets.QDialog):
             from .fusion_gui import FusionWindow
             from .fusion_replay import FusionSessionReplay
 
+            candidates = [json.loads(path.read_text(encoding="utf-8"))
+                          for path in result_paths]
+            modes = dict(self.host.engine.algorithm_modes)
+            for candidate in candidates:
+                if mode := candidate.get("attitude_mode"):
+                    modes[candidate["part"]] = mode
             source = FusionSessionReplay(result_paths[0].parent)
             try:
                 window = FusionWindow(
                     source, self.host.settings_path,
                     dict(self.host.engine.assignments),
                     dict(self.host.engine.axis_mappings),
-                    algorithm_modes=dict(self.host.engine.algorithm_modes),
-                    calibration_candidates=[json.loads(path.read_text(encoding="utf-8"))
-                                            for path in result_paths],
+                    algorithm_modes=modes,
+                    calibration_candidates=candidates,
                     comparison_shared_calibrations=self.shared_calibrations,
                     manual_mapping_source="标定时快照")
             except Exception:
@@ -403,7 +410,8 @@ class BilateralCalibrationDialog(GuidedCalibrationDialog):
                 else:
                     orientation = {0: "水平", 1: "垂直"}.get(check[0], "未知")
                     algorithm = {0: "9 轴", 1: "6 轴"}.get(check[1], "未知")
-                    state = f"{device_id} · {orientation}安装 · {algorithm}算法"
+                    mode = MODE_LABELS[self.host.engine.algorithm_modes[key]]
+                    state = f"{device_id} · {orientation}安装 · 固件{algorithm} · 穿戴拟合 {mode}"
             lines.append(f"{label}：{state}")
         self.device_status.setText("\n".join(lines))
 

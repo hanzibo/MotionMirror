@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -24,6 +25,7 @@ from optusbproj_ubuntu.calibration_gui import (BilateralCalibrationDialog,
                                                 bilateral_quality_notes)
 from optusbproj_ubuntu.fusion_recording import FusionSessionRecorder
 from optusbproj_ubuntu.axis_mapping import mapping_matrix
+from optusbproj_ubuntu.pose import MAHONY, VENDOR_RPY
 
 
 class FakeSource:
@@ -53,6 +55,14 @@ class GuidedGuiTests(TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    @staticmethod
+    def _deliver_packet(window, dialog, packet):
+        tick = 20 * window.engine.counts.get(packet.device_id, 0)
+        packet.second, packet.millisecond = divmod(tick, 1000)
+        received_ns = time.monotonic_ns()
+        window.engine.feed(packet, received_at=received_ns / 1e9)
+        dialog.on_packet(received_ns, packet)
 
     def test_wizard_refreshes_newly_assigned_forearm_on_reopen(self):
         with TemporaryDirectory() as directory:
@@ -137,14 +147,27 @@ class GuidedGuiTests(TestCase):
                         dialog.deadline = time.monotonic() - 0.01
                         dialog._tick()
                         for _ in range(35):
-                            dialog.on_packet(time.monotonic_ns(),
-                                             packet("WT_HAND", hand_pose))
+                            self._deliver_packet(window, dialog, packet("WT_HAND", hand_pose))
                         dialog.deadline = time.monotonic() - 0.01
                         dialog._tick()
                 self.assertEqual(dialog.result.status, "通过")
                 self.assertEqual(dialog.shared_calibrations, [])
+                report = json.loads(dialog.result_path.read_text())
+                self.assertEqual(report["reference_epoch"], window.engine.epochs["WT_HAND"])
+                self.assertEqual(report["attitude_mode"], VENDOR_RPY)
+                with dialog.result_path.with_name("runtime_pose.jsonl").open() as stream:
+                    sample = json.loads(next(stream))
+                self.assertEqual(sample["epoch"], report["reference_epoch"])
+                self.assertIn(VENDOR_RPY, sample["orientation_by_mode"])
+                window.engine.set_algorithm_mode(hand, MAHONY)
+                with patch.object(dialog._workflow, "warn") as warning:
+                    dialog.apply()
+                self.assertIn("姿态算法", warning.call_args.args[1])
+                self.assertNotIn(hand, window.engine.continuous_basis)
                 dialog.preview()
                 self.assertIsNotNone(dialog.preview_window)
+                self.assertEqual(dialog.preview_window.candidate_engine.algorithm_modes[hand], VENDOR_RPY)
+                window.engine.set_algorithm_mode(hand, VENDOR_RPY)
                 np.testing.assert_allclose(
                     dialog.preview_window.engine.neutral["WT_HAND"],
                     dialog.preview_window.candidate_engine.neutral["WT_HAND"])
@@ -215,8 +238,7 @@ class GuidedGuiTests(TestCase):
                                     side = 80 if key.startswith("left_") else -80
                                     target = Rotation.from_euler(
                                         "x", side, degrees=True).as_matrix()
-                                dialog.on_packet(time.monotonic_ns(),
-                                                 make_packet(device_id, target))
+                                self._deliver_packet(window, dialog, make_packet(device_id, target))
                         dialog.deadline = time.monotonic() - 0.01
                         dialog._tick()
                 self.assertEqual(dialog.phase, "done")
@@ -386,7 +408,7 @@ class GuidedGuiTests(TestCase):
                         dialog._tick()  # enter static hold
                         self.assertEqual(dialog.phase, "hold")
                         for _ in range(35):
-                            dialog.on_packet(time.monotonic_ns(), make_packet(target))
+                            self._deliver_packet(window, dialog, make_packet(target))
                         dialog.deadline = time.monotonic() - 0.01
                         dialog._tick()  # finish this step
                 self.assertEqual(dialog.phase, "done")

@@ -33,6 +33,7 @@ MAHONY = "mahony"
 VQF = "vqf"
 MADGWICK = "madgwick"
 SIX_AXIS_MODES = (GYRO_TILT, MAHONY, VQF, MADGWICK)
+WEARING_CAMERA_MODES = (GYRO_TILT, VQF)
 ORIENTATION_MODES = (VENDOR_RPY, GYRO_TILT, GYRO_RGBD, MAHONY, VQF, MADGWICK)
 MODE_LABELS = {VENDOR_RPY:"厂商 R/P/Y", GYRO_TILT:"陀螺＋加计", GYRO_RGBD:"陀螺＋加计＋RGB-D",
                MAHONY:"Mahony 六轴", VQF:"VQF 六轴", MADGWICK:"Madgwick 六轴"}
@@ -56,7 +57,6 @@ class PoseEngine:
         self.mode_neutral: dict[str, dict[str, np.ndarray]] = {}
         self._tilt_filters: dict[str, AdaptiveTiltFilter] = {}
         self._alternative_filters = {}
-        self._alternative_clocks = {}
         self._sampling_periods = {}
         self._device_clocks: dict[str, PacketClock] = {}
         self.epochs = {}
@@ -137,6 +137,8 @@ class PoseEngine:
             'static': estimator is not None and estimator.static_samples > 0,
             'static_seconds': 0.0 if estimator is None else estimator.static_duration_s,
             'bias_hold_seconds': 0.8 if estimator is None else estimator.bias_hold_s,
+            'gap_count': 0 if estimator is None else estimator.gap_count,
+            'last_gap_s': None if estimator is None else estimator.last_gap_s,
         }
 
     def calibration_orientation_for(self, device_id: str,
@@ -210,7 +212,6 @@ class PoseEngine:
         self.current.pop(device_id, None)
         self._tilt_filters.pop(device_id, None)
         self._alternative_filters.pop(device_id, None)
-        self._alternative_clocks.pop(device_id, None)
         self._device_clocks.pop(device_id, None)
 
     def set_neutral_for_mode(self, device_id: str, mode: str,
@@ -248,16 +249,29 @@ class PoseEngine:
 
     def apply_calibration(self, key: str, device_id: str, basis: np.ndarray,
                           neutral: np.ndarray,
-                          paired_neutrals: dict[str, np.ndarray] | None = None) -> None:
+                          paired_neutrals: dict[str, np.ndarray] | None = None, *,
+                          reference_mode: str | None = None,
+                          reference_epoch: str | None = None) -> None:
         """Atomically activate a fit together with the neutral frame it used."""
         if self.assignments.get(key) != device_id or not device_id:
             raise ValueError("标定的设备 ID 与当前部位分配不一致")
+        mode = self.algorithm_modes[key]
+        if reference_mode is not None or reference_epoch is not None:
+            if reference_mode != mode:
+                raise ValueError("姿态算法与标定采样时不一致，请切回采样算法或重新标定")
+            if not reference_epoch or self.epochs.get(device_id) != reference_epoch:
+                raise ValueError("设备的姿态参考系已变化，请重新标定")
+        if (paired_neutrals is not None or reference_mode is not None) and (
+                mode not in (paired_neutrals or {})):
+            raise ValueError("缺少当前算法的同步中立位，请重新标定")
         reference = np.asarray(neutral, dtype=float)
         if (reference.shape != (3, 3) or not np.isfinite(reference).all() or
                 not np.allclose(reference.T @ reference, np.eye(3), atol=1e-3) or
                 not np.isclose(np.linalg.det(reference), 1.0, atol=1e-3)):
             raise ValueError("标定中立位不是有效旋转矩阵")
-        validated = {self.algorithm_modes[key]: reference.copy()}
+        # Callers without paired data must explicitly supply a neutral already
+        # expressed in the active backend's reference frame.
+        validated = {mode: reference.copy()} if paired_neutrals is None else {}
         for paired_mode, paired in (paired_neutrals or {}).items():
             if paired_mode not in ORIENTATION_MODES:
                 raise ValueError(f"无效姿态算法：{paired_mode}")
@@ -275,6 +289,7 @@ class PoseEngine:
         self.mode_neutral[device_id] = validated
         self.calibration_references[key] = dict(device_id=device_id,epoch=self.epochs.get(device_id),
             basis=self.continuous_basis[key].tolist(),source='wearing_calibration',
+            reference_mode=mode,
             neutral_by_mode={m:n.tolist() for m,n in validated.items()})
         self._sync_active(device_id)
 
@@ -360,12 +375,10 @@ class PoseEngine:
                 "hour", "minute", "second", "millisecond",
                 "gyro_x", "gyro_y", "gyro_z", "acc_x", "acc_y", "acc_z")):
             estimator = self._tilt_filters.setdefault(device_id, AdaptiveTiltFilter())
-            clock = self._device_clocks.setdefault(device_id, PacketClock(skip_resync=True))
-            stamp = clock.elapsed(packet)
-            alternative_clock = self._alternative_clocks.setdefault(
+            clock = self._device_clocks.setdefault(
                 device_id, PacketClock(max_gap_s=None, skip_resync=True))
-            alternative_stamp = alternative_clock.elapsed(packet)
-            if stamp is None or alternative_stamp is None:
+            stamp = clock.elapsed(packet)
+            if stamp is None:
                 return
             gyro = (packet.gyro_x, packet.gyro_y, packet.gyro_z)
             acc = (packet.acc_x, packet.acc_y, packet.acc_z)
@@ -378,9 +391,8 @@ class PoseEngine:
                 if vqf_available():
                     alternatives[VQF] = VQFBackend(self._sampling_periods.get(device_id))
                 self._alternative_filters[device_id] = alternatives
-            # Let new backends see true gaps while keeping the legacy clock.
             for mode, backend in alternatives.items():
-                rotation = backend.update(alternative_stamp, gyro, acc)
+                rotation = backend.update(stamp, gyro, acc)
                 if backend.up is not None:
                     currents[mode] = rotation
         currents[VENDOR_RPY] = orientation

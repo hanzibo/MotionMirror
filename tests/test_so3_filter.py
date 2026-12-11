@@ -36,6 +36,21 @@ class SO3FilterTests(unittest.TestCase):
         self.assertLess(np.linalg.norm(pose.rotation.T @ (0, 0, 1) - (0, 0, 1)), .01)
         self.assertLess(pose.health.distance_to_so3, 1e-8)
 
+    def test_gap_preserves_reference_and_does_not_credit_missing_stillness(self):
+        filter_ = AdaptiveTiltFilter()
+        for tick in range(51):
+            before = filter_.update(tick * .02, (0, 0, .2), (1, 0, 0))
+        up_before = filter_.neutral_up.copy()
+        after = filter_.update(1.8, (0, 0, .7), (1, 0, 0))
+        np.testing.assert_array_equal(after.rotation, before.rotation)
+        np.testing.assert_array_equal(filter_.neutral_up, up_before)
+        self.assertTrue(after.bias_ready)
+        self.assertEqual(after.gyro_bias_dps, before.gyro_bias_dps)
+        self.assertFalse(after.static)
+        self.assertEqual(filter_.static_duration_s, 0)
+        filter_.update(1.82, (0, 0, .7), (1, 0, 0))
+        self.assertAlmostEqual(filter_.static_duration_s, .02)
+
     def test_arbitrary_initial_mount_is_not_forced_to_world_z(self):
         filter_ = AdaptiveTiltFilter()
         for i in range(151):

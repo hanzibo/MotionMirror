@@ -1,23 +1,42 @@
 """Wearing-protocol labels, orientation capture and advisory checks (no Qt)."""
 from __future__ import annotations
-from .pose import PoseEngine
+from .pose import GYRO_RGBD, GYRO_TILT, VENDOR_RPY, PoseEngine
 
-def _attach_orientation_streams(engine: PoseEngine, packet: object,
-                                row: dict) -> None:
+def _attach_orientation_streams(engine: PoseEngine, packet: object, row: dict) -> bool:
     device_id = packet.device_id
-    if engine.packets.get(device_id) is not packet:
-        return
-    by_mode = {mode: matrix.tolist() for mode, matrix in
-               engine.mode_current.get(device_id, {}).items()}
-    row["orientation_by_mode"] = by_mode
+    epoch = engine.epochs.get(device_id)
+    if engine.packets.get(device_id) is not packet or not epoch:
+        return False
     part = next((key for key, assigned in engine.assignments.items()
                  if assigned == device_id), None)
-    mode = engine.algorithm_modes[part] if part is not None else "vendor_rpy"
+    mode = engine.algorithm_modes[part] if part is not None else VENDOR_RPY
+    # RGB-D yaw correction changes during the holds. Use the fixed raw gyro
+    # gauge when it is only an advisory reference (e.g. the torso).
+    fit_mode = mode if mode != GYRO_RGBD else GYRO_TILT
+    aligned = engine.calibration_orientation_for(device_id, fit_mode)
+    if aligned is None:
+        return False
+    row["reference_epoch"] = epoch
     row["orientation_mode"] = mode
-    if mode in by_mode:
-        aligned = engine.calibration_orientation_for(device_id, mode)
-        if aligned is not None:
-            row["orientation_matrix"] = aligned.tolist()
+    row["orientation_matrix"] = aligned.tolist()
+    row["orientation_by_mode"] = {
+        mode: matrix.tolist() for mode, matrix in
+        engine.mode_current.get(device_id, {}).items() if mode != GYRO_RGBD
+    }
+    return True
+
+
+def guided_capture_reference(samples: dict[str, list[dict]]) -> dict[str, str]:
+    references = {(row.get("orientation_mode"), row.get("reference_epoch"))
+                  for rows in samples.values() for row in rows}
+    if len(references) != 1:
+        raise ValueError("标定采样的姿态算法或设备参考系不一致，请重新标定")
+    mode, epoch = references.pop()
+    if not mode or not epoch:
+        raise ValueError("标定缺少姿态算法或设备参考系，请重新标定")
+    if mode == GYRO_RGBD:
+        raise ValueError("穿戴标定需要固定姿态参考系，请切换至陀螺＋加计后重录")
+    return {"reference_mode": mode, "reference_epoch": epoch}
 
 
 STEP_LABELS = {

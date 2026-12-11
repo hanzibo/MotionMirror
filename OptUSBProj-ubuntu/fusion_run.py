@@ -125,7 +125,7 @@ def main() -> int:
     apply_studio_theme(app)
     try:
         source = (FusionSessionReplay(args.replay, speed=args.speed)
-                  if args.replay else GuiUdpSource(args.listen_port, args.listen_ip))
+                  if args.replay else GuiUdpSource(args.listen_port, args.listen_ip, detect_ranges=True))
     except (OSError, ValueError, KeyError) as exc:
         parser.exit(1, f"无法打开融合数据源：{exc}\n"
                       "实时模式请关闭其他占用 UDP 1399 的程序。\n")

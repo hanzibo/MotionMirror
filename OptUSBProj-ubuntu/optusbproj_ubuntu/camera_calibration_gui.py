@@ -8,6 +8,7 @@ import uuid
 from PySide6 import QtCore, QtWidgets
 from .camera_protocol import OBLIQUE_PROTOCOL, add_oblique_steps
 from .rgbd_fusion import visual_direction
+from .pose import GYRO_TILT, VQF
 
 CAPTURE_SCOPES = {
     'right': ('right_upper_arm', 'right_forearm'),
@@ -43,6 +44,7 @@ def calibration_steps(preparation, hold, neutral, validation, scope='right'):
 
 
 class CameraCalibrationDialog(QtWidgets.QDialog):
+    capture_attitude_modes = (GYRO_TILT,)
     def __init__(self, owner):
         super().__init__(owner,QtCore.Qt.WindowType.Window)
         self.owner=owner
@@ -51,7 +53,7 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         self.state='idle';self.recording_path=None;self.analysis_path=None
         self.steps=[];self.events=[];self.index=0;self.deadline=0.;self.started_ns=None
         self.devices={};self.process=None;self.log=''
-        self.gravity_reference={};self.reference_epochs={}
+        self.gravity_reference={};self.reference_epochs={};self.reference_modes={}
         from .ui_readability import scrollable_layout
         layout=scrollable_layout(self)
         note=QtWidgets.QLabel('支持左右上臂/前臂，同一轮双臂动作独立拟合四份相机标定。相机移动或重新穿戴后重做；固定相机和绑带，不发送设备清零指令，不覆盖穿戴轴映射，也不自动启动机器人。')
@@ -163,7 +165,12 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
             device=o.engine.assignments.get(part)
             if not device or not o.engine.is_live(device,max_age=1):return f'{part} 未分配在线设备；请检查电源、热点和部位分配。'
             modes=getattr(o.engine,'algorithm_modes',{})
-            if modes and modes.get(part)!='gyro_tilt':return f'{part} 请先选择“陀螺＋加计”，不要用视觉纠偏流拟合。'
+            mode = modes.get(part, GYRO_TILT)
+            if mode not in self.capture_attitude_modes:
+                available = '陀螺＋加计或 VQF' if VQF in self.capture_attitude_modes else '陀螺＋加计'
+                return f'{part} 请先选择“{available}”，不要用视觉纠偏流拟合。'
+            if mode == VQF and o.engine.up_for_mode(device, VQF) is None:
+                return f'{part} 的 VQF 尚未就绪，请保持设备在线并静止片刻。'
         if len({o.engine.assignments[p] for p in self.capture_parts()})!=len(self.capture_parts()):return '参与部位须使用不同设备。'
         robot=getattr(o,'x1_preview_dialog',None)
         if robot is not None and robot.sender is not None:return '请先停止X1随动，再执行相机标定。'
@@ -190,6 +197,8 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
         self.devices={k:self.owner.engine.assignments[k] for k in self.capture_parts()}
         self.capture_scope=self.scope_combo.currentData()
         self.reference_epochs={d:getattr(self.owner.engine,'epochs',{}).get(d) for d in self.devices.values()}
+        modes = getattr(self.owner.engine, 'algorithm_modes', {})
+        self.reference_modes = {p: modes.get(p, GYRO_TILT) for p in self.devices}
         self.capture_camera_epoch=getattr(getattr(self.owner,'camera_worker',None),'capture_epoch',None)
         self.capture_vision_epoch=getattr(self.owner,'vision_epoch',None)
         self.capture_vision_config=getattr(self.owner,'vision_metadata',None)
@@ -215,7 +224,8 @@ class CameraCalibrationDialog(QtWidgets.QDialog):
             if getattr(self.owner.engine,'epochs',{}).get(device)!=self.reference_epochs.get(device):return f'{device} 积分参考系发生变化，请重录。'
             if not self.owner.engine.is_live(device,max_age=2):return f'{device} 超过2秒没有数据，本轮已停止。'
             modes=getattr(self.owner.engine,'algorithm_modes',{})
-            if modes and modes.get(part)!='gyro_tilt':return f'{part} 姿态算法变化，请重录。'
+            if modes.get(part, GYRO_TILT) != self.reference_modes.get(part, GYRO_TILT):
+                return f'{part} 姿态算法变化，请重录。'
         if self.owner.last_rgbd_observation is None or time.monotonic_ns()-self.owner.last_rgbd_observation.captured_mono_ns>2e9:return 'RGB-D 数据中断，本轮已停止。'
         if not self.owner.rgbd_pose_enabled.isChecked():return '三维观测已关闭，本轮已停止。'
         estimate = self.owner.last_pose_estimate

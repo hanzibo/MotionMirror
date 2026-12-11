@@ -9,7 +9,8 @@ from dataclasses import asdict, replace
 import json
 import numpy as np
 from .guided_calibration import HAND_PARTS, reference_motion_deg, neutral_matrices_by_mode
-from .wearing_protocol import (_attach_orientation_streams, STEP_LABELS, TORSO_STEP_LABELS,
+from .pose import GYRO_RGBD, VQF
+from .wearing_protocol import (_attach_orientation_streams, guided_capture_reference, STEP_LABELS, TORSO_STEP_LABELS,
     LEFT_WRIST_STEP_LABELS, RIGHT_WRIST_STEP_LABELS)
 
 
@@ -34,8 +35,15 @@ class GuidedWearingWorkflow:
         if dialog.host.engine.assignments.get(dialog.part) != dialog.device_id:
             dialog.progress.setText("设备分配已改变；请重新打开标定窗口")
             return
+        if dialog.host.engine.algorithm_modes[dialog.part] == GYRO_RGBD:
+            dialog.progress.setText("穿戴标定需要固定参考系，请先切换至陀螺＋加计")
+            return
         if not dialog.host.engine.is_live(dialog.device_id):
             dialog.progress.setText("设备未在实时回传；请先检查热点连接")
+            return
+        if (dialog.host.engine.algorithm_modes[dialog.part] == VQF and
+                dialog.host.engine.up_for_mode(dialog.device_id, VQF) is None):
+            dialog.progress.setText("VQF 尚未就绪，请保持设备在线并静止片刻")
             return
         if dialog.orientation not in (0, 1) or dialog.algorithm not in (0, 1):
             dialog.progress.setText("未读到安装方向与算法；请点击‘重新读取’")
@@ -87,8 +95,12 @@ class GuidedWearingWorkflow:
         dialog = self.dialog
         if dialog.recorder is None:
             return
+        engine = dialog.host.engine
         try:
-            dialog.recorder.write_imu(received_ns, packet)
+            # Keep the original estimator frame for neutral/candidate replay.
+            runtime = (engine.runtime_snapshot(packet.device_id, received_ns)
+                       if engine.packets.get(packet.device_id) is packet else None)
+            dialog.recorder.write_imu(received_ns, packet, runtime)
         except (OSError, RuntimeError) as exc:
             dialog.abort(f"录制中断：{exc}")
             return
@@ -100,7 +112,8 @@ class GuidedWearingWorkflow:
                 "gyro_z": packet.gyro_z,
                 "acc_x": packet.acc_x, "acc_y": packet.acc_y,
                 "acc_z": packet.acc_z}
-            _attach_orientation_streams(dialog.host.engine, packet, row)
+            if not _attach_orientation_streams(engine, packet, row):
+                return
             step = dialog.steps[dialog.index]
             dialog.context_samples[step].setdefault(packet.device_id, []).append(row)
             if packet.device_id == dialog.device_id:
@@ -194,6 +207,10 @@ class GuidedWearingWorkflow:
         try:
             recorder.close()
             dialog._save_events(recorder.path, "recorded")
+            reference = guided_capture_reference(dialog.samples)
+            paired = neutral_matrices_by_mode(dialog.samples["neutral"])
+            if reference["reference_mode"] not in paired:
+                raise ValueError("缺少采样算法的同步中立位，请重新标定")
             mapping = dialog.host.engine.axis_mappings[dialog.part]
             result = (self.fit_torso(dialog.device_id, dialog.samples, mapping, prior_weight=dialog.capture_prior_weight)
                       if dialog.part == "torso" else
@@ -215,10 +232,11 @@ class GuidedWearingWorkflow:
                             f" {max(motions.values()):.1f}°；请固定身体基准后重录"])
             dialog.result = result
             payload = asdict(result)
-            payload["attitude_mode"] = dialog.host.engine.algorithm_modes[dialog.part]
+            payload["attitude_mode"] = reference["reference_mode"]
+            payload["reference_epoch"] = reference["reference_epoch"]
             payload["neutral_matrices_by_mode"] = {
                 mode: matrix.tolist() for mode, matrix in
-                neutral_matrices_by_mode(dialog.samples["neutral"]).items()}
+                paired.items()}
             payload.update({"format": "wt901-guided-calibration-v1",
                             "method": ("torso_axis" if dialog.part == "torso" else
                                        "hand_bone_v1" if dialog.part in HAND_PARTS
@@ -289,7 +307,8 @@ class GuidedWearingWorkflow:
             dialog.host.engine.apply_calibration(
                 result.part, result.device_id, np.asarray(result.basis_matrix),
                 np.asarray(result.neutral_matrix),
-                paired_neutrals=neutral_matrices_by_mode(dialog.samples["neutral"]))
+                paired_neutrals=neutral_matrices_by_mode(dialog.samples["neutral"]),
+                **guided_capture_reference(dialog.samples))
         except ValueError as exc:
             self.warn( "无法应用", str(exc))
             return

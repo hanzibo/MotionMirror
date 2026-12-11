@@ -52,7 +52,7 @@ def main() -> int:
     apply_studio_theme(app)
     try:
         source = (ReplaySource(args.replay) if args.replay else
-                  GuiUdpSource(port=args.listen_port, host=args.listen_ip))
+                  GuiUdpSource(port=args.listen_port, host=args.listen_ip, detect_ranges=True))
     except (OSError, ValueError) as exc:
         parser.exit(1, f"无法打开数据源：{exc}\n"
                       "实时模式请先关闭手腕控制台或其他占用 UDP 端口的程序。\n")

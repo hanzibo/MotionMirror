@@ -77,6 +77,8 @@ class AdaptiveTiltFilter:
     a neutral pose and remain still briefly to acquire a gyro bias.
     """
 
+    MAX_GAP_S = 0.2
+
     def __init__(self, gravity_gain_per_s: float = 0.8,
                  bias_hold_s: float = 0.8,
                  projection_threshold: float = 1e-8) -> None:
@@ -96,6 +98,8 @@ class AdaptiveTiltFilter:
         self.static_rate_sum = np.zeros(3)
         self.static_samples = 0
         self.last_health = SO3Health(0.0, 0.0, 0.0, False)
+        self.gap_count = 0
+        self.last_gap_s: float | None = None
 
     def update(self, time_s: float, gyro_xyz_dps: tuple[float, float, float],
                acc_xyz_g: tuple[float, float, float]) -> TiltEstimate:
@@ -109,6 +113,19 @@ class AdaptiveTiltFilter:
         acc_norm = float(np.linalg.norm(acc))
         acc_unit = acc / acc_norm if acc_norm > 1e-6 else None
         dt = 0.0 if self.previous_time_s is None else time_s - self.previous_time_s
+        if dt > self.MAX_GAP_S + 1e-9:
+            # Neither endpoint measures what happened during the outage.
+            self.gap_count += 1
+            self.last_gap_s = dt
+            self.previous_time_s = time_s
+            self.previous_gyro = gyro
+            self.previous_acc_unit = acc_unit
+            self.static_duration_s = 0.0
+            self.static_rate_sum[:] = 0.0
+            self.static_samples = 0
+            return TiltEstimate(self.rotation.copy(),
+                                tuple(float(value) for value in self.gyro_bias_dps),
+                                self.bias_ready, False, 0.0, self.last_health)
         gyro_norm = float(np.linalg.norm(gyro))
         direction_change = 0.0
         if acc_unit is not None and self.previous_acc_unit is not None:

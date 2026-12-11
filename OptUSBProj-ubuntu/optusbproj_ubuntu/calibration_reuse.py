@@ -385,7 +385,8 @@ def apply_recovery(owner, report, parts):
     service.max_offset_deg = owner.live_fusion.max_offset_deg
     service.install(selected)  # Epoch/gravity/SO(3) checks before any real changes.
     for part, data in selected['parts'].items():
-        trial.apply_calibration(part, data['device_id'], proper(data['basis_matrix']), proper(data['neutral_matrix']), data['neutral_matrices_by_mode'])
+        trial.apply_calibration(part, data['device_id'], proper(data['basis_matrix']), proper(data['neutral_matrix']), data['neutral_matrices_by_mode'],
+            reference_mode=GYRO_TILT, reference_epoch=data['reference_epoch'])
     fields = ('continuous_basis', 'calibration_references', 'natural_hand_references', 'natural_hand_previews', 'mode_neutral', 'current', 'neutral', 'mode_current', 'fusion_corrections', 'fusion_ready')
     backup = {name: deepcopy(getattr(owner.engine, name)) for name in fields}
     fusion_fields = ('bindings', 'states', 'last_stamp', 'events')
@@ -393,7 +394,8 @@ def apply_recovery(owner, report, parts):
     old_camera_epoch = owner._live_camera_epoch
     try:
         for part, data in selected['parts'].items():
-            owner.engine.apply_calibration(part, data['device_id'], data['basis_matrix'], data['neutral_matrix'], data['neutral_matrices_by_mode'])
+            owner.engine.apply_calibration(part, data['device_id'], data['basis_matrix'], data['neutral_matrix'], data['neutral_matrices_by_mode'],
+                reference_mode=GYRO_TILT, reference_epoch=data['reference_epoch'])
         owner.apply_camera_report(selected)
     except Exception:
         for name, value in backup.items():setattr(owner.engine, name, value)

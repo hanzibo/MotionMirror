@@ -109,9 +109,42 @@ class PoseEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "同步中立位"):
             engine.set_algorithm_mode("left_hand", GYRO_TILT)
         engine.apply_calibration("left_hand", "A", np.eye(3), np.eye(3),
-                                 paired_neutrals={GYRO_TILT: np.eye(3)})
+                                 paired_neutrals={VENDOR_RPY: np.eye(3), GYRO_TILT: np.eye(3)})
         engine.set_algorithm_mode("left_hand", GYRO_TILT)
         np.testing.assert_allclose(engine.rotation_for("left_hand"), np.eye(3))
+
+    def test_live_calibration_checks_provenance_before_changing_pose(self):
+        part = "left_hand"
+        engine = PoseEngine({part: "A"}, algorithm_modes={part: GYRO_TILT})
+        engine.feed(imu_packet("A", 0))
+        epoch = engine.epochs["A"]
+        aligned = Rotation.from_euler("y", 35, degrees=True).as_matrix()
+        for device, mode, token, pair, message in (
+                ("B", GYRO_TILT, epoch, {GYRO_TILT: np.eye(3)}, "设备 ID"),
+                ("A", MAHONY, epoch, {GYRO_TILT: np.eye(3)}, "姿态算法"),
+                ("A", GYRO_TILT, "old", {GYRO_TILT: np.eye(3)}, "参考系"),
+                ("A", GYRO_TILT, epoch, {MAHONY: np.eye(3)}, "同步中立位")):
+            with self.subTest(device=device, mode=mode, token=token, message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    engine.apply_calibration(part, device, aligned, aligned, pair,
+                                             reference_mode=mode, reference_epoch=token)
+                self.assertNotIn(part, engine.continuous_basis)
+                self.assertNotIn(part, engine.calibration_references)
+        engine.apply_calibration(part, "A", aligned, aligned, {GYRO_TILT: np.eye(3)},
+                                 reference_mode=GYRO_TILT, reference_epoch=epoch)
+        np.testing.assert_allclose(engine.mode_neutral["A"][GYRO_TILT], np.eye(3))
+
+    def test_feed_retains_two_second_device_gap_for_gyro_backend(self):
+        part = "left_hand"
+        engine = PoseEngine({part: "A"}, algorithm_modes={part: GYRO_TILT})
+        engine.feed(imu_packet("A", 0, gyro_z=60))
+        engine.feed(imu_packet("A", 2000, gyro_z=-40))
+        np.testing.assert_allclose(engine.current_for("A", GYRO_TILT), np.eye(3))
+        self.assertEqual(engine.tilt_status("A")["gap_count"], 1)
+        self.assertAlmostEqual(engine.tilt_status("A")["last_gap_s"], 2.0)
+        engine.feed(imu_packet("A", 2020, gyro_z=-40))
+        angle = Rotation.from_matrix(engine.current_for("A", GYRO_TILT)).as_rotvec()
+        np.testing.assert_allclose(np.rad2deg(angle), [0, 0, -.8])
 
     def test_vertical_mount_calibration_uses_gravity_aligned_gauge(self):
         engine = PoseEngine({"left_hand": "A"},

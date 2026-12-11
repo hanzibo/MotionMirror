@@ -12,11 +12,13 @@ from unittest.mock import patch
 
 import numpy as np
 from PySide6 import QtWidgets
+from scipy.spatial.transform import Rotation
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from optusbproj_ubuntu.combined_calibration import apply_joint, build_joint_report, imu_wearing, load_capture
 from optusbproj_ubuntu.fusion_gui import FusionWindow
-from optusbproj_ubuntu.pose import GYRO_TILT, GYRO_RGBD
+from optusbproj_ubuntu.pose import GYRO_TILT, GYRO_RGBD, VQF
+from optusbproj_ubuntu.visual_wearing import analyze_wearing
 from test_calibration_reuse import system, CAMERA, VISION
 from test_pose_backend_gui import Source
 from test_visual_wearing import fixture
@@ -38,6 +40,59 @@ def capture(path, corrupt=False, **kwargs):
 class CombinedTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):cls.app=QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def test_wearing_uses_selected_vqf_gauge_in_both_fitters(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            capture(path)
+            part = 'right_upper_arm'
+            manifest_file = path / 'manifest.json'
+            manifest = json.loads(manifest_file.read_text())
+            manifest['algorithm_modes_at_start'][part] = VQF
+            manifest_file.write_text(json.dumps(manifest))
+            gauge = Rotation.from_euler('x', 32, degrees=True).as_matrix()
+            runtime_file = path / 'runtime_pose.jsonl'
+            rows = [json.loads(line) for line in runtime_file.read_text().splitlines()]
+            for row in rows:
+                if row['device_id'] != manifest['assignments_at_start'][part]:
+                    continue
+                matrices = row['orientation_by_mode']
+                matrices[VQF] = (gauge @ matrices[GYRO_TILT]).tolist()
+                row['up_world_by_mode'] = {VQF: (gauge @ row['up_world']).tolist()}
+            runtime_file.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+            for fit in (imu_wearing, analyze_wearing):
+                with self.subTest(fit=fit.__name__):
+                    results = fit(path)['parts']
+                    candidate = results[part]
+                    self.assertEqual(candidate['attitude_mode'], VQF, candidate)
+                    self.assertEqual(results['right_forearm']['attitude_mode'], GYRO_TILT)
+                    np.testing.assert_allclose(candidate['up_world'], gauge[:, 2])
+                    np.testing.assert_allclose(candidate['neutral_matrix'],
+                        gauge @ candidate['neutral_matrices_by_mode'][GYRO_TILT], atol=1e-6)
+
+    def test_vqf_wearing_and_gyro_camera_can_apply_together(self):
+        owner, report = self.joint()
+        part = 'right_upper_arm'
+        device = owner.engine.assignments[part]
+        neutral = Rotation.from_euler('x', 32, degrees=True).as_matrix()
+        owner.engine.algorithm_modes[part] = VQF
+        owner.engine._alternative_filters[device] = {VQF: SimpleNamespace(up=neutral[:, 2])}
+        data = report['wearing']['parts'][part]
+        data.update(attitude_mode=VQF, neutral_matrix=neutral.tolist(),
+                    up_world=neutral[:, 2].tolist())
+        data['neutral_matrices_by_mode'][VQF] = neutral.tolist()
+
+        apply_joint(owner, report, [part], [part])
+        self.assertEqual(owner.engine.algorithm_modes[part], VQF)
+        self.assertEqual(owner.engine.calibration_references[part]['reference_mode'], VQF)
+        np.testing.assert_allclose(owner.engine.neutral_for(device, VQF), neutral)
+        np.testing.assert_allclose(owner.engine.neutral_for(device, GYRO_RGBD), np.eye(3))
+        self.assertIn(device, owner.engine.fusion_ready)
+
+        owner.engine.algorithm_modes[part] = GYRO_TILT
+        with self.assertRaisesRegex(ValueError, '姿态算法与穿戴标定采样时不一致'):
+            apply_joint(owner, report, [part], [])
 
     def test_cli_both_methods_and_camera_independent_repeat(self):
         with TemporaryDirectory() as tmp:

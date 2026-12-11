@@ -14,11 +14,12 @@ from .recording_cleanup import validate_capture
 from .visual_wearing import needs_review
 from .visual_wearing_gui import wearing_steps
 from .guided_calibration import ARM_PARTS
-from .pose import GYRO_RGBD, GYRO_TILT
+from .pose import GYRO_RGBD, GYRO_TILT, MODE_LABELS, WEARING_CAMERA_MODES
 from .settings import save_config
 
 
 class CombinedCalibrationDialog(CameraCalibrationDialog):
+    capture_attitude_modes = WEARING_CAMERA_MODES
     analysis_completed = QtCore.Signal(dict)
     analysis_failed = QtCore.Signal(str)
 
@@ -41,6 +42,7 @@ class CombinedCalibrationDialog(CameraCalibrationDialog):
         row=QtWidgets.QHBoxLayout();row.addWidget(QtWidgets.QLabel('穿戴算法'))
         self.method=QtWidgets.QComboBox()
         self.method.addItem('原 IMU 平举标定（默认）','imu');self.method.addItem('RGB-D 视觉辅助穿戴标定','visual')
+        self.method.setToolTip('穿戴拟合使用各部位选定的陀螺＋加计或 VQF。相机航向纠偏使用并行采集的陀螺＋加计姿态。')
         row.addWidget(self.method);layout.insertLayout(2,row)
         self.auto_analyze.setText('录制后计算两类标定（不自动应用）')
         self.auto_experiment_checkbox=QtWidgets.QCheckBox(
@@ -131,7 +133,7 @@ class CombinedCalibrationDialog(CameraCalibrationDialog):
 
     def _show_start_error(self,error):
         if '不要用视觉纠偏流拟合' in error:
-            error+='\n请点击“一键切回双臂陀螺＋加计”，再开始录制。'
+            error+='\n请在主界面选择 VQF，或点击“一键切回双臂陀螺＋加计”。'
         message='未开始录制：'+error+'\n上次标定结果保留。'
         self.status.setText(message)
         QtWidgets.QMessageBox.warning(self,'无法开始标定录制',message)
@@ -196,7 +198,8 @@ class CombinedCalibrationDialog(CameraCalibrationDialog):
             reason=c.get('reason') or ('独立复测通过' if c.get('accepted') else '拟合未通过')
             for phase,label in (('forward_repeat','再次前举'),('oblique_repeat','再次斜前举'),('lateral_repeat','再次侧举'),('neutral_return','回中立')):
                 reason=reason.replace(phase,label)
-            message=f'{PART_LABELS[part]} · 穿戴：'+('；'.join(w.get('warnings',[])) or w.get('status','失败'))+' · 相机：'+reason
+            mode = MODE_LABELS.get(w.get('attitude_mode', GYRO_TILT), '')
+            message=f'{PART_LABELS[part]} · 穿戴（{mode}）：'+('；'.join(w.get('warnings',[])) or w.get('status','失败'))+' · 相机：'+reason
             checks=c.get('independent_validation',{})
             for phase,label in (('forward_repeat','再次前举'),('oblique_repeat','再次斜前举'),('lateral_repeat','再次侧举'),('neutral_return','回中立')):
                 metric=checks.get(phase)

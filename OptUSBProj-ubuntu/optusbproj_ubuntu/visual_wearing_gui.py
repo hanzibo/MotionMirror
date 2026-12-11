@@ -7,7 +7,7 @@ import uuid
 from PySide6 import QtCore, QtWidgets
 
 from .camera_calibration_gui import CameraCalibrationDialog, calibration_steps
-from .pose import GYRO_TILT
+from .pose import GYRO_TILT, WEARING_CAMERA_MODES
 from .visual_wearing import FORMAT, PASS, REVIEW, needs_review, PART_LABELS
 
 CAPTURE_SCOPES = {
@@ -37,6 +37,8 @@ def wearing_steps(preparation, hold, neutral, validation, scope):
 
 
 class VisualWearingDialog(CameraCalibrationDialog):
+    capture_attitude_modes = WEARING_CAMERA_MODES
+
     def __init__(self, owner):
         super().__init__(owner)
         self.setWindowTitle('视觉辅助穿戴标定 · 双臂 / 单臂（实验）')
@@ -113,7 +115,7 @@ class VisualWearingDialog(CameraCalibrationDialog):
             names = '、'.join(PART_LABELS[p] for p in self.capture_parts())
             self.plan.setText(f'参与部位：{names}。' + self.plan.text())
             if self.state in ('idle', 'complete', 'cancelled'):
-                self.instruction.setText(f'确认{names}设备在线且选择陀螺＋加计；开启三维观测。')
+                self.instruction.setText(f'确认{names}设备在线，姿态算法选择陀螺＋加计或 VQF，并开启三维观测。')
 
     def guide_extra(self):
         return {'workflow': 'visual_assisted_wearing', 'capture_scope': self.capture_scope,
@@ -129,9 +131,6 @@ class VisualWearingDialog(CameraCalibrationDialog):
             return '请先停止 X1 随动，再做穿戴标定。'
         if len({self.owner.engine.assignments[p] for p in self.capture_parts()}) != len(self.capture_parts()):
             return '参与部位必须分配不同设备，不可重复使用同一ID。'
-        for part in self.capture_parts():
-            if self.owner.engine.algorithm_modes[part] != GYRO_TILT:
-                return f'{PART_LABELS[part]}需选择“陀螺＋加计”，不使用在线视觉纠偏流拟合安装。'
         return None
 
     def set_controls(self, running):
@@ -173,9 +172,6 @@ class VisualWearingDialog(CameraCalibrationDialog):
             return error
         if getattr(self.owner.camera_worker, 'capture_epoch', None) != getattr(self, 'reference_camera_epoch', None):
             return '相机采集会话发生变化，请重新录制。'
-        for part in self.devices:
-            if self.owner.engine.algorithm_modes[part] != GYRO_TILT:
-                return '录制期间姿态模式改变，请重录。'
         if self.owner.x1_preview_dialog is not None and self.owner.x1_preview_dialog.sender is not None:
             return 'X1 随动已开启，本轮停止。'
         return None
@@ -359,7 +355,7 @@ class VisualWearingDialog(CameraCalibrationDialog):
                 baselines.append(baseline)
             modes = dict(manifest.get('algorithm_modes_at_start', {}))
             for result in candidates:
-                modes[result['part']] = GYRO_TILT
+                modes[result['part']] = result.get('attitude_mode', GYRO_TILT)
             source = FusionSessionReplay(self.recording_path, speed=self.replay_speed.value())
             try:
                 window = FusionWindow(source, self.owner.settings_path,

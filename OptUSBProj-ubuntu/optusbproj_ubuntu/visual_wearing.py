@@ -15,7 +15,7 @@ from scipy.spatial.transform import Rotation
 
 from .axis_mapping import DEFAULT_AXIS_MAPPING, mapping_matrix
 from .guided_calibration import fit_guided_arm, _hold, neutral_matrices_by_mode
-from .pose import GYRO_TILT, ORIENTATION_MODES
+from .pose import GYRO_TILT, ORIENTATION_MODES, WEARING_CAMERA_MODES
 from .rgbd_fusion import (ARM_SEGMENTS, angle_deg, fit_mounting, gravity_alignment,
                           load_live_series, unit, visual_direction)
 
@@ -318,10 +318,11 @@ def analyze_wearing(session: Path, *, prior_weight=None, context=None):
         try:
             if not device or manifest['assignments_at_start'].get(part) != device:
                 raise ValueError("设备分配与引导录制不一致")
-            if manifest.get('algorithm_modes_at_start', {}).get(part) != GYRO_TILT:
-                raise ValueError("首版请使用陀螺＋加计录制，避免在线纠偏参与安装拟合")
-            series, up_w, _, bootstrap = load_live_series(session, device, windows['neutral'], context=context)
-            device_rows = [r for r in runtime if r['device_id'] == device]
+            mode = manifest.get('algorithm_modes_at_start', {}).get(part, GYRO_TILT)
+            if mode not in WEARING_CAMERA_MODES:
+                raise ValueError("视觉辅助穿戴标定需使用陀螺＋加计或 VQF")
+            series, up_w, device_rows, bootstrap = load_live_series(
+                session, device, windows['neutral'], context=context, mode=mode)
             epoch = device_rows[0]['epoch']
             holds, sample_rows = {}, {}
             alignment = gravity_alignment(up_w, [0, 0, 1])
@@ -336,8 +337,8 @@ def analyze_wearing(session: Path, *, prior_weight=None, context=None):
                         raise ValueError("实时姿态与原始IMU包缺少对应关系")
                     values = {name: float(packet[name]) for name in
                               ('gyro_x', 'gyro_y', 'gyro_z', 'acc_x', 'acc_y', 'acc_z')}
-                    values.update(received_ns=stamp, orientation_mode=GYRO_TILT,
-                                  orientation_matrix=row['orientation_by_mode'][GYRO_TILT],
+                    values.update(received_ns=stamp, orientation_mode=mode,
+                                  orientation_matrix=row['orientation_by_mode'][mode],
                                   orientation_by_mode=row['orientation_by_mode'])
                     rows.append(values)
                 mean, spread, gyro = _hold(rows)
@@ -431,7 +432,7 @@ def analyze_wearing(session: Path, *, prior_weight=None, context=None):
                 review_reasons.append(f"候选映射与现有映射相差{offset:.1f}°，须人工检查轴向转动")
             candidate = {'format': FORMAT, 'method': 'visual_bone_v1', 'session': str(session),
                          'part': part, 'device_id': device, 'reference_epoch': epoch,
-                         'attitude_mode': GYRO_TILT, 'basis_matrix': basis.tolist(),
+                         'attitude_mode': mode, 'basis_matrix': basis.tolist(),
                          'neutral_matrix': r0.tolist(),
                          'neutral_matrices_by_mode': {mode: r.tolist() for mode, r in
                                                      neutral_matrices_by_mode(sample_rows['neutral']).items()},
@@ -474,20 +475,24 @@ def apply_wearing_report(engine, report, camera_epoch, parts, *, review_acknowle
             raise ValueError('存在需人工复核结果，请先查看回放并明确确认')
         if not result.get('reference_epoch') or engine.assignments.get(part) != device or engine.epochs.get(device) != result.get('reference_epoch'):
             raise ValueError("设备绑定或积分参考系已变化，请重录")
-        if engine.algorithm_modes[part] != GYRO_TILT or not engine.is_live(device, max_age=2):
-            raise ValueError("请先选择陀螺＋加计并确认设备在线")
-        estimator = engine._tilt_filters.get(device)
-        if estimator is None or estimator.neutral_up is None or angle_deg(estimator.neutral_up, result['up_world']) > 5:
+        mode = result.get('attitude_mode', GYRO_TILT)
+        if mode not in WEARING_CAMERA_MODES or engine.algorithm_modes[part] != mode:
+            raise ValueError("姿态算法与穿戴标定采样时不一致")
+        if not engine.is_live(device, max_age=2):
+            raise ValueError("请确认设备在线")
+        up = engine.up_for_mode(device, mode)
+        if up is None or angle_deg(up, result['up_world']) > 5:
             raise ValueError("实时重力参考与标定不一致")
         basis = proper_rotation(result['basis_matrix'])
         neutral = proper_rotation(result['neutral_matrix'])
         paired = {mode: proper_rotation(value) for mode, value in result['neutral_matrices_by_mode'].items()}
         if not set(paired).issubset(ORIENTATION_MODES):
             raise ValueError("同步中立位含有未知姿态模式")
-        if GYRO_TILT not in paired or not np.allclose(paired[GYRO_TILT], neutral, atol=1e-6):
+        if mode not in paired or not np.allclose(paired[mode], neutral, atol=1e-6):
             raise ValueError("中立姿态与原始积分流不一致")
-        selected.append((part, device, basis, neutral, paired))
+        selected.append((part, device, basis, neutral, paired, mode, result["reference_epoch"]))
     if not selected or len(set(parts)) != len(parts):
         raise ValueError("请至少选择一个合格部位，不可重复")
-    for part, device, basis, neutral, paired in selected:
-        engine.apply_calibration(part, device, basis, neutral, paired)
+    for part, device, basis, neutral, paired, mode, reference_epoch in selected:
+        engine.apply_calibration(part, device, basis, neutral, paired,
+                                 reference_mode=mode, reference_epoch=reference_epoch)

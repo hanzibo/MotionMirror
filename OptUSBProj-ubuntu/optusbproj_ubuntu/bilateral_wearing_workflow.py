@@ -9,10 +9,10 @@ from dataclasses import asdict, replace
 import json
 import numpy as np
 from .guided_calibration import ARM_PARTS, STEPS, reference_motion_deg, neutral_matrices_by_mode
-from .pose import PoseEngine
+from .pose import GYRO_RGBD, VQF, PoseEngine
 from .skeleton import PARTS, PART_BY_KEY
 from .wearing_protocol import (
-    _attach_orientation_streams, BILATERAL_STEP_LABELS, bilateral_quality_notes)
+    _attach_orientation_streams, guided_capture_reference, BILATERAL_STEP_LABELS, bilateral_quality_notes)
 from .wearing_workflow import GuidedWearingWorkflow
 
 
@@ -29,6 +29,17 @@ class BilateralWearingWorkflow(GuidedWearingWorkflow):
                   and dialog.host.engine.is_live(device_id)}
         if not online:
             dialog.progress.setText("没有已绑定且在线的上臂或前臂设备")
+            return
+        visual = [PARTS[PART_BY_KEY[key]].label for key in online
+                  if dialog.host.engine.algorithm_modes[key] == GYRO_RGBD]
+        if visual:
+            dialog.progress.setText(f"请先将{'、'.join(visual)}的姿态算法切换至陀螺＋加计")
+            return
+        waiting = [PARTS[PART_BY_KEY[key]].label for key, device in online.items()
+                   if dialog.host.engine.algorithm_modes[key] == VQF
+                   and dialog.host.engine.up_for_mode(device, VQF) is None]
+        if waiting:
+            dialog.progress.setText(f"{'、'.join(waiting)}的 VQF 尚未就绪，请保持设备在线并静止片刻")
             return
         unread = [key for key, device_id in online.items()
                   if dialog.device_checks.get(device_id) is None]
@@ -89,8 +100,12 @@ class BilateralWearingWorkflow(GuidedWearingWorkflow):
         dialog = self.dialog
         if dialog.recorder is None:
             return
+        engine = dialog.host.engine
         try:
-            dialog.recorder.write_imu(received_ns, packet)
+            # Keep the original estimator frame for neutral/candidate replay.
+            runtime = (engine.runtime_snapshot(packet.device_id, received_ns)
+                       if engine.packets.get(packet.device_id) is packet else None)
+            dialog.recorder.write_imu(received_ns, packet, runtime)
         except (OSError, RuntimeError) as exc:
             dialog.abort(f"录制中断：{exc}")
             return
@@ -103,7 +118,8 @@ class BilateralWearingWorkflow(GuidedWearingWorkflow):
             "gyro_z": packet.gyro_z,
             "acc_x": packet.acc_x, "acc_y": packet.acc_y,
             "acc_z": packet.acc_z}
-        _attach_orientation_streams(dialog.host.engine, packet, row)
+        if not _attach_orientation_streams(engine, packet, row):
+            return
         step = STEPS[dialog.index]
         dialog.context_samples[step].setdefault(packet.device_id, []).append(row)
         for key, device_id in dialog._participants.items():
@@ -192,8 +208,13 @@ class BilateralWearingWorkflow(GuidedWearingWorkflow):
             dialog._save_events(recorder.path, "recorded")
             for key, device_id in dialog._participants.items():
                 try:
+                    samples = dialog.samples_by_part[key]
+                    reference = guided_capture_reference(samples)
+                    paired = neutral_matrices_by_mode(samples["neutral"])
+                    if reference["reference_mode"] not in paired:
+                        raise ValueError("缺少采样算法的同步中立位，请重新标定")
                     result = self.fit_arm(
-                        key, device_id, dialog.samples_by_part[key],
+                        key, device_id, samples,
                         dialog.host.engine.axis_mappings[key], prior_weight=dialog.capture_prior_weight)
                     torso_id = dialog.host.engine.assignments.get("torso", "")
                     reference_failed = False
@@ -217,10 +238,11 @@ class BilateralWearingWorkflow(GuidedWearingWorkflow):
                         notes.append("躯干设备数据不足，无法核验躯干是否固定")
                     dialog.quality_notes[key] = notes
                     payload = asdict(result)
-                    payload["attitude_mode"] = dialog.host.engine.algorithm_modes[key]
+                    payload["attitude_mode"] = reference["reference_mode"]
+                    payload["reference_epoch"] = reference["reference_epoch"]
                     payload["neutral_matrices_by_mode"] = {
                         mode: matrix.tolist() for mode, matrix in
-                        neutral_matrices_by_mode(dialog.samples_by_part[key]["neutral"]).items()}
+                        paired.items()}
                     payload.update({
                         "format": "wt901-guided-calibration-v1",
                         "method": "bone", "session": str(recorder.path.resolve()),
@@ -291,23 +313,23 @@ class BilateralWearingWorkflow(GuidedWearingWorkflow):
         check_engine = PoseEngine(dict(dialog.host.engine.assignments),
                                   dict(dialog.host.engine.axis_mappings),
                                   dict(dialog.host.engine.algorithm_modes))
+        check_engine.epochs = dict(dialog.host.engine.epochs)
+        prepared = []
         try:
             for key, result in pending:
-                check_engine.apply_calibration(
-                    key, result.device_id, np.asarray(result.basis_matrix),
-                    np.asarray(result.neutral_matrix),
-                    paired_neutrals=neutral_matrices_by_mode(
-                        dialog.samples_by_part[key]["neutral"]))
+                samples = dialog.samples_by_part[key]
+                args = (key, result.device_id, np.asarray(result.basis_matrix),
+                        np.asarray(result.neutral_matrix))
+                kwargs = dict(paired_neutrals=neutral_matrices_by_mode(samples["neutral"]),
+                              **guided_capture_reference(samples))
+                check_engine.apply_calibration(*args, **kwargs)
+                prepared.append((args, kwargs))
         except ValueError as exc:
-            self.warn( "无法应用全部结果", str(exc))
+            self.warn("无法应用全部结果", str(exc))
             return
-        for key, result in pending:
-            dialog.host.engine.apply_calibration(
-                key, result.device_id, np.asarray(result.basis_matrix),
-                np.asarray(result.neutral_matrix),
-                paired_neutrals=neutral_matrices_by_mode(
-                    dialog.samples_by_part[key]["neutral"]))
-            dialog._applied_parts.add(key)
+        for args, kwargs in prepared:
+            dialog.host.engine.apply_calibration(*args, **kwargs)
+            dialog._applied_parts.add(args[0])
         dialog.host._render_dirty = True
         dialog.host.statusBar().showMessage(
             f"已临时应用 {len(pending)} 个合格部位；重新启动后需重新验证", 8000)
