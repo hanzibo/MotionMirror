@@ -17,8 +17,8 @@ from PySide6 import QtWidgets
 from optusbproj_ubuntu.device_settings import DeviceSettingsDialog, Setting
 from wt901.receive_stats import ReceiveRateTracker
 from wt901.registers import (DIAGNOSTIC_READ_ADDRESSES, FACTORY_RESET,
-                             REG_ACCRANGE, REG_AXIS6, REG_BANDWIDTH,
-                             REG_CALSW, REG_GYRORANGE, REG_ORIENT, REG_RATE,
+                             REG_ACCFILT, REG_ACCRANGE, REG_AXIS6, REG_BANDWIDTH,
+                             REG_CALSW, REG_FILTK, REG_GYRORANGE, REG_ORIENT, REG_RATE,
                              REG_SAVE, RESTART)
 
 
@@ -80,8 +80,9 @@ class DeviceSettingsTests(unittest.TestCase):
     def _finish_reads(self):
         self.dialog.on_replies([("WT5500011381", (0, 0, 0, 0))])
         self.dialog.on_replies([("WT5500011381", (3, 3, 3, 0))])
-        self.dialog.on_replies([("WT5500011381", (0, 1, 0, 0))])
+        self.dialog.on_replies([("WT5500011381", (0, 1, 30, 0))])
         self.dialog.on_replies([("WT5500011381", (20, 0, 0, 0))])
+        self.dialog.on_replies([("WT5500011381", (500, 0, 0, 0))])
 
     def test_register_reads_are_sequential_and_target_specific(self):
         self.assertEqual(self.source.reads, [("WT5500011381", REG_CALSW)])
@@ -89,12 +90,31 @@ class DeviceSettingsTests(unittest.TestCase):
         self.assertEqual(self.dialog.waiting_address, REG_CALSW)
         self._finish_reads()
         self.assertEqual([address for _, address in self.source.reads],
-                         [REG_CALSW, REG_BANDWIDTH, REG_ORIENT, REG_RATE])
+                         [REG_CALSW, REG_BANDWIDTH, REG_ORIENT, REG_RATE, REG_ACCFILT])
         self.assertEqual(self.dialog.registers[REG_GYRORANGE], 3)
         self.assertEqual(self.dialog.registers[REG_ACCRANGE], 3)
         self.assertEqual(self.dialog.registers[REG_AXIS6], 1)
         self.assertEqual(self.dialog.rate.value(), 50.0)
         self.assertTrue(self.dialog.algorithm_button.isEnabled())
+
+    def test_filter_coefficients_read_and_write_via_settings(self):
+        self._finish_reads()
+        self.assertEqual(self.dialog.dynamic_filter.value(), 30)
+        self.assertEqual(self.dialog.acc_filter.value(), 500)
+        self.dialog._apply(Setting(REG_ACCFILT, 0, "加速度滤波"))
+        self.assertFalse(self.source.writes)
+        with patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.StandardButton.Yes), \
+                patch("optusbproj_ubuntu.device_settings.QtCore.QTimer.singleShot", side_effect=lambda _ms, fn: fn()):
+            for spin, button, address, value in (
+                    (self.dialog.dynamic_filter, self.dialog.dynamic_filter_button, REG_FILTK, 60),
+                    (self.dialog.acc_filter, self.dialog.acc_filter_button, REG_ACCFILT, 300)):
+                spin.setValue(value)
+                button.click()
+                self.assertEqual(self.source.writes[-2:], [
+                    (self.dialog.device_id, address, value), (self.dialog.device_id, REG_SAVE, 0)])
+                self.assertEqual(self.source.reads[-1], (self.dialog.device_id, address))
+                self.dialog.on_replies([(self.dialog.device_id, (value, 0, 0, 0))])
+                self.assertIn("回读确认", self.dialog.status.text())
 
     def test_setting_reply_must_match_requested_value(self):
         self._finish_reads()

@@ -12,8 +12,8 @@ from .imu_configuration import change_block_reason
 from .receive_gap_chart import ReceiveGapChart
 
 from wt901.registers import (
-    DIAGNOSTIC_READ_ADDRESSES, FACTORY_RESET, REG_ACCRANGE, REG_AXIS6,
-    REG_BANDWIDTH, REG_CALSW, REG_GYRORANGE, REG_ORIENT, REG_RATE, REG_SAVE,
+    DIAGNOSTIC_READ_ADDRESSES, FACTORY_RESET, REG_ACCFILT, REG_ACCRANGE, REG_AXIS6,
+    REG_BANDWIDTH, REG_CALSW, REG_FILTK, REG_GYRORANGE, REG_ORIENT, REG_RATE, REG_SAVE,
     RESTART, UNLOCK_SETTLE, format_diagnostic_registers,
 )
 
@@ -30,7 +30,7 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
 
     neutral_required = QtCore.Signal(str)
     sampling_changed = QtCore.Signal(str, int)
-    READ_ADDRESSES = (REG_CALSW, REG_BANDWIDTH, REG_ORIENT, REG_RATE)
+    READ_ADDRESSES = (REG_CALSW, REG_BANDWIDTH, REG_ORIENT, REG_RATE, REG_ACCFILT)
     MAG_MIN_SECONDS = 20.0
     MAG_MAX_SECONDS = 90.0
 
@@ -138,6 +138,18 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
                                 "设置将解锁、写入、保存并回读验证；安装方向改变后需重新校准。")
         note.setWordWrap(True)
         settings_layout.addWidget(note)
+        filters = QtWidgets.QGroupBox("设备滤波")
+        filter_form = QtWidgets.QFormLayout(filters)
+        self.dynamic_filter, self.dynamic_filter_button = self._filter_setting(
+            filter_form, "动态滤波 FILTK", REG_FILTK,
+            "调小更依赖陀螺仪，抗振动更强，响应更慢。")
+        self.acc_filter, self.acc_filter_button = self._filter_setting(
+            filter_form, "加速度滤波 ACCFILT", REG_ACCFILT,
+            "调小可抑制振动，但加速度响应更慢。")
+        filter_note = QtWidgets.QLabel("可写 1–10000 的整数。对照试验前先记下设备回读值。")
+        filter_note.setWordWrap(True)
+        filter_form.addRow(filter_note)
+        settings_layout.addWidget(filters)
         settings_layout.addStretch()
         self.tabs.addTab(settings, "参数设置")
 
@@ -204,7 +216,8 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         root.addWidget(close_button)
         self._apply_buttons = [self.algorithm_button, self.orientation_button,
                                self.bandwidth_button, self.rate_button,
-                               self.gyro_button, self.acc_button_setting]
+                               self.gyro_button, self.acc_button_setting,
+                               self.dynamic_filter_button, self.acc_filter_button]
         self._update_controls()
         self.refresh_devices()
         self._show_outages(time.monotonic())
@@ -212,6 +225,19 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         self.timer.setInterval(100)
         self.timer.timeout.connect(self._tick)
         self.timer.start()
+
+    def _filter_setting(self, form, label, address, tooltip):
+        spin = QtWidgets.QSpinBox()
+        spin.setRange(0, 10000)
+        spin.setSpecialValueText("请选择 1–10000")
+        spin.setToolTip(tooltip)
+        button = QtWidgets.QPushButton("设置")
+        button.clicked.connect(lambda: self._apply(Setting(address, spin.value(), label)))
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(spin, 1)
+        row.addWidget(button)
+        form.addRow(label, row)
+        return spin, button
 
     def _choice(self, form, label, options, address):
         combo = QtWidgets.QComboBox()
@@ -278,7 +304,7 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         busy = self._busy()
         for button, addr in zip(self._apply_buttons,
                                 (REG_AXIS6, REG_ORIENT, REG_BANDWIDTH, REG_RATE,
-                                 REG_GYRORANGE, REG_ACCRANGE)):
+                                 REG_GYRORANGE, REG_ACCRANGE, REG_FILTK, REG_ACCFILT)):
             button.setEnabled(available and not busy and addr in self.registers)
         self.mag_start.setEnabled(available and not busy)
         self.mag_stop.setEnabled(self.calibration in ("mag", "acc", "reference"))
@@ -397,7 +423,11 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         self.parameters.setText("\n".join((first, second,
             f"陀螺量程：{index_label(v.get(REG_GYRORANGE), gyro, '°/s')}  ·  "
             f"加计量程：{index_label(v.get(REG_ACCRANGE), acc, 'g')}",
+             f"动态滤波：{v.get(REG_FILTK, '未知')}  ·  加速度滤波：{v.get(REG_ACCFILT, '未知')}",
             f"校准模式：0x{v.get(REG_CALSW, 0):04X}")))
+        for spin, address in ((self.dynamic_filter, REG_FILTK), (self.acc_filter, REG_ACCFILT)):
+            value = v.get(address)
+            spin.setValue(value if value is not None and 1 <= value <= spin.maximum() else 0)
         for combo, address in ((self.algorithm, REG_AXIS6), (self.orientation, REG_ORIENT),
                                (self.bandwidth, REG_BANDWIDTH), (self.gyro, REG_GYRORANGE),
                                (self.acc, REG_ACCRANGE)):
@@ -496,6 +526,9 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         if setting.address == REG_RATE and not 5 <= setting.value <= 100:
             self.status.setText("软件姿态后端要求 10–200 Hz；未发送设置")
             return
+        if setting.address in (REG_FILTK, REG_ACCFILT) and not 1 <= setting.value <= 10000:
+            self.status.setText("滤波系数须为 1–10000 的整数；未发送设置")
+            return
         if self._busy() or not self.device_id or setting.address not in self.registers:
             return
         try:
@@ -506,7 +539,11 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
         if self.registers[setting.address] == setting.value:
             self.status.setText("当前参数已是所选值，无需写入")
             return
-        extra = "\n切换安装方向后需要重新校准。" if setting.address == REG_ORIENT else ""
+        extra = ""
+        if setting.address == REG_ORIENT:
+            extra = "\n切换安装方向后需要重新校准。"
+        elif setting.address in (REG_GYRORANGE, REG_ACCRANGE):
+            extra = "\n切换量程后会重置该设备的姿态估计和穿戴参考。"
         if QtWidgets.QMessageBox.question(self, "确认写入设备",
                 f"将 {self.device_id} 的{setting.label}设为所选值？\n"
                 f"会保存到设备并回读验证。{extra}") != QtWidgets.QMessageBox.StandardButton.Yes:
@@ -543,6 +580,10 @@ class DeviceSettingsDialog(QtWidgets.QDialog):
             return
         if setting.address == REG_RATE:
             self._set_receive_period(0)
+        if setting.address in (REG_GYRORANGE, REG_ACCRANGE):
+            self._last_packet = None
+            self.live_text.setText("正在重新确认设备量程…")
+            self.neutral_required.emit(self.device_id)
         QtCore.QTimer.singleShot(350, lambda: self._save_setting(setting))
 
     def _save_setting(self, setting: Setting) -> None:

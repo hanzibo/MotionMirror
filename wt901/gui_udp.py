@@ -15,7 +15,8 @@ import time
 
 from .protocol import AttitudePacket, extract_packets
 from .receive_stats import OutageStats, ReceiveRateTracker, ReceiveStats
-from .registers import CMD_READ, UNLOCK_KEY, UNLOCK_REG
+from .registers import (CMD_READ, FACTORY_RESET, REG_ACCRANGE, REG_BANDWIDTH,
+                        REG_GYRORANGE, REG_SAVE, UNLOCK_KEY, UNLOCK_REG)
 
 
 class GuiUdpSource:
@@ -24,7 +25,7 @@ class GuiUdpSource:
 
     def __init__(self, port: int = 1399, host: str = "0.0.0.0", *,
                  rcvbuf_bytes: int = DEFAULT_RCVBUF_BYTES,
-                 kernel_timestamps: bool = True):
+                 kernel_timestamps: bool = True, detect_ranges: bool = False):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         if rcvbuf_bytes > 0:
             try:
@@ -39,6 +40,14 @@ class GuiUdpSource:
         self._latest_packets: dict[str, AttitudePacket] = {}
         self._last_arrival_ns: dict[str, int] = {}
         self._replies: deque[tuple[str, tuple[int, int, int, int]]] = deque()
+        self._detect_ranges = detect_ranges
+        self._ranges: dict[str, tuple[int, int]] = {}
+        # False waits for initial discovery; True requires verified readback
+        # before samples can resume after our own write.
+        self._range_wait: dict[str, bool] = {}
+        self._range_read_after: dict[str, float] = {}
+        self._reads: dict[str, tuple[int, float, bool]] = {}
+        self._queued_reads: dict[str, int] = {}
         self._diagnostics = None
         self._diagnostic_sinks = []
         self._observer_state = None
@@ -163,11 +172,7 @@ class GuiUdpSource:
                                                       (read_wall_ns-kernel_received_wall_ns)/1e6,
                                       gap_ms=None if prior is None else (received_ns-prior)/1e6)
             if len(data) == 11 and data[:2] == b"\x55\x5f" and sum(data[:10]) & 0xff == data[10]:
-                for device_id, (ip, seen) in self._devices.items():
-                    if ip == addr[0] and time.monotonic() - seen < 3.0:
-                        values = tuple(data[i] | data[i + 1] << 8 for i in (2, 4, 6, 8))
-                        self._replies.append((device_id, values))
-                        break
+                self._register_reply(addr[0], data, received_ns / 1e9)
                 continue
             buffer = self._buffers.setdefault(addr, bytearray())
             before = len(buffer)
@@ -177,16 +182,25 @@ class GuiUdpSource:
                 self.diagnostic_event('udp_parse', endpoint=endpoint, read_mono_ns=received_ns, packets=len(raws),
                     buffered_bytes=len(buffer), discarded_bytes=before+len(data)-len(buffer)-sum(map(len,raws)))
             for raw in raws:
-                packet = AttitudePacket.parse(raw)
-                seen = time.monotonic()
-                self._devices[packet.device_id] = (addr[0], seen)
-                self._endpoints[packet.device_id] = (addr[0], addr[1], seen)
-                self._latest_packets[packet.device_id] = packet
-                prev_arrival_ns = self._last_arrival_ns.get(packet.device_id)
+                device_id = raw[:12].decode("ascii", "replace")
+                seen = received_ns / 1e9
+                previous = self._devices.get(device_id)
+                self._devices[device_id] = (addr[0], seen)
+                self._endpoints[device_id] = (addr[0], addr[1], seen)
+                if self._detect_ranges:
+                    if previous is not None and (addr[0] != previous[0] or seen - previous[1] > 3):
+                        self._range_read_after[device_id] = seen
+                    self._maybe_read_ranges(device_id, seen)
+                prev_arrival_ns = self._last_arrival_ns.get(device_id)
                 arrival_ns = (raw_arrival_ns if prev_arrival_ns is None
                               else max(prev_arrival_ns + 1, raw_arrival_ns))
-                self._last_arrival_ns[packet.device_id] = arrival_ns
-                self._receive_rates.record(packet.device_id, received_ns / 1e9, arrival_s=arrival_ns / 1e9)
+                self._last_arrival_ns[device_id] = arrival_ns
+                self._receive_rates.record(device_id, seen, arrival_s=arrival_ns / 1e9)
+                if device_id in self._range_wait:
+                    continue
+                acc_range, gyro_range = self._ranges.get(device_id, (16, 2000))
+                packet = AttitudePacket.parse(raw, acc_range_g=acc_range, gyro_range_dps=gyro_range)
+                self._latest_packets[device_id] = packet
                 packets.append((arrival_ns, packet))
                 if diag is not None:
                     prior = diag['devices'].get(packet.device_id)
@@ -198,6 +212,12 @@ class GuiUdpSource:
                                         (read_wall_ns-kernel_received_wall_ns)/1e6,
                         gap_ms=None if prior is None else (received_ns-prior)/1e6,
                         sensor_time=packet.time_str, rssi_dbm=packet.rssi)
+        for device_id, (_, deadline, automatic) in tuple(self._reads.items()):
+            if time.monotonic() >= deadline:
+                self._reads.pop(device_id)
+                if automatic:
+                    self._finish_initial_range_read(device_id)
+                self._send_queued_read(device_id)
         if diag is not None:
             self.diagnostic_event('udp_poll_end', duration_ms=(time.monotonic()-started)*1000,
                                   datagrams=datagrams, packets=len(packets), budget_reached=datagrams==512)
@@ -256,7 +276,78 @@ class GuiUdpSource:
         self.sock.sendto(payload, (self.device_ip(device_id, max_age), 9250))
 
     def read_registers(self, device_id: str, address: int) -> None:
+        pending = self._reads.get(device_id)
+        if pending is not None and time.monotonic() < pending[1]:
+            if not pending[2] or device_id in self._queued_reads:
+                raise RuntimeError("设备仍有寄存器读取请求等待回复")
+            self._queued_reads[device_id] = address
+            return
+        self._request_registers(device_id, address)
+
+    def _request_registers(self, device_id: str, address: int, *, automatic: bool = False) -> None:
         self._send(device_id, bytes((0xff, 0xaa, CMD_READ, address & 0xff, 0)))
+        self._reads[device_id] = (address, time.monotonic() + (0.4 if automatic else 2.0), automatic)
+
+    def _send_queued_read(self, device_id: str) -> None:
+        address = self._queued_reads.pop(device_id, None)
+        if address is not None:
+            try:
+                self._request_registers(device_id, address)
+            except (OSError, RuntimeError):
+                pass  # The caller already tracks the read timeout.
+
+    def _maybe_read_ranges(self, device_id: str, now: float) -> None:
+        after = self._range_read_after.get(device_id)
+        if device_id in self._reads or (after is not None and now < after):
+            return
+        self._range_read_after[device_id] = now + 5.0
+        try:
+            self._request_registers(device_id, REG_BANDWIDTH, automatic=True)
+        except (OSError, RuntimeError):
+            return
+        if after is None and device_id not in self._ranges:
+            self._range_wait[device_id] = False
+
+    def _finish_initial_range_read(self, device_id: str) -> None:
+        if self._range_wait.get(device_id) is False:
+            # Preserve the legacy defaults when first contact does not respond.
+            self._range_wait.pop(device_id)
+            self._range_read_after[device_id] = float("inf")
+
+    def _register_reply(self, ip: str, data: bytes, now: float) -> None:
+        matching = [device_id for device_id in self._reads
+                    if self._devices[device_id][0] == ip and now - self._devices[device_id][1] < 3.0]
+        if len(matching) != 1:
+            return
+        device_id = matching[0]
+        address, deadline, automatic = self._reads.pop(device_id)
+        if now <= deadline:
+            values = tuple(data[i] | data[i + 1] << 8 for i in (2, 4, 6, 8))
+            acc, gyro = self._ranges.get(device_id, (16, 2000))
+            reported = dict(zip(range(address, address + len(values)), values))
+            acc_index = reported.get(REG_ACCRANGE, -1)
+            gyro_index = reported.get(REG_GYRORANGE, -1)
+            if 0 <= acc_index < 4 or 0 <= gyro_index < 4:
+                if 0 <= acc_index < 4:
+                    acc = (2, 4, 8, 16)[acc_index]
+                if 0 <= gyro_index < 4:
+                    gyro = (250, 500, 1000, 2000)[gyro_index]
+                self._ranges[device_id] = (acc, gyro)
+                required = self._range_wait.get(device_id)
+                # A GYRORANGE read includes ACCRANGE. An ACCRANGE-only
+                # verification can reuse the already cached gyro range.
+                if 0 <= acc_index < 4 and (0 <= gyro_index < 4 or address == REG_ACCRANGE):
+                    self._range_wait.pop(device_id, None)
+                    self._range_read_after[device_id] = float("inf")
+                elif required is False:
+                    self._finish_initial_range_read(device_id)
+            elif automatic:
+                self._finish_initial_range_read(device_id)
+            if not automatic:
+                self._replies.append((device_id, values))
+        elif automatic:
+            self._finish_initial_range_read(device_id)
+        self._send_queued_read(device_id)
 
     def switch_to_ap_udp(self, device_id: str) -> None:
         """Vendor ASCII command: leave STA and create the device's own AP/UDP hotspot."""
@@ -303,6 +394,11 @@ class GuiUdpSource:
                        max_age: float | None = 3.0) -> None:
         self._send(device_id, bytes((0xff, 0xaa, address & 0xff,
                                      value & 0xff, value >> 8 & 0xff)), max_age)
+        if address in (REG_GYRORANGE, REG_ACCRANGE) or (address == REG_SAVE and value == FACTORY_RESET):
+            self._latest_packets.pop(device_id, None)
+            self._range_wait[device_id] = True
+            # Let the dialog finish SAVE and its own verification first.
+            self._range_read_after[device_id] = time.monotonic() + 3.0
 
     def unlock(self, device_id: str, max_age: float | None = 3.0) -> None:
         self.write_register(device_id, UNLOCK_REG, UNLOCK_KEY, max_age)

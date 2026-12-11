@@ -111,7 +111,8 @@ class AttitudePacket:
         return battery_percent_from_voltage(self.battery_v)
 
     @classmethod
-    def parse(cls, buf: bytes) -> "AttitudePacket":
+    def parse(cls, buf: bytes, *, acc_range_g: int = 16,
+              gyro_range_dps: int = 2000) -> "AttitudePacket":
         if len(buf) != PACKET_LEN:
             raise ValueError(f"数据包长度应为 {PACKET_LEN}, 实际 {len(buf)}")
         if not is_valid(buf):
@@ -126,12 +127,12 @@ class AttitudePacket:
             minute=b[16],
             second=b[17],
             millisecond=_u16(b[18], b[19]),
-            acc_x=_s16(b[20], b[21]) / 32768 * 16,
-            acc_y=_s16(b[22], b[23]) / 32768 * 16,
-            acc_z=_s16(b[24], b[25]) / 32768 * 16,
-            gyro_x=_s16(b[26], b[27]) / 32768 * 2000,
-            gyro_y=_s16(b[28], b[29]) / 32768 * 2000,
-            gyro_z=_s16(b[30], b[31]) / 32768 * 2000,
+            acc_x=_s16(b[20], b[21]) / 32768 * acc_range_g,
+            acc_y=_s16(b[22], b[23]) / 32768 * acc_range_g,
+            acc_z=_s16(b[24], b[25]) / 32768 * acc_range_g,
+            gyro_x=_s16(b[26], b[27]) / 32768 * gyro_range_dps,
+            gyro_y=_s16(b[28], b[29]) / 32768 * gyro_range_dps,
+            gyro_z=_s16(b[30], b[31]) / 32768 * gyro_range_dps,
             mag_x=_s16(b[32], b[33]) * 100 / 1024,
             mag_y=_s16(b[34], b[35]) * 100 / 1024,
             mag_z=_s16(b[36], b[37]) * 100 / 1024,
